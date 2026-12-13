@@ -24,6 +24,19 @@ import mlx.nn as nn
 import numpy as np
 from safetensors import safe_open
 
+from coastline_mlx.inkling2.aosoa import (
+    aosoa_moe_down_b1,
+    aosoa_moe_down_dedup_smallb,
+    aosoa_moe_gate_up_b1,
+    aosoa_moe_gate_up_dedup_smallb,
+    aosoa_u4_dense_gemv,
+    aosoa_u4_dense_qkvg,
+    aosoa_u4_dense_qkvg_rel_sink,
+    aosoa_u4_lm_head_argmax,
+    aosoa_unpack_moe_selected,
+    repack_dense_300_u4,
+    repack_moe_arena_aosoa32,
+)
 from coastline_mlx.inkling2.basis import (
     EMBED_BASIS_SEED,
     HEAD_BASIS_SEED,
@@ -33,20 +46,25 @@ from coastline_mlx.inkling2.basis import (
     orthogonal_mix_2304_kron,
     orthogonal_mix_3072,
     sign_vector_mx,
+    unitary_small_mx,
 )
 from coastline_mlx.inkling2.fused import (
     dynamic_short_conv,
     fused_attnres_msggate_norm_mix2304,
+    fused_attnres_norm_mix2304_nblk,
+    fused_attnres_rowpar_msggate_norm_mix2304_nblk,
     fused_inv1152_swiglu_fwd1152,
     fused_inv2304_sconv_res,
+    fused_inv2304_sconv_res_to_mlp,
     fused_kv_inv1024_sconv_norm,
-    fused_pass_messages,
+    fused_pass_messages_nblk,
     fused_qg_inv3072_clip,
-    fused_rel_sink_prep,
+    fused_qkvg_post_proj,
+    fused_router_32tg_topk8_dedup,
     fused_sigmoid_topk8_router,
     fused_top8_inv2304,
     fused_top8_inv2304_sconv_res,
-    gqa_online_decode,
+    gqa_online_decode_rel,
     static_short_conv,
 )
 from coastline_mlx.inkling2.gemv import (
@@ -188,8 +206,8 @@ class VisitKVCache:
     def append(self, k_new: mx.array, v_new: mx.array) -> Tuple[int, int, int, int]:
         """Append `[T, 8, 128]` K/V and return `(n_valid, oldest, q_start_abs, k_start_abs)`."""
         t = int(k_new.shape[0])
-        k16 = k_new.astype(mx.float16)
-        v16 = v_new.astype(mx.float16)
+        k16 = k_new if k_new.dtype == mx.float16 else k_new.astype(mx.float16)
+        v16 = v_new if v_new.dtype == mx.float16 else v_new.astype(mx.float16)
         q_start_abs = self.offset
 
         if self.is_ring:
@@ -356,7 +374,7 @@ class CoastlineInkling2Cache:
 
 
 class CoastlineVariableLinear:
-    """Packed 3.00 bpw dense projection (with pre-computed orthogonal basis signs)."""
+    """Packed 3.00 bpw dense projection repacked into zero-padding uint4 AoSoA-32."""
 
     def __init__(
         self,
@@ -366,16 +384,18 @@ class CoastlineVariableLinear:
         out_dim: int,
         in_dim: int,
         out_signs: Optional[mx.array] = None,
+        *,
+        prepacked_aosoa: bool = False,
     ):
-        self.bits = bits
-        self.lut = lut
-        self.row_alpha = row_alpha
         self.out_dim = int(out_dim)
         self.in_dim = int(in_dim)
+        self.bits = bits if prepacked_aosoa else repack_dense_300_u4(bits, self.out_dim, self.in_dim)
+        self.lut = lut
+        self.row_alpha = row_alpha
         self.out_signs = out_signs
 
     def __call__(self, x_rot: mx.array, *, softcap_vocab: int = 0) -> mx.array:
-        return var_tg8k_dense_gemv(
+        return aosoa_u4_dense_gemv(
             x_rot, self.bits, self.lut, self.row_alpha,
             self.out_dim, self.in_dim, softcap_vocab=softcap_vocab,
         )
@@ -388,7 +408,7 @@ class CoastlineVariableLinear:
 
 
 class CoastlineVariableMoEProj:
-    """Contiguous zero-padding 128-expert variable-rate arena (0.75-3.00 bpw, 16-way codebook)."""
+    """Contiguous zero-padding 128-expert variable-rate AoSoA-32 arena (0.75-3.00 bpw, 16-way codebook)."""
 
     def __init__(
         self,
@@ -401,43 +421,31 @@ class CoastlineVariableMoEProj:
         pass_row_alpha: Optional[mx.array],
         out_dim: int,
         in_dim: int,
+        *,
+        prepacked_aosoa: bool = False,
     ):
-        self.arena = arena
+        self.out_dim = int(out_dim)
+        self.in_dim = int(in_dim)
         self.offsets = offsets
         self.rates = rates
+        self.arena = arena if prepacked_aosoa else repack_moe_arena_aosoa32(arena, offsets, rates, self.out_dim, self.in_dim)
         self.cids = cids
         self.luts = luts
         self.row_alpha = row_alpha
         self.pass_row_alpha = pass_row_alpha  # [2, E, M] fp16 for Core L6-17, else None
-        self.out_dim = int(out_dim)
-        self.in_dim = int(in_dim)
 
     def _pa(self, pass_id: int) -> Optional[mx.array]:
         if self.pass_row_alpha is not None and pass_id > 0:
             return self.pass_row_alpha[pass_id - 1]
         return None
 
-    def forward_b1(
-        self,
-        x_rot: mx.array,
-        indices: mx.array,
-        pass_id: int,
-        *,
-        shared_x: bool,
-        persistent_80tg: bool = False,
-    ) -> mx.array:
-        pa = self._pa(pass_id)
-        if persistent_80tg:
-            return var_tg8k_moe_persistent_80tg(
-                x_rot, self.arena, self.offsets, self.rates, self.cids, self.luts,
-                self.row_alpha, indices, self.out_dim, shared_x=shared_x, pass_alpha=pa,
-            )
-        return var_tg8k_moe_2d(
+    def forward_down_b1(self, x_rot: mx.array, indices: mx.array, pass_id: int) -> mx.array:
+        return aosoa_moe_down_b1(
             x_rot, self.arena, self.offsets, self.rates, self.cids, self.luts,
-            self.row_alpha, indices, self.out_dim, shared_x=shared_x, pass_alpha=pa,
+            self.row_alpha, indices, pass_alpha=self._pa(pass_id),
         )
 
-    def forward_smallb(
+    def forward_down_smallb(
         self,
         x_rot: mx.array,
         uniq_exp: mx.array,
@@ -445,17 +453,15 @@ class CoastlineVariableMoEProj:
         sorted_rt: mx.array,
         b: int,
         pass_id: int,
-        *,
-        shared_x: bool,
     ) -> mx.array:
-        return var_tg8k_moe_dedup_smallb(
+        return aosoa_moe_down_dedup_smallb(
             x_rot, self.arena, self.offsets, self.rates, self.cids, self.luts,
-            self.row_alpha, uniq_exp, route_offs, sorted_rt, self.out_dim, b,
-            shared_x=shared_x, pass_alpha=self._pa(pass_id),
+            self.row_alpha, uniq_exp, route_offs, sorted_rt, b,
+            pass_alpha=self._pa(pass_id),
         )
 
     def unpack_selected(self, exp_ids: mx.array, pass_id: int) -> mx.array:
-        return var_unpack_moe_selected(
+        return aosoa_unpack_moe_selected(
             self.arena, self.offsets, self.rates, self.cids, self.luts,
             self.row_alpha, exp_ids, self.out_dim, self.in_dim, pass_alpha=self._pa(pass_id),
         )
@@ -572,32 +578,32 @@ class CoastlineInkling2Layer:
         self.o_in_signs = sign_vector_mx(Q_DIM, sd["o_in"])
         self.o_out_signs = sign_vector_mx(H, sd["o_out"])
 
-        # Dense 3.00 bpw GQA projections
+        # Dense 3.00 bpw GQA projections (pop raw bits to avoid transient RAM doubling)
         self.q_proj = CoastlineVariableLinear(
-            tensors[f"attn.{layer_idx}.q.bits"], tensors[f"attn.{layer_idx}.q.lut"],
+            tensors.pop(f"attn.{layer_idx}.q.bits"), tensors[f"attn.{layer_idx}.q.lut"],
             tensors[f"attn.{layer_idx}.q.row_alpha"], Q_DIM, H, self.q_out_signs,
         )
         self.g_proj = CoastlineVariableLinear(
-            tensors[f"attn.{layer_idx}.g.bits"], tensors[f"attn.{layer_idx}.g.lut"],
+            tensors.pop(f"attn.{layer_idx}.g.bits"), tensors[f"attn.{layer_idx}.g.lut"],
             tensors[f"attn.{layer_idx}.g.row_alpha"], Q_DIM, H, self.g_out_signs,
         )
         self.k_proj = CoastlineVariableLinear(
-            tensors[f"attn.{layer_idx}.k.bits"], tensors[f"attn.{layer_idx}.k.lut"],
+            tensors.pop(f"attn.{layer_idx}.k.bits"), tensors[f"attn.{layer_idx}.k.lut"],
             tensors[f"attn.{layer_idx}.k.row_alpha"], KV_DIM, H, self.k_out_signs,
         )
         self.v_proj = CoastlineVariableLinear(
-            tensors[f"attn.{layer_idx}.v.bits"], tensors[f"attn.{layer_idx}.v.lut"],
+            tensors.pop(f"attn.{layer_idx}.v.bits"), tensors[f"attn.{layer_idx}.v.lut"],
             tensors[f"attn.{layer_idx}.v.row_alpha"], KV_DIM, H, self.v_out_signs,
         )
         self.o_proj = CoastlineVariableLinear(
-            tensors[f"attn.{layer_idx}.o.bits"], tensors[f"attn.{layer_idx}.o.lut"],
+            tensors.pop(f"attn.{layer_idx}.o.bits"), tensors[f"attn.{layer_idx}.o.lut"],
             tensors[f"attn.{layer_idx}.o.row_alpha"], H, Q_DIM, self.o_out_signs,
         )
 
         # MoE variable-rate arenas (0 B padding!)
         for nm, (mo, ni) in (("gate", (I, H)), ("up", (I, H)), ("down", (H, I))):
             offs_np, rids_np, tot_b = build_expert_arena_index(raw_rates[nm], mo, ni)
-            arena = tensors[f"moe.{layer_idx}.{nm}.bits"]
+            arena = tensors.pop(f"moe.{layer_idx}.{nm}.bits")
             assert int(arena.size) == tot_b, f"L{layer_idx}.{nm}: arena {arena.size} != {tot_b}"
             pa_key = f"moe.{layer_idx}.{nm}.pass_row_alpha"
             pa = tensors.get(pa_key, None)
@@ -619,34 +625,43 @@ class CoastlineInkling2Layer:
 
         # Protected structural tensors
         p = f"p.model.layers.{layer_idx}."
-        self.attention_input_query = tensors.get(p + "attention_input.query", None)
+        aq = tensors.get(p + "attention_input.query", None)
+        self.attention_input_query = aq.astype(mx.float32) if aq is not None else None
         self.mlp_input_query = tensors[p + "mlp_input.query"].astype(mx.float32)
         if self.is_sliding:
             self.input_layernorm_w = tensors[p + "input_layernorm.weight"].astype(mx.bfloat16)
             self.q_norm_w = self.k_norm_w = self.v_norm_w = self.input_layernorm_w
+            self.qkv_norm_w = self.input_layernorm_w
         else:
             self.input_layernorm_w = None
             self.q_norm_w = tensors[p + "q_input_layernorm.weight"].astype(mx.bfloat16)
             self.k_norm_w = tensors[p + "k_input_layernorm.weight"].astype(mx.bfloat16)
             self.v_norm_w = tensors[p + "v_input_layernorm.weight"].astype(mx.bfloat16)
+            self.qkv_norm_w = mx.stack([self.q_norm_w, self.k_norm_w, self.v_norm_w], axis=0)
         self.post_attention_layernorm_w = tensors[p + "post_attention_layernorm.weight"].astype(mx.bfloat16)
 
-        # Attention metadata & short-convs
+        # Attention metadata & short-convs (zero-bloat stacked rel_sink_w [408, 2304] + transposed rel_proj_t [1024, 16])
         self.q_scale = tensors[p + "self_attn.q_proj.norm.scale"].astype(mx.float32)
-        self.rel_linear_w = tensors[p + "self_attn.relative_position_bias.linear.weight"].astype(mx.bfloat16)
-        self.rel_scale = tensors[p + "self_attn.relative_position_bias.norm.scale"].astype(mx.float32)
-        self.rel_proj = tensors[p + "self_attn.relative_position_bias.proj"].astype(mx.float32)
-        self.sink_proj_w = tensors[p + "self_attn.sink_proj.weight"].astype(mx.bfloat16)
+        self.q_scale_flat = self.q_scale.reshape(3072)
+        rel_lin_w = tensors.pop(p + "self_attn.relative_position_bias.linear.weight").astype(mx.bfloat16)
+        sink_w = tensors.pop(p + "self_attn.sink_proj.weight").astype(mx.bfloat16)
+        self.rel_sink_w = mx.concatenate([rel_lin_w, sink_w], axis=0)  # [408, 2304] bf16
+        self.rel_scale = tensors[p + "self_attn.relative_position_bias.norm.scale"].astype(mx.float32).reshape(24, 16)
+        self.rel_proj_t = mx.contiguous(tensors.pop(p + "self_attn.relative_position_bias.proj").astype(mx.float32).T)  # [1024, 16] fp32
 
         if self.is_sliding:
             self.k_sconv_w = tensors[p + "self_attn.k_proj.sconv.conv1d.weight"].reshape(KV_DIM, 4).astype(mx.float32)
             self.v_sconv_w = tensors[p + "self_attn.v_proj.sconv.conv1d.weight"].reshape(KV_DIM, 4).astype(mx.float32)
+            self.k_sconv_w_flat = self.k_sconv_w.reshape(-1)
+            self.v_sconv_w_flat = self.v_sconv_w.reshape(-1)
             self.k_sconv_wproj = self.v_sconv_wproj = None
         else:
             self.k_sconv_w = tensors[p + "self_attn.k_proj.sconv.static_weight"].astype(mx.float32)
-            self.k_sconv_wproj = tensors[p + "self_attn.k_proj.sconv.weight_proj.weight"].astype(mx.bfloat16)
+            self.k_sconv_w_flat = self.k_sconv_w.reshape(-1)
+            self.k_sconv_wproj = tensors[p + "self_attn.k_proj.sconv.weight_proj.weight"].astype(mx.bfloat16).reshape(32, 2304)
             self.v_sconv_w = tensors[p + "self_attn.v_proj.sconv.static_weight"].astype(mx.float32)
-            self.v_sconv_wproj = tensors[p + "self_attn.v_proj.sconv.weight_proj.weight"].astype(mx.bfloat16)
+            self.v_sconv_w_flat = self.v_sconv_w.reshape(-1)
+            self.v_sconv_wproj = tensors[p + "self_attn.v_proj.sconv.weight_proj.weight"].astype(mx.bfloat16).reshape(32, 2304)
 
         self.post_attn_conv_w = tensors[p + "post_attention_convolution.conv1d.weight"].reshape(H, 4).astype(mx.float32)
         self.post_mlp_conv_w = tensors[p + "post_mlp_convolution.conv1d.weight"].reshape(H, 4).astype(mx.float32)
@@ -655,12 +670,20 @@ class CoastlineInkling2Layer:
         self.router_w = tensors[p + "mlp.gate.weight"].astype(mx.bfloat16)
         self.router_b = tensors[p + "mlp.gate.e_score_correction_bias"].astype(mx.float32)
 
-        # Core rank-64 MessageGates (L6-17)
+        # Core rank-64 MessageGates (L6-17): stacked for 40-core row-parallel execution (0 B bloat!)
         if self.is_core:
-            for gn in ("q", "k", "v", "mlp"):
-                setattr(self, f"{gn}_mg_down", tensors[p + f"{gn}_message_gate.down_proj.weight"].astype(mx.bfloat16))
-                setattr(self, f"{gn}_mg_forget", tensors[p + f"{gn}_message_gate.forget_gate_proj.weight"].astype(mx.bfloat16))
-                setattr(self, f"{gn}_mg_gain", tensors[p + f"{gn}_message_gate.message_gate_proj.weight"].astype(mx.bfloat16))
+            downs, fgs = [], []
+            for gn in ("q", "k", "v"):
+                downs.append(tensors.pop(p + f"{gn}_message_gate.down_proj.weight").astype(mx.bfloat16))
+                fw = tensors.pop(p + f"{gn}_message_gate.forget_gate_proj.weight").astype(mx.bfloat16)
+                gw = tensors.pop(p + f"{gn}_message_gate.message_gate_proj.weight").astype(mx.bfloat16)
+                fgs.append(mx.concatenate([fw, gw], axis=-1))  # [2304, 128]
+            self.attn_mg_down_3 = mx.concatenate(downs, axis=0)  # [192, 4608] bf16
+            self.attn_mg_fg_3 = mx.stack(fgs, axis=0)            # [3, 2304, 128] bf16
+            self.mlp_mg_down = tensors.pop(p + "mlp_message_gate.down_proj.weight").astype(mx.bfloat16)
+            m_fw = tensors.pop(p + "mlp_message_gate.forget_gate_proj.weight").astype(mx.bfloat16)
+            m_gw = tensors.pop(p + "mlp_message_gate.message_gate_proj.weight").astype(mx.bfloat16)
+            self.mlp_mg_fg = mx.concatenate([m_fw, m_gw], axis=-1)[None, :, :]  # [1, 2304, 128] bf16
 
     def arrays(self) -> List[mx.array]:
         arrs: List[mx.array] = [
@@ -669,7 +692,7 @@ class CoastlineInkling2Layer:
             self.q_out_signs, self.g_out_signs, self.k_out_signs, self.v_out_signs,
             self.o_in_signs, self.o_out_signs,
             self.mlp_input_query, self.post_attention_layernorm_w,
-            self.q_scale, self.rel_linear_w, self.rel_scale, self.rel_proj, self.sink_proj_w,
+            self.q_scale, self.rel_sink_w, self.rel_scale, self.rel_proj_t,
             self.k_sconv_w, self.v_sconv_w, self.post_attn_conv_w, self.post_mlp_conv_w,
             self.router_w, self.router_b,
         ]
@@ -678,18 +701,13 @@ class CoastlineInkling2Layer:
         if self.is_sliding:
             arrs.append(self.input_layernorm_w)
         else:
-            arrs.extend([self.q_norm_w, self.k_norm_w, self.v_norm_w, self.k_sconv_wproj, self.v_sconv_wproj])
+            arrs.extend([self.q_norm_w, self.k_norm_w, self.v_norm_w, self.qkv_norm_w, self.k_sconv_wproj, self.v_sconv_wproj])
         for proj in (self.q_proj, self.g_proj, self.k_proj, self.v_proj, self.o_proj):
             arrs.extend(proj.arrays())
         for mproj in (self.moe_gate, self.moe_up, self.moe_down):
             arrs.extend(mproj.arrays())
         if self.is_core:
-            for gn in ("q", "k", "v", "mlp"):
-                arrs.extend([
-                    getattr(self, f"{gn}_mg_down"),
-                    getattr(self, f"{gn}_mg_forget"),
-                    getattr(self, f"{gn}_mg_gain"),
-                ])
+            arrs.extend([self.attn_mg_down_3, self.attn_mg_fg_3, self.mlp_mg_down, self.mlp_mg_fg])
         return arrs
 
     def _run_moe_down_rot(
@@ -702,29 +720,27 @@ class CoastlineInkling2Layer:
     ) -> Tuple[mx.array, mx.array]:
         """Run MoE up to `(dn_rot [T, 8, 2304], rw [T, 8])`."""
         t = int(m_raw.shape[0])
-        idx, rw = fused_sigmoid_topk8_router(m_raw, self.router_w, self.router_b)
 
         if t == 1:
-            if persistent_80tg:
-                g_rot = self.moe_gate.forward_b1(m_mix, idx, pass_id, shared_x=True, persistent_80tg=True)
-                u_rot = self.moe_up.forward_b1(m_mix, idx, pass_id, shared_x=True, persistent_80tg=True)
-            else:
-                g_rot, u_rot = var_tg8k_moe_gate_up_2d(
-                    m_mix,
-                    self.moe_gate.arena, self.moe_gate.offsets, self.moe_gate.rates,
-                    self.moe_gate.cids, self.moe_gate.luts, self.moe_gate.row_alpha,
-                    self.moe_up.arena, self.moe_up.offsets, self.moe_up.rates,
-                    self.moe_up.cids, self.moe_up.luts, self.moe_up.row_alpha,
-                    idx,
-                    g_pa=self.moe_gate._pa(pass_id), u_pa=self.moe_up._pa(pass_id),
-                )
+            idx, rw = fused_router_32tg_topk8_dedup(m_raw, self.router_w, self.router_b, build_dedup=False)
+            g_rot, u_rot = aosoa_moe_gate_up_b1(
+                m_mix,
+                self.moe_gate.arena, self.moe_gate.offsets, self.moe_gate.rates,
+                self.moe_gate.cids, self.moe_gate.luts, self.moe_gate.row_alpha,
+                self.moe_up.arena, self.moe_up.offsets, self.moe_up.rates,
+                self.moe_up.cids, self.moe_up.luts, self.moe_up.row_alpha,
+                idx,
+                g_pa=self.moe_gate._pa(pass_id), u_pa=self.moe_up._pa(pass_id),
+            )
             mid_rot = fused_inv1152_swiglu_fwd1152(g_rot, u_rot, self.moe_mid_signs)
-            dn_rot = self.moe_down.forward_b1(mid_rot, idx, pass_id, shared_x=False, persistent_80tg=persistent_80tg)
+            dn_rot = self.moe_down.forward_down_b1(mid_rot, idx, pass_id)
             return dn_rot, rw
 
-        if t <= 6:
-            uniq_e, r_offs, s_rt = gpu_build_dedup_csr(idx)
-            g_rot, u_rot = var_tg8k_moe_gate_up_dedup_smallb(
+        if t <= 7:
+            idx, rw, uniq_e, r_offs, s_rt = fused_router_32tg_topk8_dedup(
+                m_raw, self.router_w, self.router_b, build_dedup=True,
+            )
+            g_rot, u_rot = aosoa_moe_gate_up_dedup_smallb(
                 m_mix,
                 self.moe_gate.arena, self.moe_gate.offsets, self.moe_gate.rates,
                 self.moe_gate.cids, self.moe_gate.luts, self.moe_gate.row_alpha,
@@ -734,8 +750,10 @@ class CoastlineInkling2Layer:
                 g_pa=self.moe_gate._pa(pass_id), u_pa=self.moe_up._pa(pass_id),
             )
             mid_rot = fused_inv1152_swiglu_fwd1152(g_rot, u_rot, self.moe_mid_signs)
-            dn_rot = self.moe_down.forward_smallb(mid_rot, uniq_e, r_offs, s_rt, t, pass_id, shared_x=False)
+            dn_rot = self.moe_down.forward_down_smallb(mid_rot, uniq_e, r_offs, s_rt, t, pass_id)
             return dn_rot, rw
+
+        idx, rw = fused_sigmoid_topk8_router(m_raw, self.router_w, self.router_b)
 
         # Prefill (T > 6): unpack ONLY active unique experts in chunks and run matrix-unit gather_mm!
         flat_e = np.array(idx.reshape(-1), dtype=np.int32)
@@ -790,12 +808,16 @@ class CoastlineInkling2Layer:
         *,
         messages: Optional[mx.array] = None,  # [T, 4, 2304] fp32
         persistent_80tg: bool = False,
+        meta_local: Optional[mx.array] = None,
+        meta_global: Optional[mx.array] = None,
+        u12_t: Optional[mx.array] = None,
+        u36_t: Optional[mx.array] = None,
     ) -> mx.array:
         cfg = self.cfg
         t = int(hidden.shape[0])
         block_residual = hidden
 
-        # 1) Attention input (Block AttnRes + optional MessageGate + RMSNorm + Mix2304)
+        # 1) Attention input (Zero-Stack Block AttnRes + optional Row-Parallel MessageGate + RMSNorm + Mix2304)
         if self.attention_input_query is None:
             # Layer 0: no AttnRes, sliding, no messages
             q_raw, q_mix = fused_attnres_msggate_norm_mix2304(
@@ -804,6 +826,34 @@ class CoastlineInkling2Layer:
             )
             k_raw = v_raw = q_raw
             k_mix = v_mix = q_mix
+        elif t <= 7:
+            attn_states = [*blocks, hidden]
+            if messages is not None:
+                qkv_raw, qkv_mix = fused_attnres_rowpar_msggate_norm_mix2304_nblk(
+                    attn_states, self.attention_input_query, messages[:, :3, :],
+                    self.attn_mg_down_3, self.attn_mg_fg_3, self.qkv_norm_w,
+                    self.attn_perm, self.attn_in_signs,
+                    n_gates=3, shared_query=self.is_sliding, shared_norm_w=self.is_sliding,
+                )
+                q_raw, k_raw, v_raw = qkv_raw[:, 0, :], qkv_raw[:, 1, :], qkv_raw[:, 2, :]
+                q_mix, k_mix, v_mix = qkv_mix[:, 0, :], qkv_mix[:, 1, :], qkv_mix[:, 2, :]
+            elif self.is_sliding:
+                q_raw, q_mix = fused_attnres_norm_mix2304_nblk(
+                    attn_states, self.attention_input_query, self.input_layernorm_w,
+                    perm=self.attn_perm, signs=self.attn_in_signs,
+                    n_gates=1, shared_norm_w=True,
+                )
+                k_raw = v_raw = q_raw
+                k_mix = v_mix = q_mix
+            else:
+                # Full-attention non-MG (L5, L11 p0, L17 p0, L23): 1 launch for all 3 (q, k, v)!
+                qkv_raw, qkv_mix = fused_attnres_norm_mix2304_nblk(
+                    attn_states, self.attention_input_query, self.qkv_norm_w,
+                    perm=self.attn_perm, signs=self.attn_in_signs,
+                    n_gates=3, shared_norm_w=False,
+                )
+                q_raw, k_raw, v_raw = qkv_raw[:, 0, :], qkv_raw[:, 1, :], qkv_raw[:, 2, :]
+                q_mix, k_mix, v_mix = qkv_mix[:, 0, :], qkv_mix[:, 1, :], qkv_mix[:, 2, :]
         else:
             states_attn = mx.stack([*blocks, hidden], axis=0)  # [n_blk, T, 2304]
             if self.is_sliding:
@@ -818,20 +868,22 @@ class CoastlineInkling2Layer:
                     q_raw, q_mix = fused_attnres_msggate_norm_mix2304(
                         states_attn, self.attention_input_query, self.input_layernorm_w,
                         perm=self.attn_perm, signs=self.attn_in_signs,
-                        msg=messages[:, 0, :], mg_down=self.q_mg_down, mg_forget=self.q_mg_forget, mg_gain=self.q_mg_gain,
+                        msg=messages[:, 0, :], mg_down=self.attn_mg_down_3[0:64],
+                        mg_forget=self.attn_mg_fg_3[0, :, :64], mg_gain=self.attn_mg_fg_3[0, :, 64:],
                     )
                     k_raw, k_mix = fused_attnres_msggate_norm_mix2304(
                         states_attn, self.attention_input_query, self.input_layernorm_w,
                         perm=self.attn_perm, signs=self.attn_in_signs,
-                        msg=messages[:, 1, :], mg_down=self.k_mg_down, mg_forget=self.k_mg_forget, mg_gain=self.k_mg_gain,
+                        msg=messages[:, 1, :], mg_down=self.attn_mg_down_3[64:128],
+                        mg_forget=self.attn_mg_fg_3[1, :, :64], mg_gain=self.attn_mg_fg_3[1, :, 64:],
                     )
                     v_raw, v_mix = fused_attnres_msggate_norm_mix2304(
                         states_attn, self.attention_input_query, self.input_layernorm_w,
                         perm=self.attn_perm, signs=self.attn_in_signs,
-                        msg=messages[:, 2, :], mg_down=self.v_mg_down, mg_forget=self.v_mg_forget, mg_gain=self.v_mg_gain,
+                        msg=messages[:, 2, :], mg_down=self.attn_mg_down_3[128:192],
+                        mg_forget=self.attn_mg_fg_3[2, :, :64], mg_gain=self.attn_mg_fg_3[2, :, 64:],
                     )
             else:
-                # Full-attention layer (L5, L11, L17, L23): 3 AttnRes queries + 3 separate layernorms
                 if messages is None:
                     q_raw, q_mix = fused_attnres_msggate_norm_mix2304(
                         states_attn, self.attention_input_query[0], self.q_norm_w,
@@ -849,69 +901,84 @@ class CoastlineInkling2Layer:
                     q_raw, q_mix = fused_attnres_msggate_norm_mix2304(
                         states_attn, self.attention_input_query[0], self.q_norm_w,
                         perm=self.attn_perm, signs=self.attn_in_signs,
-                        msg=messages[:, 0, :], mg_down=self.q_mg_down, mg_forget=self.q_mg_forget, mg_gain=self.q_mg_gain,
+                        msg=messages[:, 0, :], mg_down=self.attn_mg_down_3[0:64],
+                        mg_forget=self.attn_mg_fg_3[0, :, :64], mg_gain=self.attn_mg_fg_3[0, :, 64:],
                     )
                     k_raw, k_mix = fused_attnres_msggate_norm_mix2304(
                         states_attn, self.attention_input_query[1], self.k_norm_w,
                         perm=self.attn_perm, signs=self.attn_in_signs,
-                        msg=messages[:, 1, :], mg_down=self.k_mg_down, mg_forget=self.k_mg_forget, mg_gain=self.k_mg_gain,
+                        msg=messages[:, 1, :], mg_down=self.attn_mg_down_3[64:128],
+                        mg_forget=self.attn_mg_fg_3[1, :, :64], mg_gain=self.attn_mg_fg_3[1, :, 64:],
                     )
                     v_raw, v_mix = fused_attnres_msggate_norm_mix2304(
                         states_attn, self.attention_input_query[2], self.v_norm_w,
                         perm=self.attn_perm, signs=self.attn_in_signs,
-                        msg=messages[:, 2, :], mg_down=self.v_mg_down, mg_forget=self.v_mg_forget, mg_gain=self.v_mg_gain,
+                        msg=messages[:, 2, :], mg_down=self.attn_mg_down_3[128:192],
+                        mg_forget=self.attn_mg_fg_3[2, :, :64], mg_gain=self.attn_mg_fg_3[2, :, 64:],
                     )
 
-        # 2) Q, Gate, K, V 3.00 bpw projections + inverse output basis + short-conv + rel_proj/sink
+        # 2) Q, Gate, K, V 3.00 bpw projections + heterogeneous post-proj + GQA + o_proj + MLP prologue
         snap = cache._rollback_snap
         save_hist = snap is not None
         kv_cache = cache.kv[visit_idx]
         q_start_abs = kv_cache.offset
+        mlp_done = False
 
-        if t <= 6:
-            q_rot, g_rot, k_rot, v_rot = var_tg8k_dense_qkvg(
-                q_mix, k_mix, v_mix,
+        if t <= 7:
+            q_rot, g_rot, k_rot, v_rot, r_raw, sinks = aosoa_u4_dense_qkvg_rel_sink(
+                q_mix, k_mix, v_mix, q_raw, self.rel_sink_w,
                 self.q_proj.bits, self.q_proj.lut, self.q_proj.row_alpha,
                 self.g_proj.bits, self.g_proj.lut, self.g_proj.row_alpha,
                 self.k_proj.bits, self.k_proj.lut, self.k_proj.row_alpha,
                 self.v_proj.bits, self.v_proj.lut, self.v_proj.row_alpha,
             )
-            q_h, g_lin = fused_qg_inv3072_clip(
-                q_rot, g_rot, self.q_out_signs, self.g_out_signs, self.q_scale,
-                is_sliding=self.is_sliding, q_start_abs=q_start_abs,
-            )
-            k_h, v_h, cache.k_conv[visit_idx], cache.v_conv[visit_idx], kh, vh = fused_kv_inv1024_sconv_norm(
-                k_rot, v_rot, self.k_out_signs, self.v_out_signs,
+            _u12t = u12_t if u12_t is not None else unitary_small_mx(12, transpose=True)
+            _meta_use = meta_local if kv_cache.is_ring else meta_global
+            q_h, g_lin, k_h, v_h, cache.k_conv[visit_idx], cache.v_conv[visit_idx], kh, vh = fused_qkvg_post_proj(
+                q_rot, g_rot, k_rot, v_rot,
+                self.q_out_signs, self.g_out_signs, self.k_out_signs, self.v_out_signs,
+                self.q_scale_flat, _u12t,
                 cache.k_conv[visit_idx], cache.v_conv[visit_idx],
-                self.k_sconv_w, self.v_sconv_w,
+                self.k_sconv_w_flat, self.v_sconv_w_flat,
                 is_dynamic=not self.is_sliding,
                 k_raw=k_raw, v_raw=v_raw,
                 k_wproj=self.k_sconv_wproj, v_wproj=self.v_sconv_wproj,
+                meta_g=_meta_use,
                 save_hist=save_hist,
             )
             if save_hist:
                 snap["k_hist"][visit_idx] = kh
                 snap["v_hist"][visit_idx] = vh
-            rel_logits, sinks = fused_rel_sink_prep(
-                q_raw, self.rel_linear_w, self.rel_scale, self.rel_proj, self.sink_proj_w,
-                is_sliding=self.is_sliding, q_start_abs=q_start_abs,
-            )
             n_valid, oldest, q_abs, k_abs = kv_cache.append(k_h, v_h)
-            attn_gated = gqa_online_decode(
-                q_h, kv_cache.k, kv_cache.v, rel_logits, sinks, g_lin,
+            attn_gated = gqa_online_decode_rel(
+                q_h, kv_cache.k, kv_cache.v, r_raw, self.rel_scale, self.rel_proj_t, sinks, g_lin,
                 is_ring=kv_cache.is_ring, n_valid=n_valid, oldest=oldest,
-                q_start_abs=q_abs, k_start_abs=k_abs,
+                q_start_abs=q_abs, k_start_abs=k_abs, meta_mx=_meta_use,
             )
             o_in = orthogonal_mix_3072(attn_gated, self.o_in_signs, inverse=False, out_dtype=mx.float32)
             o_rot = self.o_proj(o_in)
-            residual, cache.attn_conv[visit_idx], ah = fused_inv2304_sconv_res(
-                o_rot, self.o_out_signs, cache.attn_conv[visit_idx], self.post_attn_conv_w,
-                block_residual=None if self.is_block_boundary else block_residual,
-                save_hist=save_hist,
-            )
-            if save_hist:
-                snap["attn_hist"][visit_idx] = ah
             local_blocks = [*blocks, block_residual] if self.is_block_boundary else blocks
+            if messages is None:
+                # Fused o_proj epilogue -> MLP AttnRes+RMSNorm+Mix2304 in 1 launch (24 non-MG visits)!
+                _u36t = u36_t if u36_t is not None else unitary_small_mx(36, transpose=True)
+                residual, cache.attn_conv[visit_idx], m_raw, m_mix, ah = fused_inv2304_sconv_res_to_mlp(
+                    o_rot, self.o_out_signs, _u36t, cache.attn_conv[visit_idx], self.post_attn_conv_w,
+                    local_blocks, self.mlp_input_query, self.post_attention_layernorm_w,
+                    self.moe_perm, self.moe_in_signs,
+                    block_residual=None if self.is_block_boundary else block_residual,
+                    save_hist=save_hist,
+                )
+                if save_hist:
+                    snap["attn_hist"][visit_idx] = ah
+                mlp_done = True
+            else:
+                residual, cache.attn_conv[visit_idx], ah = fused_inv2304_sconv_res(
+                    o_rot, self.o_out_signs, cache.attn_conv[visit_idx], self.post_attn_conv_w,
+                    block_residual=None if self.is_block_boundary else block_residual,
+                    save_hist=save_hist,
+                )
+                if save_hist:
+                    snap["attn_hist"][visit_idx] = ah
         else:
             q_lin = orthogonal_mix_3072(self.q_proj(q_mix), self.q_out_signs, inverse=True, out_dtype=mx.bfloat16)
             g_lin = orthogonal_mix_3072(self.g_proj(q_mix), self.g_out_signs, inverse=True, out_dtype=mx.bfloat16)
@@ -931,14 +998,14 @@ class CoastlineInkling2Layer:
             k_h = _l2_clip(k_c.reshape(t, 8, 128), cfg.qk_l2_clip_threshold)
             v_h = mx.fast.rms_norm(v_c.reshape(t, 8, 128).astype(mx.float32), None, cfg.rms_norm_eps).astype(mx.bfloat16)
 
-            r_lin = (q_raw @ self.rel_linear_w.T).reshape(t, 24, cfg.d_rel)
+            r_lin = (q_raw @ self.rel_sink_w[:384].T).reshape(t, 24, cfg.d_rel)
             r_h = _l2_clip(r_lin, cfg.rel_l2_clip_threshold, self.rel_scale)
             if not self.is_sliding:
                 pos = mx.arange(q_start_abs, q_start_abs + t, dtype=mx.int32)
                 q_h = _log_scale(q_h, pos, cfg.log_scaling_alpha, cfg.log_scaling_n_floor)
                 r_h = _log_scale(r_h, pos, cfg.log_scaling_alpha, cfg.log_scaling_n_floor)
-            rel_logits = (r_h.astype(mx.float32) @ self.rel_proj)
-            sinks = (q_raw @ self.sink_proj_w.T).astype(mx.float32)
+            rel_logits = (r_h.astype(mx.float32) @ self.rel_proj_t.T)
+            sinks = (q_raw @ self.rel_sink_w[384:].T).astype(mx.float32)
 
             n_valid, oldest, q_abs, k_abs = kv_cache.append(k_h, v_h)
             k_chron, v_chron = kv_cache.fetch_chronological()
@@ -966,22 +1033,33 @@ class CoastlineInkling2Layer:
                 local_blocks = blocks
 
         # 3) MLP AttnRes + optional MessageGate + RMSNorm + Mix2304
-        states_mlp = mx.stack([*local_blocks, residual], axis=0)
-        if messages is None:
-            m_raw, m_mix = fused_attnres_msggate_norm_mix2304(
-                states_mlp, self.mlp_input_query, self.post_attention_layernorm_w,
-                perm=self.moe_perm, signs=self.moe_in_signs,
-            )
-        else:
-            m_raw, m_mix = fused_attnres_msggate_norm_mix2304(
-                states_mlp, self.mlp_input_query, self.post_attention_layernorm_w,
-                perm=self.moe_perm, signs=self.moe_in_signs,
-                msg=messages[:, 3, :], mg_down=self.mlp_mg_down, mg_forget=self.mlp_mg_forget, mg_gain=self.mlp_mg_gain,
-            )
+        if not mlp_done:
+            if t <= 7 and messages is not None:
+                m_raw3, m_mix3 = fused_attnres_rowpar_msggate_norm_mix2304_nblk(
+                    [*local_blocks, residual], self.mlp_input_query, messages[:, 3:4, :],
+                    self.mlp_mg_down, self.mlp_mg_fg, self.post_attention_layernorm_w,
+                    self.moe_perm, self.moe_in_signs,
+                    n_gates=1, shared_query=True, shared_norm_w=True,
+                )
+                m_raw, m_mix = m_raw3[:, 0, :], m_mix3[:, 0, :]
+            else:
+                states_mlp = mx.stack([*local_blocks, residual], axis=0)
+                if messages is None:
+                    m_raw, m_mix = fused_attnres_msggate_norm_mix2304(
+                        states_mlp, self.mlp_input_query, self.post_attention_layernorm_w,
+                        perm=self.moe_perm, signs=self.moe_in_signs,
+                    )
+                else:
+                    m_raw, m_mix = fused_attnres_msggate_norm_mix2304(
+                        states_mlp, self.mlp_input_query, self.post_attention_layernorm_w,
+                        perm=self.moe_perm, signs=self.moe_in_signs,
+                        msg=messages[:, 3, :], mg_down=self.mlp_mg_down,
+                        mg_forget=self.mlp_mg_fg[0, :, :64], mg_gain=self.mlp_mg_fg[0, :, 64:],
+                    )
 
         # 4) MoE + post-MLP 4-tap short-conv + residual
         dn_rot, rw = self._run_moe_down_rot(m_raw, m_mix, pass_id, persistent_80tg=persistent_80tg)
-        if t <= 6:
+        if t <= 7:
             out_x, cache.mlp_conv[visit_idx], mh = fused_top8_inv2304_sconv_res(
                 dn_rot, rw, self.moe_out_signs, cache.mlp_conv[visit_idx],
                 self.post_mlp_conv_w, residual, save_hist=save_hist,
@@ -1029,15 +1107,23 @@ class CoastlineInkling2Model:
         self.head_perm = tensors["head.perm"].astype(mx.int16)
         self.head_signs = sign_vector_mx(cfg.hidden_size, HEAD_BASIS_SEED)
         self.lm_head = CoastlineVariableLinear(
-            tensors["head.bits"], tensors["head.lut"], tensors["head.row_alpha"],
+            tensors.pop("head.bits"), tensors["head.lut"], tensors["head.row_alpha"],
             cfg.vocab_size, cfg.hidden_size, None,
         )
+        mx.eval(self.lm_head.bits)
 
-        # 24 physical layers
-        self.layers: List[CoastlineInkling2Layer] = [
-            CoastlineInkling2Layer(l, cfg, tensors, raw_rates[l])
-            for l in range(cfg.num_hidden_layers)
-        ]
+        # Pre-cached small orthogonal factors (zero per-visit lookup overhead!)
+        self._u12_t = unitary_small_mx(12, transpose=True)
+        self._u36_t = unitary_small_mx(36, transpose=True)
+        self.message_query_flat = self.message_query.reshape(48, cfg.hidden_size)
+
+        # 24 physical layers (evaluate repack in small batches so transient peak load RAM stays low!)
+        self.layers: List[CoastlineInkling2Layer] = []
+        for l in range(cfg.num_hidden_layers):
+            lyr = CoastlineInkling2Layer(l, cfg, tensors, raw_rates[l])
+            self.layers.append(lyr)
+            if (l + 1) % 4 == 0:
+                mx.eval([a for x in self.layers[-4:] for a in x.arrays()])
 
     @property
     def state(self) -> List[mx.array]:
@@ -1067,15 +1153,22 @@ class CoastlineInkling2Model:
         logits = self.lm_head(h_mix, softcap_vocab=sc_v)
         return logits[..., : self.config.unpadded_vocab_size]
 
+    def compute_greedy_argmax(self, hidden: mx.array) -> Tuple[mx.array, mx.array]:
+        """On-chip fused softcap+argmax for `B = 1..7` (0 full-vocab DRAM logit writes!)."""
+        h_mix = orthogonal_mix_2304(hidden, self.head_signs, self.head_perm, inverse=False, out_dtype=mx.float32)
+        return aosoa_u4_lm_head_argmax(
+            h_mix, self.lm_head.bits, self.lm_head.lut, self.lm_head.row_alpha,
+            unpadded_vocab=self.config.unpadded_vocab_size,
+        )
+
     def _compute_pass_messages(self, prev_blocks: List[mx.array], prev_h: mx.array) -> mx.array:
         """Vectorized 48-query message AttentionResidual across all 12 core layers -> `[T, 12, 4, 2304]`."""
         t = int(prev_h.shape[0])
-        if t <= 6:
-            states = mx.stack([*prev_blocks, prev_h], axis=0)  # [n_s, T, 2304]
-            return fused_pass_messages(states, self.message_query)
+        if t <= 7:
+            return fused_pass_messages_nblk([*prev_blocks, prev_h], self.message_query_flat)
         stacked = mx.stack([*prev_blocks, prev_h], axis=-2).astype(mx.float32)  # [T, n_s, 2304]
         normed = mx.fast.rms_norm(stacked, None, self.config.rms_norm_eps)
-        q_all = self.message_query.reshape(48, self.config.hidden_size)  # [48, 2304]
+        q_all = self.message_query_flat  # [48, 2304]
         scores = (q_all[None, :, :] @ normed.swapaxes(-1, -2)) * (self.config.hidden_size ** -0.5)
         w = mx.softmax(scores, axis=-1)
         out = w @ normed  # [T, 48, 2304]
@@ -1092,13 +1185,30 @@ class CoastlineInkling2Model:
         if cache is None:
             cache = self.make_cache()
         ids = input_ids.reshape(-1)
+        t_cur = int(ids.shape[0])
         x = self.embed(ids)  # [T, 2304] bf16
         cfg = self.config
         start, end = cfg.core_start, cfg.core_end
 
+        # Pre-compute the ONLY 2 unique KV metadata arrays ONCE for all 48 visits (40 local + 8 global)!
+        meta_local = meta_global = None
+        if t_cur <= 7:
+            kv0 = cache.kv[0]
+            q_abs0 = kv0.offset
+            w = cfg.sliding_window_size
+            new_off = q_abs0 + t_cur
+            n_val_l = min(new_off, w)
+            new_ptr = (kv0.ring_ptr + t_cur) & (w - 1)
+            oldest_l = new_ptr if new_off >= w else 0
+            k_abs_l = new_off - n_val_l
+            meta_local = mx.array([n_val_l, oldest_l, q_abs0, k_abs_l], dtype=mx.int32)
+            meta_global = mx.array([new_off, 0, q_abs0, 0], dtype=mx.int32)
+
         blocks: List[mx.array] = []
         taps_dict: Dict[int, mx.array] = {}
         visit = 0
+        u12_t = self._u12_t
+        u36_t = self._u36_t
 
         def _run_visit(lid: int, pass_id: int, cur_x: mx.array, cur_blocks: List[mx.array], msgs: Optional[mx.array] = None):
             nonlocal visit
@@ -1110,6 +1220,8 @@ class CoastlineInkling2Model:
             out_x = lyr(
                 cur_x, cur_blocks, cache, v_idx, pass_id,
                 messages=msgs, persistent_80tg=self.persistent_80tg,
+                meta_local=meta_local, meta_global=meta_global,
+                u12_t=u12_t, u36_t=u36_t,
             )
             if lyr.is_block_boundary:
                 cur_blocks.append(cur_x)
@@ -1141,11 +1253,17 @@ class CoastlineInkling2Model:
         for lid in range(end, cfg.num_hidden_layers):
             x = _run_visit(lid, 0, x, blocks)
 
-        # Final Block AttnRes + Norm (visit 48)
-        states_fin = mx.stack([*blocks, x], axis=0)
-        h_fin, _ = fused_attnres_msggate_norm_mix2304(
-            states_fin, self.final_input_query, self.final_norm_w,
-        )
+        # Final Block AttnRes + Norm (visit 48, zero-stack!)
+        if t_cur <= 7:
+            h_fin, _ = fused_attnres_norm_mix2304_nblk(
+                [*blocks, x], self.final_input_query, self.final_norm_w,
+                n_gates=1, shared_norm_w=True,
+            )
+        else:
+            states_fin = mx.stack([*blocks, x], axis=0)
+            h_fin, _ = fused_attnres_msggate_norm_mix2304(
+                states_fin, self.final_input_query, self.final_norm_w,
+            )
         if capture_taps:
             taps_dict[48] = h_fin
             taps = mx.stack([taps_dict[v] for v in DSPARK_TAP_VISITS], axis=0)  # [4, T, 2304]

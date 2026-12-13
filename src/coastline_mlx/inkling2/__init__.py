@@ -2,6 +2,18 @@
 
 from __future__ import annotations
 
+from coastline_mlx.inkling2.aosoa import (
+    aosoa_moe_down_b1,
+    aosoa_moe_down_dedup_smallb,
+    aosoa_moe_gate_up_b1,
+    aosoa_moe_gate_up_dedup_smallb,
+    aosoa_u4_dense_gemv,
+    aosoa_u4_dense_qkvg_rel_sink,
+    aosoa_u4_lm_head_argmax,
+    aosoa_u4_unpack_dense_f16,
+    repack_dense_300_u4,
+    repack_moe_arena_aosoa32,
+)
 from coastline_mlx.inkling2.basis import (
     EMBED_BASIS_SEED,
     HEAD_BASIS_SEED,
@@ -51,6 +63,16 @@ from coastline_mlx.inkling2.speculator import (
 )
 
 __all__ = [
+    "aosoa_moe_down_b1",
+    "aosoa_moe_down_dedup_smallb",
+    "aosoa_moe_gate_up_b1",
+    "aosoa_moe_gate_up_dedup_smallb",
+    "aosoa_u4_dense_gemv",
+    "aosoa_u4_dense_qkvg_rel_sink",
+    "aosoa_u4_lm_head_argmax",
+    "aosoa_u4_unpack_dense_f16",
+    "repack_dense_300_u4",
+    "repack_moe_arena_aosoa32",
     "BYTES_PER_BLOCK",
     "CANONICAL_RATES",
     "QUAD_BITS",

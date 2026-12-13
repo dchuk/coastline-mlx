@@ -1864,19 +1864,1678 @@ def fused_pass_messages(states: mx.array, message_query: mx.array) -> mx.array:
     return out.reshape(t, 12, 4, 2304)
 
 
+# ---------------------------------------------------------------------------
+# 10. Stage 2: 40-Core Row-Parallel MessageGates, On-the-Fly RelPos GQA & 32-TG Router+Dedup
+# ---------------------------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=None)
+def _get_fused_attnres_prep_mg_kernel(n_gates: int, shared_query: bool):
+    """Prepare `(h_out [B, G, 2304] fp32, hm_bf16 [B, G, 4608] bf16)` for row-parallel MessageGates."""
+    q_off_expr = "0ul" if shared_query else "ulong(g_idx) * 2304ul"
+    src = f"""
+        threadgroup float smem[18];
+        const uint g_idx = threadgroup_position_in_grid.x; // 0..G-1
+        const uint b_idx = threadgroup_position_in_grid.y; // 0..B-1
+        const uint tid = thread_position_in_threadgroup.x; // 0..287 (9 SGs)
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint blk_off = sg * 256u;
+        const uint n_blk = uint(states_shape[0]);
+        const uint b_tot = uint(states_shape[1]);
+
+        float q[8];
+        const ulong q_base = {q_off_expr};
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            q[i] = query[q_base + ulong(pos)];
+        }}
+
+        float logits[8];
+        float inv_rms_k[8];
+        float max_l = -1e30f;
+        for (uint k = 0u; k < n_blk; ++k) {{
+            ulong soff = (ulong(k) * ulong(b_tot) + ulong(b_idx)) * 2304ul;
+            float sq = 0.0f, dt = 0.0f;
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint i = 0u; i < 8u; ++i) {{
+                uint pos = blk_off + i * 32u + lane;
+                float sv = states[soff + ulong(pos)];
+                sq = metal::fma(sv, sv, sq);
+                dt = metal::fma(sv, q[i], dt);
+            }}
+            sq = metal::simd_sum(sq);
+            dt = metal::simd_sum(dt);
+            if (lane == 0u) {{ smem[sg] = sq; smem[9u + sg] = dt; }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot_sq = smem[0]+smem[1]+smem[2]+smem[3]+smem[4]+smem[5]+smem[6]+smem[7]+smem[8];
+            float tot_dt = smem[9]+smem[10]+smem[11]+smem[12]+smem[13]+smem[14]+smem[15]+smem[16]+smem[17];
+            float ir = metal::rsqrt(tot_sq / 2304.0f + 1e-6f);
+            inv_rms_k[k] = ir;
+            float lg = (tot_dt * ir) * {_INV_SQRT_2304:.9g}f;
+            logits[k] = lg;
+            max_l = max(max_l, lg);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        float sum_e = 0.0f;
+        for (uint k = 0u; k < n_blk; ++k) {{
+            logits[k] = metal::exp(logits[k] - max_l);
+            sum_e += logits[k];
+        }}
+        float inv_e = 1.0f / sum_e;
+        float h[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+        for (uint k = 0u; k < n_blk; ++k) {{
+            float w = (logits[k] * inv_e) * inv_rms_k[k];
+            ulong soff = (ulong(k) * ulong(b_tot) + ulong(b_idx)) * 2304ul;
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint i = 0u; i < 8u; ++i) {{
+                uint pos = blk_off + i * 32u + lane;
+                h[i] = metal::fma(w, states[soff + ulong(pos)], h[i]);
+            }}
+        }}
+
+        ulong m_off = (ulong(b_idx) * {n_gates}ul + ulong(g_idx)) * 2304ul;
+        float m[8];
+        float h_sq = 0.0f, m_sq = 0.0f;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            float mv = msg[m_off + ulong(pos)];
+            m[i] = mv;
+            h_sq = metal::fma(h[i], h[i], h_sq);
+            m_sq = metal::fma(mv, mv, m_sq);
+        }}
+        h_sq = metal::simd_sum(h_sq);
+        m_sq = metal::simd_sum(m_sq);
+        if (lane == 0u) {{ smem[sg] = h_sq; smem[9u + sg] = m_sq; }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_h = smem[0]+smem[1]+smem[2]+smem[3]+smem[4]+smem[5]+smem[6]+smem[7]+smem[8];
+        float tot_m = smem[9]+smem[10]+smem[11]+smem[12]+smem[13]+smem[14]+smem[15]+smem[16]+smem[17];
+        float inv_h = metal::rsqrt(tot_h / 2304.0f + 1e-6f);
+        float inv_m = metal::rsqrt(tot_m / 2304.0f + 1e-6f);
+
+        ulong hm_off = (ulong(b_idx) * {n_gates}ul + ulong(g_idx)) * 4608ul;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            h_out[m_off + ulong(pos)] = h[i];
+            hm_bf16[hm_off + ulong(pos)] = bfloat16_t(h[i] * inv_h);
+            hm_bf16[hm_off + 2304ul + ulong(pos)] = bfloat16_t(m[i] * inv_m);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_ar_prep_mg_g{n_gates}_sq{int(shared_query)}",
+        input_names=["states", "query", "msg"],
+        output_names=["h_out", "hm_bf16"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_fused_msggate_down_nway_kernel(b_const: int, n_gates: int):
+    """Row-parallel MessageGate down_proj (`n_gates * 16` TGs x 4 SGs = 1 SG/row, 40-core saturation)."""
+    inits = "\n".join(f"float a_{j} = 0.0f;" for j in range(b_const))
+    ptrs = "\n".join(
+        f"const device bfloat16_t* x{j} = hm_bf16 + (ulong({j}) * {n_gates}ul + ulong(g_idx)) * 4608ul;"
+        for j in range(b_const)
+    )
+    fmas = "\n".join(
+        f"""{{
+            const device bfloat16_t* xp = x{j} + c;
+            a_{j} = metal::fma(w0, float(xp[0]), a_{j});
+            a_{j} = metal::fma(w1, float(xp[1]), a_{j});
+            a_{j} = metal::fma(w2, float(xp[2]), a_{j});
+            a_{j} = metal::fma(w3, float(xp[3]), a_{j});
+        }}"""
+        for j in range(b_const)
+    )
+    writes = "\n".join(
+        f"""{{
+            float dot = metal::simd_sum(a_{j});
+            if (lane == 0u) z_out[(ulong({j}) * {n_gates}ul + ulong(g_idx)) * 64ul + ulong(r_idx)] = bfloat16_t(dot);
+        }}"""
+        for j in range(b_const)
+    )
+    src = f"""
+        const uint tid = thread_position_in_threadgroup.x; // 0..127 (4 SGs)
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint row = threadgroup_position_in_grid.x * 4u + sg; // 0 .. n_gates*64 - 1
+        if (row >= {n_gates * 64}u) return;
+        const uint g_idx = row >> 6;
+        const uint r_idx = row & 63u;
+        const device bfloat16_t* wr = down_w + ulong(row) * 4608ul;
+        {inits}
+        {ptrs}
+        for (uint c = lane * 4u; c < 4608u; c += 128u) {{
+            float w0 = float(wr[c]);
+            float w1 = float(wr[c + 1u]);
+            float w2 = float(wr[c + 2u]);
+            float w3 = float(wr[c + 3u]);
+            {fmas}
+        }}
+        {writes}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_mg_down_g{n_gates}_b{b_const}",
+        input_names=["hm_bf16", "down_w"],
+        output_names=["z_out"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_fused_msggate_up_nway_kernel(b_const: int, n_gates: int):
+    """Row-parallel MessageGate forget/gain up_proj (`n_gates * 36` TGs x 4 SGs, 16 rows/SG, half-warp 256-B coalesced!)."""
+    z_loads = "\n".join(
+        f"float z{j}_0 = float(tg_z[{j} * 64 + z_off]), z{j}_1 = float(tg_z[{j} * 64 + z_off + 1u]), "
+        f"z{j}_2 = float(tg_z[{j} * 64 + z_off + 2u]), z{j}_3 = float(tg_z[{j} * 64 + z_off + 3u]);"
+        for j in range(b_const)
+    )
+    dot_body = []
+    for j in range(b_const):
+        dot_body.append(f"""{{
+            float d = metal::fma(w0, z{j}_0, metal::fma(w1, z{j}_1, metal::fma(w2, z{j}_2, w3 * z{j}_3)));
+            d += metal::simd_shuffle_xor(d, ushort(1));
+            d += metal::simd_shuffle_xor(d, ushort(2));
+            d += metal::simd_shuffle_xor(d, ushort(4));
+            d += metal::simd_shuffle_xor(d, ushort(8));
+            float ga = metal::simd_shuffle(d, ushort(16));
+            if (lane == 0u) {{
+                ulong off = (ulong({j}) * {n_gates}ul + ulong(g_idx)) * 2304ul + ulong(ch);
+                y_out[off] = (1.0f - metal::tanh(d)) * h_in[off] + metal::tanh(ga) * msg_in[off];
+            }}
+        }}""")
+    src = f"""
+        const uint tgx = threadgroup_position_in_grid.x; // 0 .. n_gates*36 - 1
+        const uint g_idx = tgx / 36u;
+        const uint local_tg = tgx - g_idx * 36u;
+        const uint tid = thread_position_in_threadgroup.x; // 0..127 (4 SGs)
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+
+        // Cache z[0..B-1, g_idx, 0..63] in TG SRAM (<= 1.8 KB)
+        threadgroup bfloat16_t tg_z[{b_const} * 64];
+        for (uint i = tid; i < {b_const * 64}u; i += 128u) {{
+            uint b = i >> 6;
+            uint r = i & 63u;
+            tg_z[i] = z_in[(ulong(b) * {n_gates}ul + ulong(g_idx)) * 64ul + ulong(r)];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // lane 0..15 -> forget[0..63] (4 bf16/lane), lane 16..31 -> gain[0..63] (4 bf16/lane)
+        const uint z_off = (lane & 15u) * 4u;
+        const uint w_col = lane * 4u;
+        {z_loads}
+
+        const uint ch_base = (local_tg * 4u + sg) * 16u;
+        const device bfloat16_t* wg_base = fg_w + (ulong(g_idx) * 2304ul + ulong(ch_base)) * 128ul + ulong(w_col);
+        for (uint k = 0u; k < 16u; ++k) {{
+            uint ch = ch_base + k;
+            const device bfloat16_t* wp = wg_base + ulong(k) * 128ul;
+            float w0 = float(wp[0]);
+            float w1 = float(wp[1]);
+            float w2 = float(wp[2]);
+            float w3 = float(wp[3]);
+            {"".join(dot_body)}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_mg_up_g{n_gates}_b{b_const}",
+        input_names=["h_in", "msg_in", "z_in", "fg_w"],
+        output_names=["y_out"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_fused_norm_mix2304_nway_kernel(n_gates: int, shared_norm_w: bool):
+    """RMSNorm + BF16 snap + perm + signs + 9xB_256 for `n_gates` gated streams in 1 launch."""
+    nw_off_expr = "0ul" if shared_norm_w else "ulong(g_idx) * 2304ul"
+    src = f"""
+        threadgroup float smem[9];
+        threadgroup float tg_buf[2304];
+        const uint g_idx = threadgroup_position_in_grid.x; // 0..G-1
+        const uint b_idx = threadgroup_position_in_grid.y; // 0..B-1
+        const uint tid = thread_position_in_threadgroup.x; // 0..287 (9 SGs)
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint blk_off = sg * 256u;
+        const ulong off = (ulong(b_idx) * {n_gates}ul + ulong(g_idx)) * 2304ul;
+        const ulong nw_base = {nw_off_expr};
+
+        float v[8];
+        float nsq = 0.0f;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            float x = y_in[off + ulong(pos)];
+            v[i] = x;
+            nsq = metal::fma(x, x, nsq);
+        }}
+        nsq = metal::simd_sum(nsq);
+        if (lane == 0u) smem[sg] = nsq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = smem[0]+smem[1]+smem[2]+smem[3]+smem[4]+smem[5]+smem[6]+smem[7]+smem[8];
+        float inv_n = metal::rsqrt(tot / 2304.0f + 1e-6f);
+
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            bfloat16_t bv = bfloat16_t(v[i] * inv_n * float(norm_w[nw_base + ulong(pos)]));
+            out_raw[off + ulong(pos)] = bv;
+            tg_buf[pos] = float(bv);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float mv[8];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            mv[i] = tg_buf[uint(perm[pos])] * signs[pos];
+        }}
+        bfly_256_simd(mv, lane);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            out_mix[off + ulong(pos)] = mv[i];
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_norm_mix2304_g{n_gates}_snw{int(shared_norm_w)}",
+        input_names=["y_in", "norm_w", "perm", "signs"],
+        output_names=["out_raw", "out_mix"],
+        source=src,
+        header=BASIS_METAL_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_attnres_rowpar_msggate_norm_mix2304(
+    states: mx.array,     # [n_blk, B, 2304]
+    query: mx.array,      # [2304] if shared_query else [G, 2304]
+    msgs: mx.array,       # [B, G, 2304] fp32
+    down_w: mx.array,     # [G*64, 4608] bf16
+    fg_w: mx.array,       # [G, 2304, 128] bf16
+    norm_w: mx.array,     # [2304] if shared_norm_w else [G, 2304] bf16
+    perm: mx.array,       # [2304] int16
+    signs: mx.array,      # [2304] fp32
+    *,
+    n_gates: int,
+    shared_query: bool,
+    shared_norm_w: bool,
+) -> Tuple[mx.array, mx.array]:
+    """40-core row-parallel BlockAttnRes + MessageGate + RMSNorm + Mix2304 for `B = 1..7`, `G in {1, 3}`."""
+    b = int(states.shape[1])
+    k_prep = _get_fused_attnres_prep_mg_kernel(n_gates, shared_query)
+    h_out, hm_bf16 = k_prep(
+        inputs=[states.astype(mx.float32), query.astype(mx.float32), msgs.astype(mx.float32)],
+        grid=(n_gates * 288, b, 1),
+        threadgroup=(288, 1, 1),
+        output_shapes=[(b, n_gates, 2304), (b, n_gates, 4608)],
+        output_dtypes=[mx.float32, mx.bfloat16],
+    )
+    k_dn = _get_fused_msggate_down_nway_kernel(b, n_gates)
+    z_bf16 = k_dn(
+        inputs=[hm_bf16, down_w],
+        grid=(n_gates * 16 * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b, n_gates, 64)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    k_up = _get_fused_msggate_up_nway_kernel(b, n_gates)
+    y_gated = k_up(
+        inputs=[h_out, msgs.astype(mx.float32), z_bf16, fg_w],
+        grid=(n_gates * 36 * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b, n_gates, 2304)],
+        output_dtypes=[mx.float32],
+    )[0]
+    k_nm = _get_fused_norm_mix2304_nway_kernel(n_gates, shared_norm_w)
+    out_raw, out_mix = k_nm(
+        inputs=[y_gated, norm_w, perm, signs],
+        grid=(n_gates * 288, b, 1),
+        threadgroup=(288, 1, 1),
+        output_shapes=[(b, n_gates, 2304), (b, n_gates, 2304)],
+        output_dtypes=[mx.bfloat16, mx.float32],
+    )
+    return out_raw, out_mix
+
+
+# On-the-fly `dot16` relative position bias inside `gqa_online_decode` (0 `[B,24,1024]` DRAM writes!)
+@functools.lru_cache(maxsize=None)
+def _get_gqa_online_softmax_rel_kernel(is_ring: bool, apply_log_scale: bool):
+    phys_idx = "(oldest + ki) & 1023" if is_ring else "ki"
+    ls_code = r"""
+        if (lane < 16u) {
+            float pos_f = float(q_abs) + 1.0f;
+            float tau = 1.0f + 0.1f * metal::log(max(pos_f * (1.0f / 8192.0f), 1.0f));
+            r_val = float(bfloat16_t(r_val * tau));
+        }
+    """ if apply_log_scale else ""
+    src = f"""
+        const uint head = threadgroup_position_in_grid.x; // 0..23
+        const uint t_idx = threadgroup_position_in_grid.y; // 0..T-1
+        const uint lane = thread_index_in_simdgroup;       // 0..31
+        const uint kv_head = head / 3u;                    // 0..7
+
+        const int n_valid = meta[0];
+        const int oldest = meta[1];
+        const int q_abs = meta[2] + int(t_idx);
+        const int k_start_abs = meta[3];
+        const int max_ki = min(n_valid, q_abs - k_start_abs + 1);
+
+        // Compute L2-clipped (+ optional log-scaled) r_h[16] in lanes 0..15 (10 cycles!)
+        float r_val = 0.0f;
+        if (lane < 16u) {{
+            r_val = float(r_raw[(ulong(t_idx) * 24ul + ulong(head)) * 16ul + ulong(lane)])
+                    * rel_scale[ulong(head) * 16ul + ulong(lane)];
+        }}
+        float r_sq = metal::simd_sum(r_val * r_val);
+        float r_fac = min(8.0f / (metal::sqrt(r_sq) + 1e-6f), 1.0f);
+        if (lane < 16u) {{
+            r_val = float(bfloat16_t(r_val * r_fac));
+        }}
+        {ls_code}
+
+        const ulong q_off = (ulong(t_idx) * 24ul + ulong(head)) * 128ul;
+        const float scale = 0.08838834764831845f; // 1 / sqrt(128)
+        float q0 = float(q[q_off + lane])       * scale;
+        float q1 = float(q[q_off + lane + 32u]) * scale;
+        float q2 = float(q[q_off + lane + 64u]) * scale;
+        float q3 = float(q[q_off + lane + 96u]) * scale;
+
+        float m_max = sinks[ulong(t_idx) * 24ul + ulong(head)];
+        float l_sum = 1.0f;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+        for (int ki = 0; ki < max_ki; ++ki) {{
+            int dist = q_abs - (k_start_abs + ki);
+            if ({'dist >= 1024' if is_ring else 'false'}) continue;
+            int phys = {phys_idx};
+            ulong kv_off = (ulong(phys) * 8ul + ulong(kv_head)) * 128ul;
+            float k0 = float(k_cache[kv_off + lane]);
+            float k1 = float(k_cache[kv_off + lane + 32u]);
+            float k2 = float(k_cache[kv_off + lane + 64u]);
+            float k3 = float(k_cache[kv_off + lane + 96u]);
+
+            float prod = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
+            if (dist >= 0 && dist < 1024 && lane < 16u) {{
+                prod = metal::fma(r_val, rel_proj_t[ulong(dist) * 16ul + ulong(lane)], prod);
+            }}
+            float dot = metal::simd_sum(prod);
+
+            float new_m = max(m_max, dot);
+            float alpha = metal::exp(m_max - new_m);
+            float p = metal::exp(dot - new_m);
+            l_sum = l_sum * alpha + p;
+            o0 = metal::fma(p, float(v_cache[kv_off + lane]),       o0 * alpha);
+            o1 = metal::fma(p, float(v_cache[kv_off + lane + 32u]), o1 * alpha);
+            o2 = metal::fma(p, float(v_cache[kv_off + lane + 64u]), o2 * alpha);
+            o3 = metal::fma(p, float(v_cache[kv_off + lane + 96u]), o3 * alpha);
+            m_max = new_m;
+        }}
+
+        float inv_l = 1.0f / l_sum;
+        ulong g_off = ulong(t_idx) * 3072ul + ulong(head) * 128ul;
+        float g0 = 1.0f / (1.0f + metal::exp(-float(gate[g_off + lane])));
+        float g1 = 1.0f / (1.0f + metal::exp(-float(gate[g_off + lane + 32u])));
+        float g2 = 1.0f / (1.0f + metal::exp(-float(gate[g_off + lane + 64u])));
+        float g3 = 1.0f / (1.0f + metal::exp(-float(gate[g_off + lane + 96u])));
+
+        out[g_off + lane]       = float(bfloat16_t(float(bfloat16_t(o0 * inv_l)) * g0));
+        out[g_off + lane + 32u] = float(bfloat16_t(float(bfloat16_t(o1 * inv_l)) * g1));
+        out[g_off + lane + 64u] = float(bfloat16_t(float(bfloat16_t(o2 * inv_l)) * g2));
+        out[g_off + lane + 96u] = float(bfloat16_t(float(bfloat16_t(o3 * inv_l)) * g3));
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_gqa_online_rel_bf16_ring{int(is_ring)}_ls{int(apply_log_scale)}",
+        input_names=["q", "k_cache", "v_cache", "r_raw", "rel_scale", "rel_proj_t", "sinks", "gate", "meta"],
+        output_names=["out"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def gqa_online_decode_rel(
+    q: mx.array,
+    k_cache: mx.array,
+    v_cache: mx.array,
+    r_raw: mx.array,
+    rel_scale: mx.array,
+    rel_proj_t: mx.array,
+    sinks: mx.array,
+    gate: mx.array,
+    *,
+    is_ring: bool,
+    n_valid: int,
+    oldest: int,
+    q_start_abs: int,
+    k_start_abs: int,
+    meta_mx: Optional[mx.array] = None,
+) -> mx.array:
+    """Online-softmax GQA with on-the-fly `dot16` relative bias (zero `[B,24,1024]` DRAM traffic!)."""
+    t = int(q.shape[0])
+    meta = meta_mx if meta_mx is not None else mx.array([int(n_valid), int(oldest), int(q_start_abs), int(k_start_abs)], dtype=mx.int32)
+    k = _get_gqa_online_softmax_rel_kernel(is_ring, apply_log_scale=not is_ring)
+    return k(
+        inputs=[
+            q,
+            k_cache,
+            v_cache,
+            r_raw,
+            rel_scale,
+            rel_proj_t,
+            sinks,
+            gate,
+            meta,
+        ],
+        grid=(24 * 32, t, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(t, 3072)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+# 32-TG Multi-Row Router GEMV + 1-TG TopK8 & GPU Dedup CSR (`0.000000` B=1..7 exact!)
+@functools.lru_cache(maxsize=None)
+def _get_router_gemv_32tg_kernel(b_const: int):
+    inits = "\n".join(f"float a_{j} = 0.0f;" for j in range(b_const))
+    ptrs = "\n".join(f"const device bfloat16_t* x{j} = x + ulong({j}) * 2304ul;" for j in range(b_const))
+    fmas = "\n".join(
+        f"""{{
+            const device bfloat16_t* xp = x{j} + c;
+            a_{j} = metal::fma(w0, float(xp[0]), a_{j});
+            a_{j} = metal::fma(w1, float(xp[1]), a_{j});
+            a_{j} = metal::fma(w2, float(xp[2]), a_{j});
+            a_{j} = metal::fma(w3, float(xp[3]), a_{j});
+        }}"""
+        for j in range(b_const)
+    )
+    writes = "\n".join(
+        f"""{{
+            float dot = metal::simd_sum(a_{j});
+            if (lane == 0u) scores[ulong({j}) * 128ul + ulong(e)] = dot;
+        }}"""
+        for j in range(b_const)
+    )
+    src = f"""
+        const uint tid = thread_position_in_threadgroup.x; // 0..127 (4 SGs)
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint e = threadgroup_position_in_grid.x * 4u + sg; // 0..127
+        const device bfloat16_t* wr = gate_w + ulong(e) * 2304ul;
+        {inits}
+        {ptrs}
+        for (uint c = lane * 4u; c < 2304u; c += 128u) {{
+            float w0 = float(wr[c]);
+            float w1 = float(wr[c + 1u]);
+            float w2 = float(wr[c + 2u]);
+            float w3 = float(wr[c + 3u]);
+            {fmas}
+        }}
+        {writes}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_router_gemv_32tg_b{b_const}",
+        input_names=["x", "gate_w"],
+        output_names=["scores"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_router_topk8_dedup_kernel(b_const: int, build_dedup: bool):
+    if build_dedup:
+        dedup_outputs = ["out_idx", "out_w", "uniq_exp", "route_offs", "sorted_rt"]
+        dedup_code = f"""
+        threadgroup uint tg_cnt[128];
+        threadgroup uint tg_rts[128 * 8];
+        const uint n_rt = {b_const * 8}u;
+        uint cnt = 0u;
+        uint my_rts[8];
+        for (uint r = 0u; r < n_rt; ++r) {{
+            if (tg_idx[r] == tid) {{
+                if (cnt < 8u) my_rts[cnt] = r;
+                cnt++;
+            }}
+        }}
+        tg_cnt[tid] = cnt;
+        for (uint j = 0u; j < min(cnt, 8u); ++j) tg_rts[tid * 8u + j] = my_rts[j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {{
+            uint u = 0u, pos = 0u;
+            route_offs[0] = 0u;
+            for (uint e = 0u; e < 128u; ++e) {{
+                uint c = tg_cnt[e];
+                if (c > 0u) {{
+                    uniq_exp[u] = e;
+                    for (uint j = 0u; j < c; ++j) sorted_rt[pos++] = tg_rts[e * 8u + j];
+                    u++;
+                    route_offs[u] = pos;
+                }}
+            }}
+            for (uint k = u; k < n_rt; ++k) {{
+                uniq_exp[k] = 0xFFFFFFFFu;
+                route_offs[k + 1u] = pos;
+            }}
+        }}
+        """
+    else:
+        dedup_outputs = ["out_idx", "out_w"]
+        dedup_code = ""
+
+    src = f"""
+        const uint tid = thread_position_in_threadgroup.x; // 0..127 (1 thread per expert)
+        threadgroup float tg_sc[{b_const} * 128];
+        threadgroup float tg_bi[{b_const} * 128];
+        threadgroup uint tg_idx[{b_const} * 8];
+        float gb = gate_b[tid];
+        for (uint b = 0u; b < {b_const}u; ++b) {{
+            float s = 1.0f / (1.0f + metal::exp(-scores[b * 128u + tid]));
+            tg_sc[b * 128u + tid] = s;
+            tg_bi[b * 128u + tid] = s + gb;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Threads 0..B-1 each select exact top-8 for their token in parallel!
+        if (tid < {b_const}u) {{
+            uint b = tid;
+            uint top_i[8];
+            float top_w[8];
+            float w_sum = 0.0f;
+            for (uint k = 0u; k < 8u; ++k) {{
+                float best_v = -1e30f;
+                uint best_j = 0u;
+                for (uint j = 0u; j < 128u; ++j) {{
+                    float v = tg_bi[b * 128u + j];
+                    if (v > best_v) {{ best_v = v; best_j = j; }}
+                }}
+                tg_bi[b * 128u + best_j] = -1e30f;
+                top_i[k] = best_j;
+                top_w[k] = tg_sc[b * 128u + best_j];
+                w_sum += top_w[k];
+            }}
+            float inv = 8.0f / (w_sum + 1e-20f);
+            for (uint k = 0u; k < 8u; ++k) {{
+                tg_idx[b * 8u + k] = top_i[k];
+                out_idx[b * 8u + k] = top_i[k];
+                out_w[b * 8u + k] = top_w[k] * inv;
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {dedup_code}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_router_topk8_dedup_b{b_const}_d{int(build_dedup)}",
+        input_names=["scores", "gate_b"],
+        output_names=dedup_outputs,
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_router_32tg_topk8_dedup(
+    x: mx.array,
+    gate_w: mx.array,
+    gate_b: mx.array,
+    *,
+    build_dedup: bool,
+):
+    """32-TG multi-row BF16 router + 1-TG exact top-8 (+ GPU dedup CSR when `build_dedup=True`)."""
+    b = int(x.shape[0])
+    k_g = _get_router_gemv_32tg_kernel(b)
+    scores = k_g(
+        inputs=[x, gate_w],
+        grid=(32 * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b, 128)],
+        output_dtypes=[mx.float32],
+    )[0]
+    k_t = _get_router_topk8_dedup_kernel(b, build_dedup)
+    if build_dedup:
+        n_rt = b * 8
+        idx, rw, ue, ro, srt = k_t(
+            inputs=[scores, gate_b],
+            grid=(128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(b, 8), (b, 8), (n_rt,), (n_rt + 1,), (n_rt,)],
+            output_dtypes=[mx.uint32, mx.float32, mx.uint32, mx.uint32, mx.uint32],
+        )
+        return idx, rw, ue, ro, srt
+    idx, rw = k_t(
+        inputs=[scores, gate_b],
+        grid=(128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b, 8), (b, 8)],
+        output_dtypes=[mx.uint32, mx.float32],
+    )
+    return idx, rw
+
+
+# ---------------------------------------------------------------------------
+# 11. Stage 3: Pipeline Collapse (Zero-Stack AttnRes, Fused QG+KV->FP16, Fused o_epilogue->MLP)
+# ---------------------------------------------------------------------------
+
+
+def _emit_nblk_attnres_body(n_blk: int, query_expr: str, b_idx_expr: str, use_tg_last: bool = False) -> str:
+    """Emit zero-stack BlockAttnRes over `n_blk` direct input pointers `s0..s_{n_blk-1}` (or `tg_res` as last)."""
+    # Compute logits[k] and inv_rms_k[k] for k = 0..n_blk-1
+    lines = [
+        f"float q[8];",
+        f"const ulong _qb = {query_expr};",
+        "MLX_MTL_PRAGMA_UNROLL",
+        "for (uint i = 0u; i < 8u; ++i) { uint pos = blk_off + i * 32u + lane; q[i] = query[_qb + ulong(pos)]; }",
+        f"float logits[{n_blk}];",
+        f"float inv_rms_k[{n_blk}];",
+        "float max_l = -1e30f;",
+        f"const ulong _boff = ulong({b_idx_expr}) * 2304ul;",
+    ]
+    for k in range(n_blk):
+        if use_tg_last and k == n_blk - 1:
+            read_expr = "tg_res[pos]"
+        else:
+            read_expr = f"float(s{k}[_boff + ulong(pos)])"
+        lines.append(f"""{{
+            float sq = 0.0f, dt = 0.0f;
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint i = 0u; i < 8u; ++i) {{
+                uint pos = blk_off + i * 32u + lane;
+                float sv = {read_expr};
+                sq = metal::fma(sv, sv, sq);
+                dt = metal::fma(sv, q[i], dt);
+            }}
+            sq = metal::simd_sum(sq);
+            dt = metal::simd_sum(dt);
+            if (lane == 0u) {{ smem[sg] = sq; smem[9u + sg] = dt; }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot_sq = smem[0]+smem[1]+smem[2]+smem[3]+smem[4]+smem[5]+smem[6]+smem[7]+smem[8];
+            float tot_dt = smem[9]+smem[10]+smem[11]+smem[12]+smem[13]+smem[14]+smem[15]+smem[16]+smem[17];
+            float ir = metal::rsqrt(tot_sq / 2304.0f + 1e-6f);
+            inv_rms_k[{k}] = ir;
+            float lg = (tot_dt * ir) * {_INV_SQRT_2304:.9g}f;
+            logits[{k}] = lg;
+            max_l = max(max_l, lg);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}""")
+    lines.append(f"""
+        float sum_e = 0.0f;
+        for (uint k = 0u; k < {n_blk}u; ++k) {{ logits[k] = metal::exp(logits[k] - max_l); sum_e += logits[k]; }}
+        float inv_e = 1.0f / sum_e;
+        float v[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+    """)
+    for k in range(n_blk):
+        if use_tg_last and k == n_blk - 1:
+            read_expr = "tg_res[pos]"
+        else:
+            read_expr = f"float(s{k}[_boff + ulong(pos)])"
+        lines.append(f"""{{
+            float w = (logits[{k}] * inv_e) * inv_rms_k[{k}];
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint i = 0u; i < 8u; ++i) {{
+                uint pos = blk_off + i * 32u + lane;
+                v[i] = metal::fma(w, {read_expr}, v[i]);
+            }}
+        }}""")
+    return "\n".join(lines)
+
+
+@functools.lru_cache(maxsize=None)
+def _get_zero_stack_attnres_norm_mix_kernel(n_blk: int, n_gates: int, shared_norm_w: bool, with_mix: bool):
+    """Zero-stack, zero-cast BlockAttnRes + RMSNorm + optional Mix2304 (`n_blk` direct pointers, `n_gates in {1, 3}`)."""
+    inputs = [f"s{k}" for k in range(n_blk)]
+    inputs.extend(["query", "norm_w"])
+    if with_mix:
+        inputs.extend(["perm", "signs"])
+    outputs = ["out_raw", "out_mix"] if with_mix else ["out_raw"]
+    q_expr = "0ul" if n_gates == 1 else "ulong(g_idx) * 2304ul"
+    nw_expr = "0ul" if shared_norm_w else "ulong(g_idx) * 2304ul"
+    out_off_expr = "ulong(b_idx) * 2304ul" if n_gates == 1 else "(ulong(b_idx) * 3ul + ulong(g_idx)) * 2304ul"
+    ar_body = _emit_nblk_attnres_body(n_blk, q_expr, "b_idx", use_tg_last=False)
+    mix_code = r"""
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mv[8];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {
+            uint pos = blk_off + i * 32u + lane;
+            mv[i] = tg_buf[uint(perm[pos])] * signs[pos];
+        }
+        bfly_256_simd(mv, lane);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {
+            uint pos = blk_off + i * 32u + lane;
+            out_mix[out_off + ulong(pos)] = mv[i];
+        }
+    """ if with_mix else ""
+    src = f"""
+        threadgroup float smem[18];
+        threadgroup float tg_buf[2304];
+        const uint g_idx = threadgroup_position_in_grid.x;
+        const uint b_idx = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x; // 0..287 (9 SGs)
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint blk_off = sg * 256u;
+        const ulong out_off = {out_off_expr};
+        const ulong nw_base = {nw_expr};
+
+        {ar_body}
+
+        float nsq = 0.0f;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) nsq = metal::fma(v[i], v[i], nsq);
+        nsq = metal::simd_sum(nsq);
+        if (lane == 0u) smem[sg] = nsq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_n = smem[0]+smem[1]+smem[2]+smem[3]+smem[4]+smem[5]+smem[6]+smem[7]+smem[8];
+        float inv_n = metal::rsqrt(tot_n / 2304.0f + 1e-6f);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            bfloat16_t bv = bfloat16_t(v[i] * inv_n * float(norm_w[nw_base + ulong(pos)]));
+            out_raw[out_off + ulong(pos)] = bv;
+            tg_buf[pos] = float(bv);
+        }}
+        {mix_code}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_zstack_ar_nb{n_blk}_g{n_gates}_snw{int(shared_norm_w)}_mx{int(with_mix)}",
+        input_names=inputs,
+        output_names=outputs,
+        source=src,
+        header=BASIS_METAL_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_attnres_norm_mix2304_nblk(
+    state_list,
+    query: mx.array,
+    norm_w: mx.array,
+    *,
+    perm: Optional[mx.array] = None,
+    signs: Optional[mx.array] = None,
+    n_gates: int = 1,
+    shared_norm_w: bool = True,
+):
+    """Zero-stack, zero-cast BlockAttnRes + RMSNorm + optional Mix2304 (1 launch even for 3-gate full attn!)."""
+    n_blk = len(state_list)
+    b = int(state_list[0].shape[0])
+    with_mix = (perm is not None) and (signs is not None)
+    k = _get_zero_stack_attnres_norm_mix_kernel(n_blk, n_gates, shared_norm_w, with_mix)
+    inps = [*state_list, query, norm_w]
+    if with_mix:
+        inps.extend([perm, signs])
+    shape = (b, 2304) if n_gates == 1 else (b, n_gates, 2304)
+    out_shapes = [shape, shape] if with_mix else [shape]
+    out_dtypes = [mx.bfloat16, mx.float32] if with_mix else [mx.bfloat16]
+    res = k(
+        inputs=inps,
+        grid=(n_gates * 288, b, 1),
+        threadgroup=(288, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    return (res[0], res[1]) if with_mix else (res[0], None)
+
+
+@functools.lru_cache(maxsize=None)
+def _get_zero_stack_ar_prep_mg_kernel(n_blk: int, n_gates: int, shared_query: bool):
+    """Zero-stack, zero-cast BlockAttnRes + MessageGate input prep (`h_out`, `hm_bf16`)."""
+    inputs = [f"s{k}" for k in range(n_blk)]
+    inputs.extend(["query", "msg"])
+    q_expr = "0ul" if shared_query else "ulong(g_idx) * 2304ul"
+    ar_body = _emit_nblk_attnres_body(n_blk, q_expr, "b_idx", use_tg_last=False)
+    src = f"""
+        threadgroup float smem[18];
+        const uint g_idx = threadgroup_position_in_grid.x;
+        const uint b_idx = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x; // 0..287 (9 SGs)
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint blk_off = sg * 256u;
+
+        {ar_body}
+
+        ulong m_off = (ulong(b_idx) * {n_gates}ul + ulong(g_idx)) * 2304ul;
+        float m[8];
+        float h_sq = 0.0f, m_sq = 0.0f;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            float mv = msg[m_off + ulong(pos)];
+            m[i] = mv;
+            h_sq = metal::fma(v[i], v[i], h_sq);
+            m_sq = metal::fma(mv, mv, m_sq);
+        }}
+        h_sq = metal::simd_sum(h_sq);
+        m_sq = metal::simd_sum(m_sq);
+        if (lane == 0u) {{ smem[sg] = h_sq; smem[9u + sg] = m_sq; }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_h = smem[0]+smem[1]+smem[2]+smem[3]+smem[4]+smem[5]+smem[6]+smem[7]+smem[8];
+        float tot_m = smem[9]+smem[10]+smem[11]+smem[12]+smem[13]+smem[14]+smem[15]+smem[16]+smem[17];
+        float inv_h = metal::rsqrt(tot_h / 2304.0f + 1e-6f);
+        float inv_m = metal::rsqrt(tot_m / 2304.0f + 1e-6f);
+
+        ulong hm_off = (ulong(b_idx) * {n_gates}ul + ulong(g_idx)) * 4608ul;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            h_out[m_off + ulong(pos)] = v[i];
+            hm_bf16[hm_off + ulong(pos)] = bfloat16_t(v[i] * inv_h);
+            hm_bf16[hm_off + 2304ul + ulong(pos)] = bfloat16_t(m[i] * inv_m);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_zstack_ar_prep_mg_nb{n_blk}_g{n_gates}_sq{int(shared_query)}",
+        input_names=inputs,
+        output_names=["h_out", "hm_bf16"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_attnres_rowpar_msggate_norm_mix2304_nblk(
+    state_list,
+    query: mx.array,
+    msgs: mx.array,
+    down_w: mx.array,
+    fg_w: mx.array,
+    norm_w: mx.array,
+    perm: mx.array,
+    signs: mx.array,
+    *,
+    n_gates: int,
+    shared_query: bool,
+    shared_norm_w: bool,
+) -> Tuple[mx.array, mx.array]:
+    """Zero-stack 40-core row-parallel BlockAttnRes + MessageGate + RMSNorm + Mix2304 (`B = 1..7`)."""
+    n_blk = len(state_list)
+    b = int(state_list[0].shape[0])
+    k_prep = _get_zero_stack_ar_prep_mg_kernel(n_blk, n_gates, shared_query)
+    h_out, hm_bf16 = k_prep(
+        inputs=[*state_list, query, msgs],
+        grid=(n_gates * 288, b, 1),
+        threadgroup=(288, 1, 1),
+        output_shapes=[(b, n_gates, 2304), (b, n_gates, 4608)],
+        output_dtypes=[mx.float32, mx.bfloat16],
+    )
+    k_dn = _get_fused_msggate_down_nway_kernel(b, n_gates)
+    z_bf16 = k_dn(
+        inputs=[hm_bf16, down_w],
+        grid=(n_gates * 16 * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b, n_gates, 64)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    k_up = _get_fused_msggate_up_nway_kernel(b, n_gates)
+    y_gated = k_up(
+        inputs=[h_out, msgs, z_bf16, fg_w],
+        grid=(n_gates * 36 * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b, n_gates, 2304)],
+        output_dtypes=[mx.float32],
+    )[0]
+    k_nm = _get_fused_norm_mix2304_nway_kernel(n_gates, shared_norm_w)
+    out_raw, out_mix = k_nm(
+        inputs=[y_gated, norm_w, perm, signs],
+        grid=(n_gates * 288, b, 1),
+        threadgroup=(288, 1, 1),
+        output_shapes=[(b, n_gates, 2304), (b, n_gates, 2304)],
+        output_dtypes=[mx.bfloat16, mx.float32],
+    )
+    return out_raw, out_mix
+
+
+# Heterogeneous 1-Launch QG + KV Post-Proj with Direct FP16 KV Output (-48 launches + -96 fp16 casts!)
+@functools.lru_cache(maxsize=None)
+def _get_fused_qkvg_post_proj_kernel(is_dynamic: bool, save_hist: bool):
+    """Single-launch heterogeneous Q/G inv3072+clip + K/V inv1024+sconv+norm -> FP16 KV!
+
+    Grid: `(384, 2*T + 2, 1)`, threadgroup `(384, 1, 1)` (12 SGs).
+      y in [0 .. T-1]     -> q_rot[t] -> q_out[t, 24, 128] bf16
+      y in [T .. 2*T-1]   -> g_rot[t] -> g_out[t, 3072]    bf16
+      y == 2*T            -> k_rot    -> k_out[T, 8, 128]  fp16 + new_k_state [+ k_hist] (sg < 8)
+      y == 2*T + 1        -> v_rot    -> v_out[T, 8, 128]  fp16 + new_v_state [+ v_hist] (sg < 8)
+    """
+    apply_ls = is_dynamic  # full-attention layers are exact same layers that use dynamic conv + log_scale!
+    inputs = [
+        "q_rot", "g_rot", "k_rot", "v_rot",
+        "q_signs", "g_signs", "k_signs", "v_signs",
+        "q_scale", "U12_T",
+        "k_state", "v_state", "k_conv_w", "v_conv_w",
+    ]
+    if is_dynamic:
+        inputs.extend(["k_raw", "v_raw", "k_wproj", "v_wproj", "meta_g"])
+    outputs = ["q_out", "g_out", "k_out", "v_out", "new_k_state", "new_v_state"]
+    if save_hist:
+        outputs.extend(["k_hist", "v_hist"])
+
+    log_code = r"""
+        float pos_f = float(meta_g[2] + int(t_idx)) + 1.0f;
+        float tau = 1.0f + 0.1f * metal::log(max(pos_f * (1.0f / 8192.0f), 1.0f));
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {
+            v[i] = float(bfloat16_t(v[i] * tau));
+        }
+    """ if apply_ls else ""
+
+    hist_init = r"""
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint j = 0u; j < 4u; ++j) {
+            uint col = sg * 128u + j * 32u + lane;
+            p_hist[0ul * 1024ul + ulong(col)] = s0[j];
+            p_hist[1ul * 1024ul + ulong(col)] = s1[j];
+            p_hist[2ul * 1024ul + ulong(col)] = s2[j];
+        }
+    """ if save_hist else ""
+
+    hist_write = r"""
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint j = 0u; j < 4u; ++j) {
+            p_hist[ulong(3u + t) * 1024ul + ulong(sg * 128u + j * 32u + lane)] = cur[j];
+        }
+    """ if save_hist else ""
+
+    if not is_dynamic:
+        w_load = r"""
+            float w0[4], w1[4], w2[4], w3[4];
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint j = 0u; j < 4u; ++j) {
+                ulong cw_off = ulong(sg * 128u + j * 32u + lane) * 4ul;
+                w0[j] = p_cw[cw_off + 0ul]; w1[j] = p_cw[cw_off + 1ul];
+                w2[j] = p_cw[cw_off + 2ul]; w3[j] = p_cw[cw_off + 3ul];
+            }
+        """
+        conv_step = f"""
+            float cv[4];
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint j = 0u; j < 4u; ++j) {{
+                float cval = w0[j] * s0[j] + w1[j] * s1[j] + w2[j] * s2[j] + w3[j] * cur[j];
+                cv[j] = float(bfloat16_t((cval + cur[j]) * {_INV_SQRT_5:.9g}f));
+                s0[j] = s1[j]; s1[j] = s2[j]; s2[j] = cur[j];
+            }}
+        """
+    else:
+        w_load = r"""
+            const device bfloat16_t* p_raw   = is_v ? v_raw   : k_raw;
+            const device bfloat16_t* p_wproj = is_v ? v_wproj : k_wproj;
+            float sw0[4], sw1[4], sw2[4], sw3[4];
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint j = 0u; j < 4u; ++j) {
+                ulong col = ulong(sg * 128u + j * 32u + lane);
+                sw0[j] = p_cw[0ul * 1024ul + col]; sw1[j] = p_cw[1ul * 1024ul + col];
+                sw2[j] = p_cw[2ul * 1024ul + col]; sw3[j] = p_cw[3ul * 1024ul + col];
+            }
+        """
+        conv_step = r"""
+            const device bfloat16_t* raw_t = p_raw + ulong(t) * 2304ul;
+            float dw[4];
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint lag = 0u; lag < 4u; ++lag) {
+                const device bfloat16_t* wr = p_wproj + ulong(sg * 4u + lag) * 2304ul;
+                float acc = 0.0f;
+                for (uint c = lane * 4u; c < 2304u; c += 128u) {
+                    acc = metal::fma(float(raw_t[c]),      float(wr[c]),      acc);
+                    acc = metal::fma(float(raw_t[c + 1u]), float(wr[c + 1u]), acc);
+                    acc = metal::fma(float(raw_t[c + 2u]), float(wr[c + 2u]), acc);
+                    acc = metal::fma(float(raw_t[c + 3u]), float(wr[c + 3u]), acc);
+                }
+                dw[lag] = metal::simd_sum(acc);
+            }
+            float cv[4];
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint j = 0u; j < 4u; ++j) {
+                float cval = (sw0[j] + dw[0]) * cur[j] + (sw1[j] + dw[1]) * s2[j]
+                           + (sw2[j] + dw[2]) * s1[j]  + (sw3[j] + dw[3]) * s0[j];
+                cv[j] = float(bfloat16_t((cval + cur[j]) * (1.0f / 3.0f)));
+                s0[j] = s1[j]; s1[j] = s2[j]; s2[j] = cur[j];
+            }
+        """
+
+    src = f"""
+        const uint T = uint(q_rot_shape[0]);
+        const uint y_idx = threadgroup_position_in_grid.y;
+        const uint sg = simdgroup_index_in_threadgroup; // 0..11
+        const uint lane = thread_index_in_simdgroup;    // 0..31
+        threadgroup float tg[3072];
+
+        if (y_idx < 2u * T) {{
+            const bool is_g = (y_idx >= T);
+            const uint t_idx = is_g ? (y_idx - T) : y_idx;
+            const ulong row_base = ulong(t_idx) * 3072ul;
+            const device float* x_in = is_g ? g_rot : q_rot;
+            const device float* sgns = is_g ? g_signs : q_signs;
+
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint i = 0u; i < 8u; ++i) {{
+                uint pos = sg * 256u + i * 32u + lane;
+                tg[pos] = x_in[row_base + ulong(pos)];
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const device float* ut_row = U12_T + sg * 12u;
+            float v[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+            for (uint j = 0u; j < 12u; ++j) {{
+                float u = ut_row[j];
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 8u; ++i) v[i] = metal::fma(u, tg[j * 256u + i * 32u + lane], v[i]);
+            }}
+            bfly_256_simd(v, lane);
+
+            if (is_g) {{
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 8u; ++i) {{
+                    uint pos = sg * 256u + i * 32u + lane;
+                    g_out[row_base + ulong(pos)] = bfloat16_t(v[i] * sgns[pos]);
+                }}
+            }} else {{
+                float sq0 = 0.0f, sq1 = 0.0f;
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 4u; ++i) {{
+                    uint pos = sg * 256u + i * 32u + lane;
+                    float val = float(bfloat16_t(v[i] * sgns[pos])) * q_scale[pos];
+                    v[i] = val; sq0 = metal::fma(val, val, sq0);
+                }}
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 4u; i < 8u; ++i) {{
+                    uint pos = sg * 256u + i * 32u + lane;
+                    float val = float(bfloat16_t(v[i] * sgns[pos])) * q_scale[pos];
+                    v[i] = val; sq1 = metal::fma(val, val, sq1);
+                }}
+                float fac0 = min(22.627416997969522f / (metal::sqrt(metal::simd_sum(sq0)) + 1e-6f), 1.0f);
+                float fac1 = min(22.627416997969522f / (metal::sqrt(metal::simd_sum(sq1)) + 1e-6f), 1.0f);
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 4u; ++i) v[i] = float(bfloat16_t(v[i] * fac0));
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 4u; i < 8u; ++i) v[i] = float(bfloat16_t(v[i] * fac1));
+                {log_code}
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 8u; ++i) {{
+                    uint pos = sg * 256u + i * 32u + lane;
+                    q_out[row_base + ulong(pos)] = bfloat16_t(v[i]);
+                }}
+            }}
+            return;
+        }}
+
+        // KV branch (y == 2*T -> K, y == 2*T + 1 -> V): uses sg 0..7, ALL threads participate in barriers!
+        const bool is_v = (y_idx == 2u * T + 1u);
+        const device float* p_rot   = is_v ? v_rot   : k_rot;
+        const device float* p_sgns  = is_v ? v_signs : k_signs;
+        const device float* p_st    = is_v ? v_state : k_state;
+        const device float* p_cw    = is_v ? v_conv_w : k_conv_w;
+        device half*        p_out   = is_v ? v_out   : k_out;
+        device float*       p_nst   = is_v ? new_v_state : new_k_state;
+
+        float s0[4], s1[4], s2[4];
+        if (sg < 8u) {{
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint j = 0u; j < 4u; ++j) {{
+                ulong col = ulong(sg * 128u + j * 32u + lane);
+                s0[j] = p_st[0ul * 1024ul + col];
+                s1[j] = p_st[1ul * 1024ul + col];
+                s2[j] = p_st[2ul * 1024ul + col];
+            }}
+            {hist_init}
+        }}
+        {w_load if not is_dynamic else ""}
+        {"if (sg < 8u) {" + w_load + "}" if is_dynamic else ""}
+        // Note: reload w_load cleanly inside sg < 8u? Wait - w_load declares variables! Keep scope flat:
+    """
+    # Rewrite KV branch with clean scope (no variable shadowing across if (sg < 8u)!)
+    kv_branch = f"""
+        const bool is_v = (y_idx == 2u * T + 1u);
+        const device float* p_rot   = is_v ? v_rot   : k_rot;
+        const device float* p_sgns  = is_v ? v_signs : k_signs;
+        const device float* p_st    = is_v ? v_state : k_state;
+        const device float* p_cw    = is_v ? v_conv_w : k_conv_w;
+        device half*        p_out   = is_v ? v_out   : k_out;
+        device float*       p_nst   = is_v ? new_v_state : new_k_state;
+        {"device float* p_hist = is_v ? v_hist : k_hist;" if save_hist else ""}
+        const bool active_kv = (sg < 8u);
+        const uint sg_safe = active_kv ? sg : 0u;
+
+        float s0[4], s1[4], s2[4];
+        if (active_kv) {{
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint j = 0u; j < 4u; ++j) {{
+                ulong col = ulong(sg * 128u + j * 32u + lane);
+                s0[j] = p_st[0ul * 1024ul + col];
+                s1[j] = p_st[1ul * 1024ul + col];
+                s2[j] = p_st[2ul * 1024ul + col];
+            }}
+            {hist_init}
+        }}
+        {w_load.replace("sg *", "sg_safe *")}
+
+        for (uint t = 0u; t < T; ++t) {{
+            ulong row_base = ulong(t) * 1024ul;
+            if (sg < 4u) {{
+                float v[8];
+                uint blk_off = sg * 256u;
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 8u; ++i) v[i] = p_rot[row_base + ulong(blk_off + i * 32u + lane)];
+                bfly_256_simd(v, lane);
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 8u; ++i) tg[blk_off + i * 32u + lane] = v[i];
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (active_kv) {{
+                const uint q_blk = sg >> 1;
+                const uint half_off = (sg & 1u) * 128u;
+                float cur[4];
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint j = 0u; j < 4u; ++j) {{
+                    uint off256 = half_off + j * 32u + lane;
+                    float a0 = tg[0u + off256], a1 = tg[256u + off256], a2 = tg[512u + off256], a3 = tg[768u + off256];
+                    float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+                    float y = (q_blk == 0u) ? ((b0 + b2) * 0.5f) : ((q_blk == 1u) ? ((b1 + b3) * 0.5f) : ((q_blk == 2u) ? ((b0 - b2) * 0.5f) : ((b1 - b3) * 0.5f)));
+                    uint col = sg * 128u + j * 32u + lane;
+                    cur[j] = float(bfloat16_t(y * p_sgns[col]));
+                }}
+                {hist_write}
+                {conv_step}
+                float sq = cv[0]*cv[0] + cv[1]*cv[1] + cv[2]*cv[2] + cv[3]*cv[3];
+                sq = metal::simd_sum(sq);
+                float scale = is_v
+                    ? metal::rsqrt(sq * (1.0f / 128.0f) + 1e-6f)
+                    : min(22.627416997969522f / (metal::sqrt(sq) + 1e-6f), 1.0f);
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint j = 0u; j < 4u; ++j) {{
+                    uint col = sg * 128u + j * 32u + lane;
+                    p_out[row_base + ulong(col)] = half(float(bfloat16_t(cv[j] * scale)));
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+
+        if (active_kv) {{
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint j = 0u; j < 4u; ++j) {{
+                ulong col = ulong(sg * 128u + j * 32u + lane);
+                p_nst[0ul * 1024ul + col] = s0[j];
+                p_nst[1ul * 1024ul + col] = s1[j];
+                p_nst[2ul * 1024ul + col] = s2[j];
+            }}
+        }}
+    """
+    src_clean = src[: src.index("// KV branch")] + kv_branch
+    return mx.fast.metal_kernel(
+        name=f"coastline_fused_qkvg_post_dyn{int(is_dynamic)}_h{int(save_hist)}",
+        input_names=inputs,
+        output_names=outputs,
+        source=src_clean,
+        header=BASIS_METAL_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_qkvg_post_proj(
+    q_rot: mx.array, g_rot: mx.array, k_rot: mx.array, v_rot: mx.array,
+    q_signs: mx.array, g_signs: mx.array, k_signs: mx.array, v_signs: mx.array,
+    q_scale: mx.array, u12_t: mx.array,
+    k_state: mx.array, v_state: mx.array, k_conv_w: mx.array, v_conv_w: mx.array,
+    *,
+    is_dynamic: bool,
+    k_raw: Optional[mx.array] = None, v_raw: Optional[mx.array] = None,
+    k_wproj: Optional[mx.array] = None, v_wproj: Optional[mx.array] = None,
+    meta_g: Optional[mx.array] = None,
+    save_hist: bool = False,
+):
+    """Single-launch heterogeneous QG + KV post-proj outputting FP16 KV directly (`-48` launches, `-96` casts!)."""
+    t = int(q_rot.shape[0])
+    k = _get_fused_qkvg_post_proj_kernel(is_dynamic, save_hist)
+    inps = [
+        q_rot, g_rot, k_rot, v_rot,
+        q_signs, g_signs, k_signs, v_signs,
+        q_scale, u12_t,
+        k_state, v_state, k_conv_w, v_conv_w,
+    ]
+    if is_dynamic:
+        inps.extend([k_raw, v_raw, k_wproj, v_wproj, meta_g])
+    out_shapes = [(t, 24, 128), (t, 3072), (t, 8, 128), (t, 8, 128), (3, 1024), (3, 1024)]
+    out_dtypes = [mx.bfloat16, mx.bfloat16, mx.float16, mx.float16, mx.float32, mx.float32]
+    if save_hist:
+        out_shapes.extend([(3 + t, 1024), (3 + t, 1024)])
+        out_dtypes.extend([mx.float32, mx.float32])
+    res = k(
+        inputs=inps,
+        grid=(384, 2 * t + 2, 1),
+        threadgroup=(384, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    if save_hist:
+        return res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7]
+    return res[0], res[1], res[2], res[3], res[4], res[5], None, None
+
+
+# Fused o_proj Epilogue -> MLP Prologue on 24 Non-MessageGate Visits (-24 launches + -24 stacks!)
+@functools.lru_cache(maxsize=None)
+def _get_fused_inv2304_to_mlp_kernel(n_blk_prev: int, with_res: bool, save_hist: bool):
+    """1-launch inv_mix2304_kron(o_rot) + sconv + res + BlockAttnRes(mlp) + RMSNorm + Mix2304 (`288` threads)."""
+    n_blk = n_blk_prev + 1  # previous blocks + newly computed residual in tg_res!
+    inputs = ["o_rot", "o_signs", "U36_T", "state", "conv_w"]
+    if with_res:
+        inputs.append("block_res")
+    for k in range(n_blk_prev):
+        inputs.append(f"s{k}")
+    inputs.extend(["query", "norm_w", "perm", "m_signs"])
+    outputs = ["out_res", "new_state", "m_raw", "m_mix"]
+    if save_hist:
+        outputs.append("hist")
+
+    hist_init = r"""
+        if (sg < 6u) {
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint k = 0u; k < 6u; ++k) {
+                uint r = sg + k * 6u;
+                uint p0 = r * 64u + lane; uint p1 = p0 + 32u;
+                hist[0ul * 2304ul + ulong(p0)] = s0_0[k]; hist[0ul * 2304ul + ulong(p1)] = s0_1[k];
+                hist[1ul * 2304ul + ulong(p0)] = s1_0[k]; hist[1ul * 2304ul + ulong(p1)] = s1_1[k];
+                hist[2ul * 2304ul + ulong(p0)] = s2_0[k]; hist[2ul * 2304ul + ulong(p1)] = s2_1[k];
+            }
+        }
+    """ if save_hist else ""
+
+    hist_write = r"""
+        hist[ulong(3u + t) * 2304ul + ulong(p0)] = c0;
+        hist[ulong(3u + t) * 2304ul + ulong(p1)] = c1;
+    """ if save_hist else ""
+
+    res_add0 = "float(block_res[row_base + ulong(p0)]) + " if with_res else ""
+    res_add1 = "float(block_res[row_base + ulong(p1)]) + " if with_res else ""
+    ar_body = _emit_nblk_attnres_body(n_blk, "0ul", "t", use_tg_last=True)
+
+    src = f"""
+        const uint tid = thread_position_in_threadgroup.x; // 0..287 (9 SGs)
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint blk_off = sg * 256u;
+        const uint T = uint(o_rot_shape[0]);
+
+        threadgroup float smem[18];
+        threadgroup float tg[2304];
+        threadgroup float tg_res[2304];
+
+        float s0_0[6], s1_0[6], s2_0[6], s0_1[6], s1_1[6], s2_1[6];
+        if (sg < 6u) {{
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint k = 0u; k < 6u; ++k) {{
+                uint r = sg + k * 6u;
+                uint p0 = r * 64u + lane; uint p1 = p0 + 32u;
+                s0_0[k] = state[0ul * 2304ul + ulong(p0)]; s0_1[k] = state[0ul * 2304ul + ulong(p1)];
+                s1_0[k] = state[1ul * 2304ul + ulong(p0)]; s1_1[k] = state[1ul * 2304ul + ulong(p1)];
+                s2_0[k] = state[2ul * 2304ul + ulong(p0)]; s2_1[k] = state[2ul * 2304ul + ulong(p1)];
+            }}
+        }}
+        {hist_init}
+
+        for (uint t = 0u; t < T; ++t) {{
+            ulong row_base = ulong(t) * 2304ul;
+            if (sg < 6u) {{
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint r = sg; r < 36u; r += 6u) {{
+                    uint p0 = r * 64u + lane;
+                    tg[p0]       = o_rot[row_base + ulong(p0)];
+                    tg[p0 + 32u] = o_rot[row_base + ulong(p0 + 32u)];
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg < 6u) {{
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint k = 0u; k < 6u; ++k) {{
+                    uint r = sg + k * 6u;
+                    const device float* ut_row = U36_T + r * 36u;
+                    float v2[2] = {{0.0f, 0.0f}};
+                    for (uint j = 0u; j < 36u; ++j) {{
+                        float u = ut_row[j];
+                        v2[0] = metal::fma(u, tg[j * 64u + lane], v2[0]);
+                        v2[1] = metal::fma(u, tg[j * 64u + lane + 32u], v2[1]);
+                    }}
+                    bfly_64_simd(v2, lane);
+                    uint p0 = r * 64u + lane; uint p1 = p0 + 32u;
+                    float c0 = float(bfloat16_t(v2[0] * o_signs[p0]));
+                    float c1 = float(bfloat16_t(v2[1] * o_signs[p1]));
+                    {hist_write}
+                    float4 cw0 = *reinterpret_cast<const device float4*>(conv_w + ulong(p0) * 4ul);
+                    float4 cw1 = *reinterpret_cast<const device float4*>(conv_w + ulong(p1) * 4ul);
+                    float cv0 = (cw0.x * s0_0[k] + cw0.y * s1_0[k] + cw0.z * s2_0[k] + cw0.w * c0 + c0) * {_INV_SQRT_5:.9g}f;
+                    float cv1 = (cw1.x * s0_1[k] + cw1.y * s1_1[k] + cw1.z * s2_1[k] + cw1.w * c1 + c1) * {_INV_SQRT_5:.9g}f;
+                    s0_0[k] = s1_0[k]; s1_0[k] = s2_0[k]; s2_0[k] = c0;
+                    s0_1[k] = s1_1[k]; s1_1[k] = s2_1[k]; s2_1[k] = c1;
+                    float r0 = {res_add0}float(bfloat16_t(cv0));
+                    float r1 = {res_add1}float(bfloat16_t(cv1));
+                    out_res[row_base + ulong(p0)] = r0;
+                    out_res[row_base + ulong(p1)] = r1;
+                    tg_res[p0] = r0;
+                    tg_res[p1] = r1;
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Immediately run MLP BlockAttnRes + RMSNorm + Mix2304 across all 9 SGs on tg_res!
+            {{
+                {ar_body}
+                float nsq = 0.0f;
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 8u; ++i) nsq = metal::fma(v[i], v[i], nsq);
+                nsq = metal::simd_sum(nsq);
+                if (lane == 0u) smem[sg] = nsq;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float tot_n = smem[0]+smem[1]+smem[2]+smem[3]+smem[4]+smem[5]+smem[6]+smem[7]+smem[8];
+                float inv_n = metal::rsqrt(tot_n / 2304.0f + 1e-6f);
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 8u; ++i) {{
+                    uint pos = blk_off + i * 32u + lane;
+                    bfloat16_t bv = bfloat16_t(v[i] * inv_n * float(norm_w[pos]));
+                    m_raw[row_base + ulong(pos)] = bv;
+                    tg[pos] = float(bv);
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float mv[8];
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 8u; ++i) {{
+                    uint pos = blk_off + i * 32u + lane;
+                    mv[i] = tg[uint(perm[pos])] * m_signs[pos];
+                }}
+                bfly_256_simd(mv, lane);
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint i = 0u; i < 8u; ++i) {{
+                    uint pos = blk_off + i * 32u + lane;
+                    m_mix[row_base + ulong(pos)] = mv[i];
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+
+        if (sg < 6u) {{
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint k = 0u; k < 6u; ++k) {{
+                uint r = sg + k * 6u;
+                uint p0 = r * 64u + lane; uint p1 = p0 + 32u;
+                new_state[0ul * 2304ul + ulong(p0)] = s0_0[k]; new_state[0ul * 2304ul + ulong(p1)] = s0_1[k];
+                new_state[1ul * 2304ul + ulong(p0)] = s1_0[k]; new_state[1ul * 2304ul + ulong(p1)] = s1_1[k];
+                new_state[2ul * 2304ul + ulong(p0)] = s2_0[k]; new_state[2ul * 2304ul + ulong(p1)] = s2_1[k];
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_fused_o_to_mlp_nb{n_blk_prev}_r{int(with_res)}_h{int(save_hist)}",
+        input_names=inputs,
+        output_names=outputs,
+        source=src,
+        header=BASIS_METAL_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_inv2304_sconv_res_to_mlp(
+    o_rot: mx.array,
+    o_signs: mx.array,
+    u36_t: mx.array,
+    state: mx.array,
+    conv_w: mx.array,
+    local_blocks,
+    mlp_query: mx.array,
+    mlp_norm_w: mx.array,
+    moe_perm: mx.array,
+    moe_signs: mx.array,
+    *,
+    block_residual: Optional[mx.array] = None,
+    save_hist: bool = False,
+):
+    """Fused o_proj epilogue -> MLP AttnRes+RMSNorm+Mix2304 (1 launch on 24 non-MG visits!)."""
+    t = int(o_rot.shape[0])
+    with_res = block_residual is not None
+    n_prev = len(local_blocks)
+    k = _get_fused_inv2304_to_mlp_kernel(n_prev, with_res, save_hist)
+    inps = [o_rot, o_signs, u36_t, state, conv_w]
+    if with_res:
+        inps.append(block_residual)
+    inps.extend(local_blocks)
+    inps.extend([mlp_query, mlp_norm_w, moe_perm, moe_signs])
+    out_shapes = [(t, 2304), (3, 2304), (t, 2304), (t, 2304)]
+    out_dtypes = [mx.float32, mx.float32, mx.bfloat16, mx.float32]
+    if save_hist:
+        out_shapes.append((3 + t, 2304))
+        out_dtypes.append(mx.float32)
+    res = k(
+        inputs=inps,
+        grid=(288, 1, 1),
+        threadgroup=(288, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    if save_hist:
+        return res[0], res[1], res[2], res[3], res[4]
+    return res[0], res[1], res[2], res[3], None
+
+
+# Zero-stack pass messages (eliminates mx.stack + astype(fp32) on Pass 2/3 boundary!)
+@functools.lru_cache(maxsize=None)
+def _get_fused_pass_messages_nblk_kernel(n_s: int):
+    inputs = [f"s{k}" for k in range(n_s)]
+    inputs.append("msg_q")
+    ar_body = _emit_nblk_attnres_body(n_s, "ulong(q_idx) * 2304ul", "t_idx", use_tg_last=False)
+    ar_body = ar_body.replace("query[", "msg_q[")
+    src = f"""
+        const uint q_idx = threadgroup_position_in_grid.x; // 0..47
+        const uint t_idx = threadgroup_position_in_grid.y; // 0..T-1
+        const uint tid = thread_position_in_threadgroup.x; // 0..287 (9 SGs)
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint blk_off = sg * 256u;
+        threadgroup float smem[18];
+
+        {ar_body}
+
+        ulong out_base = (ulong(t_idx) * 48ul + ulong(q_idx)) * 2304ul;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint pos = blk_off + i * 32u + lane;
+            out[out_base + ulong(pos)] = v[i];
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_zstack_pass_msgs_ns{n_s}",
+        input_names=inputs,
+        output_names=["out"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_pass_messages_nblk(state_list, message_query: mx.array) -> mx.array:
+    n_s = len(state_list)
+    t = int(state_list[0].shape[0])
+    k = _get_fused_pass_messages_nblk_kernel(n_s)
+    out = k(
+        inputs=[*state_list, message_query],
+        grid=(48 * 288, t, 1),
+        threadgroup=(288, 1, 1),
+        output_shapes=[(t, 12, 4, 2304)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 12. Stage 4: 1-Launch Register-256 SLC-Hot 4-Bit MarkovHead (0 Logit Writes!)
+# ---------------------------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=None)
+def _get_markov_q4_softcap_argmax_stage1_kernel(n_tg: int = 160, num_sg: int = 4):
+    """Contiguous-chunk SLC-hot 4-bit g64 affine MarkovHead GEMV + base_row + fold_bias + softcap + online reduce."""
+    rows_per_tg = (200058 + n_tg - 1) // n_tg
+    src = f"""
+        const uint tgx = threadgroup_position_in_grid.x;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+
+        // Hold latent[256] permanently in 8 registers per lane!
+        const uint c0 = lane * 8u;
+        float x0 = float(latent[c0 + 0u]);
+        float x1 = float(latent[c0 + 1u]);
+        float x2 = float(latent[c0 + 2u]);
+        float x3 = float(latent[c0 + 3u]);
+        float x4 = float(latent[c0 + 4u]);
+        float x5 = float(latent[c0 + 5u]);
+        float x6 = float(latent[c0 + 6u]);
+        float x7 = float(latent[c0 + 7u]);
+        float sum_x = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
+        const uint grp = lane >> 3;
+
+        const uint v_start = tgx * {rows_per_tg}u;
+        const uint v_end = min(v_start + {rows_per_tg}u, 200058u);
+        float sg_max = -INFINITY;
+        float sg_sum = 0.0f;
+        uint  sg_idx = 0xFFFFFFFFu;
+
+        for (uint v = v_start + sg; v < v_end; v += {num_sg}u) {{
+            uint w = fw_q[ulong(v) * 32ul + ulong(lane)];
+            float sc = float(fw_s[ulong(v) * 4ul + ulong(grp)]);
+            float bi = float(fw_b[ulong(v) * 4ul + ulong(grp)]);
+            float d = float( w         & 0xFu) * x0;
+            d = metal::fma(float((w >>  4u) & 0xFu), x1, d);
+            d = metal::fma(float((w >>  8u) & 0xFu), x2, d);
+            d = metal::fma(float((w >> 12u) & 0xFu), x3, d);
+            d = metal::fma(float((w >> 16u) & 0xFu), x4, d);
+            d = metal::fma(float((w >> 20u) & 0xFu), x5, d);
+            d = metal::fma(float((w >> 24u) & 0xFu), x6, d);
+            d = metal::fma(float((w >> 28u) & 0xFu), x7, d);
+            float dyn = metal::simd_sum(metal::fma(d, sc, bi * sum_x));
+            if (lane == 0u) {{
+                float z = base_row[v] + fold_bias[v] + dyn;
+                float c = 30.0f * metal::precise::tanh(z * (1.0f / 30.0f));
+                if (c > sg_max) {{
+                    sg_sum = sg_sum * metal::exp(sg_max - c) + 1.0f;
+                    sg_max = c;
+                    sg_idx = v;
+                }} else {{
+                    sg_sum += metal::exp(c - sg_max);
+                }}
+            }}
+        }}
+
+        threadgroup float sh_m[{num_sg}];
+        threadgroup float sh_s[{num_sg}];
+        threadgroup uint  sh_i[{num_sg}];
+        if (lane == 0u) {{ sh_m[sg] = sg_max; sh_s[sg] = sg_sum; sh_i[sg] = sg_idx; }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {{
+            float bm = sh_m[0]; uint bi_v = sh_i[0];
+            for (uint s = 1u; s < {num_sg}u; ++s) {{
+                if (sh_m[s] > bm || (sh_m[s] == bm && sh_i[s] < bi_v)) {{
+                    bm = sh_m[s]; bi_v = sh_i[s];
+                }}
+            }}
+            float bs = 0.0f;
+            for (uint s = 0u; s < {num_sg}u; ++s) bs += sh_s[s] * metal::exp(sh_m[s] - bm);
+            part_max[tgx] = bm;
+            part_sum[tgx] = bs;
+            part_idx[tgx] = bi_v;
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_markov_q4_contig_tg{n_tg}_sg{num_sg}",
+        input_names=["latent", "fw_q", "fw_s", "fw_b", "base_row", "fold_bias"],
+        output_names=["part_max", "part_sum", "part_idx"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_markov_q4_softcap_argmax_stage2_kernel(n_tg: int = 160):
+    src = f"""
+        const uint tid = thread_position_in_threadgroup.x;
+        if (tid != 0u) return;
+        float gm = part_max[0];
+        uint gi = part_idx[0];
+        for (uint k = 1u; k < {n_tg}u; ++k) {{
+            if (part_max[k] > gm || (part_max[k] == gm && part_idx[k] < gi)) {{
+                gm = part_max[k]; gi = part_idx[k];
+            }}
+        }}
+        float gs = 0.0f;
+        for (uint k = 0u; k < {n_tg}u; ++k) gs += part_sum[k] * metal::exp(part_max[k] - gm);
+        out_idx[0] = gi;
+        out_prob[0] = 1.0f / gs;
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_markov_q4_sc_am_s2_tg{n_tg}",
+        input_names=["part_max", "part_sum", "part_idx"],
+        output_names=["out_idx", "out_prob"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_markov_q4_softcap_argmax_prob(
+    latent: mx.array,
+    fw_q: mx.array,
+    fw_s: mx.array,
+    fw_b: mx.array,
+    base_row: mx.array,
+    fold_bias: mx.array,
+) -> Tuple[mx.array, mx.array]:
+    """1-launch register-256 SLC-hot 4-bit MarkovHead GEMV + softcap + argmax + top1_prob (0 logit writes!)."""
+    n_tg = 160
+    num_sg = 4
+    nt = num_sg * 32
+    s1 = _get_markov_q4_softcap_argmax_stage1_kernel(n_tg, num_sg)
+    s2 = _get_markov_q4_softcap_argmax_stage2_kernel(n_tg)
+    pm, ps, pi = s1(
+        inputs=[latent.reshape(256), fw_q, fw_s, fw_b, base_row, fold_bias],
+        grid=(n_tg * nt, 1, 1),
+        threadgroup=(nt, 1, 1),
+        output_shapes=[(n_tg,), (n_tg,), (n_tg,)],
+        output_dtypes=[mx.float32, mx.float32, mx.uint32],
+    )
+    oi, op = s2(
+        inputs=[pm, ps, pi],
+        grid=(32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1,), (1,)],
+        output_dtypes=[mx.uint32, mx.float32],
+    )
+    return oi[0], op[0]
+
+
 __all__ = [
     "dynamic_short_conv",
     "fused_attnres_msggate_norm_mix2304",
+    "fused_attnres_norm_mix2304_nblk",
+    "fused_attnres_rowpar_msggate_norm_mix2304",
+    "fused_attnres_rowpar_msggate_norm_mix2304_nblk",
     "fused_inv1152_swiglu_fwd1152",
     "fused_inv2304_sconv_res",
+    "fused_inv2304_sconv_res_to_mlp",
     "fused_kv_inv1024_sconv_norm",
+    "fused_markov_q4_softcap_argmax_prob",
     "fused_pass_messages",
+    "fused_pass_messages_nblk",
     "fused_qg_inv3072_clip",
+    "fused_qkvg_post_proj",
     "fused_rel_sink_prep",
+    "fused_router_32tg_topk8_dedup",
     "fused_sigmoid_topk8_router",
     "fused_top8_inv2304",
     "fused_top8_inv2304_sconv_res",
     "fused_vocab_softcap_argmax_prob",
     "gqa_online_decode",
+    "gqa_online_decode_rel",
     "static_short_conv",
 ]

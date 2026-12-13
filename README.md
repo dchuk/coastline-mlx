@@ -1,9 +1,9 @@
 # Coastline MLX
 
-Native Apple Silicon MLX + Metal inference runtime and OpenAI-compatible server for ultra-compressed **`Inkling-2-Mini`** (`5.49 GB`, **`48.2 tok/s`**), **`Qwen4-35B-A3B`** (`22.06 GB`, **`59.4 tok/s`**), and **`Qwen3.8-27B`** (`5.94 GB`, **`41–48 tok/s`**) — built by **[inductive.ml](https://inductive.ml)**.
+Native Apple Silicon MLX + Metal inference runtime and OpenAI-compatible server for ultra-compressed **`Inkling-2-Mini`** (`5.49 GB`, **`61.3 tok/s`**), **`Qwen4-35B-A3B`** (`22.06 GB`, **`59.4 tok/s`**), and **`Qwen3.8-27B`** (`5.94 GB`, **`41–48 tok/s`**) — built by **[inductive.ml](https://inductive.ml)**.
 
 - **Supported Models (Auto-Detected from `config.json`):**
-  - **`Inkling-2-Mini` (`5.49 GB` decoder + `178.7 MB` 4-bit speculator, `1.69 bpw`):** [`inductiveML/Coastline-Inkling-2-Mini-1.69bit`](https://huggingface.co/inductiveML/Coastline-Inkling-2-Mini-1.69bit) — runs the full 26.1B 48-visit looped reasoning model at **`48.2 tok/s`** (Code & Math) / **`32.5 tok/s`** (Prose) / **`424 tok/s`** prefill (`pp512`) on M4 Max in just **`5.91 GB` active Metal RAM** (runs locally even on **8 GB Macs**), with lossless 4-bit speculative decoding (`--speculative auto`, default ON) and `reasoning_effort` (`off|low|medium|high`) `<think>` streaming.
+  - **`Inkling-2-Mini` (`5.49 GB` decoder + `178.7 MB` 4-bit speculator, `1.69 bpw`):** [`inductiveML/Coastline-Inkling-2-Mini-1.69bit`](https://huggingface.co/inductiveML/Coastline-Inkling-2-Mini-1.69bit) — runs the full 26.1B 48-visit looped reasoning model at **`60.7–61.3 tok/s`** (Code & Math) / **`39.1 tok/s`** (Prose) / **`501 tok/s`** prefill (`pp512`) on M4 Max in just **`5.72 GB` active Metal RAM** (runs locally even on **8 GB Macs**), with lossless 4-bit speculative decoding (`--speculative auto`, default ON) and `reasoning_effort` (`off|low|medium|high`) `<think>` streaming.
   - **`Qwen4-35B-A3B` (`22.06 GB` total / `10.54 GB` active GPU weights, `2.41 bpw`):** [`inductiveML/Coastline-Qwen4-35B-A3B-2.41bit`](https://huggingface.co/inductiveML/Coastline-Qwen4-35B-A3B-2.41bit) — runs at **`59.4 tok/s`** decode / **`753 tok/s`** prefill on M4 Max (`22.2 GB` unified RAM), **`40.0 tok/s`** in **`10.59 GB` active Metal RAM** with direct NVMe SSD streaming (`--engram-mode ssd_stream`, zero OS page-cache bloat via `F_NOCACHE` — auto-selected on `16 GB` Macs), or `35.9 tok/s` via `--engram-mode cpu_mmap` (auto-selected on `24–32 GB` Macs).
   - **`Qwen3.8-27B` (`5.94 GB`, `1.767 bpw`):** [`inductiveML/Coastline-Qwen3.8-27B-1.77bit`](https://huggingface.co/inductiveML/Coastline-Qwen3.8-27B-1.77bit) — runs at **`41–48 tok/s`** with lossless native Multi-Token Prediction (MTP) speculative decoding in **`6.44 GB`** active Metal RAM.
 - **Zero PyTorch dependency:** Pure Apple Silicon MLX + custom Metal kernels (`mlx`, `mlx-lm`, `fastapi`, `uvicorn`).
@@ -74,8 +74,8 @@ for chunk in stream:
 
 | Mode | Prompt Processing (`pp512`) | Decode `tg128` *(Code / Math / Prose)* | Mean Acceptance (`α`) | Active Metal RAM | Target Hardware |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`--speculative auto` (`K=4`, default)** | **`423.9 tok/s`** | **`48.2` / `48.2` / `32.5 tok/s`** | `68.2%` / `82.3%` / `41.9%` | **`5.91 GB`** | **`8 GB+` Macs** |
-| **Standalone (`--speculative off`)** | `423.9 tok/s` | `28.5` / `28.0` / `28.5 tok/s` (`29.1` peak) | — | **`5.50 GB`** | **`8 GB+` Macs** |
+| **`--speculative auto` (`K=5`, default)** | **`501.0 tok/s`** | **`60.7` / `61.3` / `39.1 tok/s`** | `71.1%` / `74.8%` / `38.9%` | **`5.72 GB`** | **`8 GB+` Macs** |
+| **Standalone (`--speculative off`)** | `501.0 tok/s` | `36.8` / `36.1` / `36.9 tok/s` (`37.1` peak) | — | **`5.50 GB`** | **`8 GB+` Macs** |
 
 ### `Qwen4-35B-A3B` (`22.06 GB` total incl. `11.52 GB` Layer-2 Engram)
 
@@ -114,7 +114,7 @@ Key flags:
 
 ## Requirements
 
-- **Hardware:** Apple Silicon Mac (M1 / M2 / M3 / M4 series), **`>= 8 GB` unified memory** for `Inkling-2-Mini` (`5.91 GB` active RAM with 4-bit speculator) or **`>= 16 GB`** for `Qwen3.8-27B` (`6.4 GB`) and `Qwen4-35B-A3B` (`10.6 GB` active Metal RAM in `ssd_stream` mode / `22.2 GB` in `metal_nocopy` mode).
+- **Hardware:** Apple Silicon Mac (M1 / M2 / M3 / M4 series), **`>= 8 GB` unified memory** for `Inkling-2-Mini` (`5.72 GB` active RAM with 4-bit speculator) or **`>= 16 GB`** for `Qwen3.8-27B` (`6.4 GB`) and `Qwen4-35B-A3B` (`10.6 GB` active Metal RAM in `ssd_stream` mode / `22.2 GB` in `metal_nocopy` mode).
 - **OS & Python:** macOS with Metal support, Python `>= 3.11`.
 
 ---

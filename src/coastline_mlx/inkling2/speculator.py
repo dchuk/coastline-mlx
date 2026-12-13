@@ -24,7 +24,10 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from coastline_mlx.inkling2.fused import fused_vocab_softcap_argmax_prob
+from coastline_mlx.inkling2.fused import (
+    fused_markov_q4_softcap_argmax_prob,
+    fused_vocab_softcap_argmax_prob,
+)
 from coastline_mlx.inkling2.model import (
     CoastlineInkling2Cache,
     CoastlineInkling2Model,
@@ -330,10 +333,10 @@ class CoastlineInkling2Drafter:
             x.astype(mx.float32) + residual.astype(mx.float32), self.norm_w, 1e-6
         ).astype(mx.bfloat16)[0, 1 : k_draft + 1, :]  # [K, 2304]
 
-        # 3) Parallel base logits via target's 3.00 bpw lm_head (single multi-row stream!) + fold_bias
-        base_logits = self._target.compute_logits(h_out, apply_softcap=False) + self._fold_bias[None, :]  # [K, 200058]
+        # 3) Parallel base logits via target's 3.00 bpw lm_head (single multi-row stream; fold_bias fused in MarkovHead!)
+        base_logits = self._target.compute_logits(h_out, apply_softcap=False)  # [K, 200058]
 
-        # 4) MarkovHead context + K sequential rank-256 RNN steps (26.4 MB 4-bit folded head!)
+        # 4) MarkovHead context + K sequential rank-256 RNN steps (26.4 MB 4-bit SLC-hot folded head!)
         f_rnn = self._mix(context_taps[:, -1:, :], 3, self.w["markov_head.dflare_norm.weight"])[0]  # [1, 2304]
         rnn_in_tail = mx.concatenate([h_out, mx.broadcast_to(f_rnn, h_out.shape)], axis=-1).astype(mx.float32)
         rnn_ctx = rnn_in_tail @ self.rnn_w_tail_t + self.rnn_bias[None, :]  # [K, 768]
@@ -345,6 +348,7 @@ class CoastlineInkling2Drafter:
         draft_probs_list: Optional[List[mx.array]] = [] if temp > 0.0 else None
 
         fw_q, fw_s, fw_b = self._fold_q
+        fold_bias = self._fold_bias
         for step in range(k_draft):
             prev_e = self._markov_embed(prev_tok)  # [1, 256]
             inp_h = mx.concatenate([state, prev_e], axis=-1).astype(mx.float32)
@@ -355,14 +359,15 @@ class CoastlineInkling2Drafter:
             state = gate * state + (1.0 - gate) * cand
             latent = mx.tanh(o_r.astype(mx.float32)).astype(mx.bfloat16)
 
-            dyn = mx.quantized_matmul(
-                latent, fw_q, fw_s, fw_b, transpose=True, group_size=64, bits=4, mode="affine"
-            )[0, : self.VOCAB_VALID].astype(mx.float32)
-
             if temp <= 0.0:
-                tid, prob = fused_vocab_softcap_argmax_prob(base_logits[step], dyn)
+                tid, prob = fused_markov_q4_softcap_argmax_prob(
+                    latent, fw_q, fw_s, fw_b, base_logits[step], fold_bias,
+                )
             else:
-                z = self.SOFTCAP * mx.tanh((base_logits[step] + dyn) * (1.0 / self.SOFTCAP))
+                dyn = mx.quantized_matmul(
+                    latent, fw_q, fw_s, fw_b, transpose=True, group_size=64, bits=4, mode="affine"
+                )[0, : self.VOCAB_VALID].astype(mx.float32)
+                z = self.SOFTCAP * mx.tanh((base_logits[step] + fold_bias + dyn) * (1.0 / self.SOFTCAP))
                 q_probs = _filtered_probs(z, temp=temp, top_p=top_p, top_k=top_k)
                 tid = mx.random.categorical(mx.log(mx.maximum(q_probs, 1e-30)))
                 prob = q_probs[tid]
@@ -485,8 +490,13 @@ def stream_generate_inkling2(
 
     gen = 1
     while gen < max_tokens:
-        logits = model(mx.array([[tok]], dtype=mx.int32), cache=cache, last_only=True)
-        tok = sample_inkling2_token(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
+        if temp <= 0.0:
+            h1, _ = model.forward_hidden(mx.array([[tok]], dtype=mx.int32), cache=cache)
+            idx1, _ = model.compute_greedy_argmax(h1)
+            tok = int(idx1[0].item())
+        else:
+            logits = model(mx.array([[tok]], dtype=mx.int32), cache=cache, last_only=True)
+            tok = sample_inkling2_token(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
         gen += 1
         g_sec = max(time.perf_counter() - t_g0, 1e-9)
         peak_gb = float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
@@ -501,14 +511,16 @@ def speculative_stream_generate_inkling2(
     prompt_ids: Sequence[int] | mx.array,
     *,
     max_tokens: int = 128,
-    k_draft: int = 4,
+    k_draft: int = 5,
     temp: float = 0.0,
     top_p: float = 0.95,
     top_k: int = 20,
     eos_token_ids: Optional[Set[int]] = None,
     adaptive_gate: bool = True,
     conf_stop_threshold: float = 0.45,
-    conf_min_first: float = 0.40,
+    conf_min_first: float = 0.30,
+    conf_cum_threshold: float = 0.20,
+    plain_cooldown_steps: int = 2,
     stats_out: Optional[Inkling2SpecStats] = None,
 ) -> Generator[Inkling2StreamStep, None, None]:
     """Lossless 4-bit DSpark speculative streaming generator with exact Leviathan/Chen verification.
@@ -552,10 +564,17 @@ def speculative_stream_generate_inkling2(
         rem = max_tokens - gen
         if rem <= 1 or plain_cooldown > 0:
             # Plain B = 1 step (still capture taps so drafter stays synchronized!)
-            logits_1, taps_1 = model(mx.array([[tok]], dtype=mx.int32), cache=cache, last_only=True, capture_taps=True)
-            tok = sample_inkling2_token(logits_1[0, -1], temp=temp, top_p=top_p, top_k=top_k)
-            pending_taps = mx.concatenate([pending_taps, taps_1], axis=1)
-            mx.eval(pending_taps)
+            if temp <= 0.0:
+                h_1, taps_1 = model.forward_hidden(mx.array([[tok]], dtype=mx.int32), cache=cache, capture_taps=True)
+                idx_1, _ = model.compute_greedy_argmax(h_1)
+                pending_taps = mx.concatenate([pending_taps, taps_1], axis=1)
+                mx.eval(idx_1, pending_taps)
+                tok = int(idx_1[0].item())
+            else:
+                logits_1, taps_1 = model(mx.array([[tok]], dtype=mx.int32), cache=cache, last_only=True, capture_taps=True)
+                tok = sample_inkling2_token(logits_1[0, -1], temp=temp, top_p=top_p, top_k=top_k)
+                pending_taps = mx.concatenate([pending_taps, taps_1], axis=1)
+                mx.eval(pending_taps)
             stats.plain_steps += 1
             if plain_cooldown > 0:
                 plain_cooldown -= 1
@@ -581,12 +600,19 @@ def speculative_stream_generate_inkling2(
         if adaptive_gate:
             if draft_confs[0] < conf_min_first:
                 # Uncertain first draft: run plain B=1 on anchor + short plain burst (drafter KV already updated with pending_taps)
-                logits_1, taps_1 = model(mx.array([[tok]], dtype=mx.int32), cache=cache, last_only=True, capture_taps=True)
-                tok = sample_inkling2_token(logits_1[0, -1], temp=temp, top_p=top_p, top_k=top_k)
-                pending_taps = taps_1
-                mx.eval(pending_taps)
+                if temp <= 0.0:
+                    h_1, taps_1 = model.forward_hidden(mx.array([[tok]], dtype=mx.int32), cache=cache, capture_taps=True)
+                    idx_1, _ = model.compute_greedy_argmax(h_1)
+                    pending_taps = taps_1
+                    mx.eval(idx_1, pending_taps)
+                    tok = int(idx_1[0].item())
+                else:
+                    logits_1, taps_1 = model(mx.array([[tok]], dtype=mx.int32), cache=cache, last_only=True, capture_taps=True)
+                    tok = sample_inkling2_token(logits_1[0, -1], temp=temp, top_p=top_p, top_k=top_k)
+                    pending_taps = taps_1
+                    mx.eval(pending_taps)
                 stats.plain_steps += 1
-                plain_cooldown = 4
+                plain_cooldown = int(plain_cooldown_steps)
                 gen += 1
                 stats.generation_tokens = gen
                 stats.generation_sec = max(time.perf_counter() - t_g0, 1e-9)
@@ -595,10 +621,12 @@ def speculative_stream_generate_inkling2(
                 if tok in eos:
                     break
                 continue
-            # Trim tail drafts whose confidence drops below threshold
+            # Trim tail drafts whose step or cumulative confidence drops below threshold
             k_eff = 1
+            cum_p = draft_confs[0]
             for j in range(1, len(draft_toks)):
-                if draft_confs[j] >= conf_stop_threshold:
+                cum_p *= draft_confs[j]
+                if draft_confs[j] >= conf_stop_threshold and cum_p >= conf_cum_threshold:
                     k_eff = j + 1
                 else:
                     break
@@ -613,18 +641,26 @@ def speculative_stream_generate_inkling2(
         # 3) Multi-row deduplicated Small-B target verify with O(1) rollback snapshot
         t_v0 = time.perf_counter()
         cache.begin_verify_snapshot(b_ver)
-        ver_logits, ver_taps = model(
-            mx.array([ver_ids], dtype=mx.int32), cache=cache, last_only=False, capture_taps=True,
-        )
-        ver_logits_2d = ver_logits[0]  # [B_ver, 200058]
-        mx.eval(ver_logits_2d, ver_taps)
-        stats.verify_sec += time.perf_counter() - t_v0
+        if temp <= 0.0:
+            h_ver, ver_taps = model.forward_hidden(
+                mx.array([ver_ids], dtype=mx.int32), cache=cache, capture_taps=True,
+            )
+            tgt_idx_mx, _ = model.compute_greedy_argmax(h_ver)
+            mx.eval(tgt_idx_mx, ver_taps)
+            stats.verify_sec += time.perf_counter() - t_v0
+        else:
+            ver_logits, ver_taps = model(
+                mx.array([ver_ids], dtype=mx.int32), cache=cache, last_only=False, capture_taps=True,
+            )
+            ver_logits_2d = ver_logits[0]  # [B_ver, 200058]
+            mx.eval(ver_logits_2d, ver_taps)
+            stats.verify_sec += time.perf_counter() - t_v0
 
         # 4) Exact Leviathan/Chen rejection sampling
         n_acc = 0
         bonus_tok = 0
         if temp <= 0.0:
-            tgt_argmax = [int(x) for x in mx.argmax(ver_logits_2d, axis=-1).tolist()]
+            tgt_argmax = [int(x) for x in tgt_idx_mx.tolist()]
             for j in range(k_eff):
                 if tgt_argmax[j] == draft_toks[j]:
                     n_acc += 1

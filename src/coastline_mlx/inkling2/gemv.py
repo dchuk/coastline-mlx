@@ -1184,22 +1184,22 @@ def var_tg8k_moe_persistent_80tg(
 def _get_gpu_dedup_csr_kernel():
     src = r"""
         const uint tid = thread_position_in_threadgroup.x; // 0..127
-        const uint n_rt = uint(indices_shape[0]);          // B * 8 <= 48
+        const uint n_rt = uint(indices_shape[0]);          // B * 8 <= 64
 
         threadgroup uint tg_cnt[128];
-        threadgroup uint tg_rts[128 * 6];
+        threadgroup uint tg_rts[128 * 8];
 
         uint cnt = 0u;
-        uint my_rts[6];
+        uint my_rts[8];
         for (uint r = 0u; r < n_rt; ++r) {
             if (uint(indices[r]) == tid) {
-                if (cnt < 6u) my_rts[cnt] = r;
+                if (cnt < 8u) my_rts[cnt] = r;
                 cnt++;
             }
         }
         tg_cnt[tid] = cnt;
-        for (uint j = 0u; j < min(cnt, 6u); ++j) {
-            tg_rts[tid * 6u + j] = my_rts[j];
+        for (uint j = 0u; j < min(cnt, 8u); ++j) {
+            tg_rts[tid * 8u + j] = my_rts[j];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1212,7 +1212,7 @@ def _get_gpu_dedup_csr_kernel():
                 if (c > 0u) {
                     uniq_exp[u] = e;
                     for (uint j = 0u; j < c; ++j) {
-                        sorted_rt[pos++] = tg_rts[e * 6u + j];
+                        sorted_rt[pos++] = tg_rts[e * 8u + j];
                     }
                     u++;
                     route_offs[u] = pos;

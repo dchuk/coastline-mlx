@@ -263,7 +263,7 @@ def _stream_single_turn(
     if is_inkling2:
         if isinstance(drafter, CoastlineInkling2Drafter):
             spec_stats = Inkling2SpecStats()
-            k_d = min(max(int(args.mtp_steps), 1), 7) if args.mtp_steps != 5 else 4
+            k_d = min(max(int(args.mtp_steps), 1), 7)
             gen_iter: Any = speculative_stream_generate_inkling2(
                 model,
                 drafter,
@@ -505,7 +505,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         verbose=True,
     )
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
-    k_ink = min(max(int(args.mtp_steps), 1), 7) if args.mtp_steps != 5 else 4
+    k_ink = min(max(int(args.mtp_steps), 1), 7)
 
     # Warmup compile all Metal pipelines
     print("[Bench] Warming up Apple Silicon Metal pipelines...")

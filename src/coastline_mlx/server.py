@@ -262,7 +262,7 @@ class CoastlineEngine:
         if self.is_inkling2:
             if isinstance(self.drafter, CoastlineInkling2Drafter):
                 istats = Inkling2SpecStats()
-                k_d = min(max(int(self.mtp_steps), 1), 7) if self.mtp_steps != 5 else 4
+                k_d = min(max(int(self.mtp_steps), 1), 7)
                 step_iter: Any = speculative_stream_generate_inkling2(
                     self.model,
                     self.drafter,
@@ -495,7 +495,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
     """Create the OpenAI-compatible FastAPI app bound to `engine`."""
     app = FastAPI(
         title="Coastline MLX Server",
-        version="0.3.0",
+        version="0.3.1",
         description="OpenAI-compatible Apple Silicon MLX inference server by inductive.ml",
     )
     app.add_middleware(
