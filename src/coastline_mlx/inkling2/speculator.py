@@ -488,21 +488,32 @@ def stream_generate_inkling2(
     if tok in eos or max_tokens <= 1:
         return
 
+    def _step_tok_arr(in_id_1x1: mx.array) -> mx.array:
+        if temp <= 0.0:
+            h1, _ = model.forward_hidden(in_id_1x1, cache=cache)
+            idx1, _ = model.compute_greedy_argmax(h1)
+            return idx1.astype(mx.int32).reshape(1, 1)
+        logits1 = model(in_id_1x1, cache=cache, last_only=True)
+        probs1 = _filtered_probs(logits1[0, -1], temp=temp, top_p=top_p, top_k=top_k)
+        return mx.random.categorical(mx.log(mx.maximum(probs1, 1e-30))).astype(mx.int32).reshape(1, 1)
+
+    cur_arr = _step_tok_arr(mx.array([[tok]], dtype=mx.int32))
+    mx.async_eval(cur_arr)
+
     gen = 1
     while gen < max_tokens:
-        if temp <= 0.0:
-            h1, _ = model.forward_hidden(mx.array([[tok]], dtype=mx.int32), cache=cache)
-            idx1, _ = model.compute_greedy_argmax(h1)
-            tok = int(idx1[0].item())
-        else:
-            logits = model(mx.array([[tok]], dtype=mx.int32), cache=cache, last_only=True)
-            tok = sample_inkling2_token(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
+        nxt_arr = None
+        if gen + 1 < max_tokens:
+            nxt_arr = _step_tok_arr(cur_arr)
+            mx.async_eval(nxt_arr)
+        tok = int(cur_arr.item())
         gen += 1
         g_sec = max(time.perf_counter() - t_g0, 1e-9)
         peak_gb = float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
         yield Inkling2StreamStep(tok, p_len, gen, p_tps, (gen - 1) / g_sec, peak_gb, False)
         if tok in eos:
             break
+        cur_arr = nxt_arr
 
 
 def speculative_stream_generate_inkling2(

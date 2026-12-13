@@ -75,7 +75,7 @@ for chunk in stream:
 | Mode | Prompt Processing (`pp512`) | Decode `tg128` *(Code / Math / Prose)* | Mean Acceptance (`α`) | Active Metal RAM | Target Hardware |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`--speculative auto` (`K=5`, default)** | **`501.0 tok/s`** | **`60.7` / `61.3` / `39.1 tok/s`** | `71.1%` / `74.8%` / `38.9%` | **`5.72 GB`** | **`8 GB+` Macs** |
-| **Standalone (`--speculative off`)** | `501.0 tok/s` | `36.8` / `36.1` / `36.9 tok/s` (`37.1` peak) | — | **`5.50 GB`** | **`8 GB+` Macs** |
+| **Standalone (`--speculative off`)** | `501.0 tok/s` | `39.8` / `39.2` / `40.0 tok/s` (`38.9` `tg128` / `36.0` `tg256`) | — | **`5.50 GB`** | **`8 GB+` Macs** |
 
 ### `Qwen4-35B-A3B` (`22.06 GB` total incl. `11.52 GB` Layer-2 Engram)
 
