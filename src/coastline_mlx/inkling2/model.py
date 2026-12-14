@@ -1007,12 +1007,18 @@ class CoastlineInkling2Layer:
             rel_logits = (r_h.astype(mx.float32) @ self.rel_proj_t.T)
             sinks = (q_raw @ self.rel_sink_w[384:].T).astype(mx.float32)
 
-            n_valid, oldest, q_abs, k_abs = kv_cache.append(k_h, v_h)
-            k_chron, v_chron = kv_cache.fetch_chronological()
+            if kv_cache.offset > 0:
+                k_prev, v_prev = kv_cache.fetch_chronological()
+                k_all = mx.concatenate([k_prev, k_h], axis=0)
+                v_all = mx.concatenate([v_prev, v_h], axis=0)
+                k_abs = q_start_abs - int(k_prev.shape[0])
+            else:
+                k_all, v_all, k_abs = k_h, v_h, q_start_abs
             attn_raw = _prefill_sdpa_with_rel_and_sink(
-                q_h, k_chron, v_chron, rel_logits, sinks,
-                q_abs, k_abs, self.is_sliding, cfg.sliding_window_size, cfg.rel_extent,
+                q_h, k_all, v_all, rel_logits, sinks,
+                q_start_abs, k_abs, self.is_sliding, cfg.sliding_window_size, cfg.rel_extent,
             )
+            kv_cache.append(k_h, v_h)
             gate_s = mx.sigmoid(g_lin.astype(mx.float32))
             attn_gated = (attn_raw.astype(mx.float32) * gate_s).astype(mx.bfloat16)
 

@@ -26,6 +26,7 @@ from coastline_mlx.inkling2 import (
     var_unpack_indices,
 )
 from coastline_mlx.inkling2.gemv import gpu_build_dedup_csr
+from coastline_mlx.inkling2.model import VisitKVCache, _prefill_sdpa_with_rel_and_sink
 from coastline_mlx.server import _decode_inkling2_display, _normalize_reasoning_effort
 
 
@@ -208,3 +209,41 @@ def test_aosoa32_zero_padding_and_b1_b5_exact_parity():
     assert float(mx.max(mx.abs(u1[0] - u5[0]))) == 0.0
     assert float(mx.max(mx.abs(g1 - g_ref))) < 1e-4
     assert float(mx.max(mx.abs(u1 - u_ref))) < 1e-4
+
+
+def test_prefill_sliding_window_over_1024_preserves_pre_eviction_keys():
+    """Verify prefill > 1024 tokens attends to pre-eviction sliding-window keys before ring overwrite."""
+    rng = np.random.default_rng(123)
+    window = 1024
+    rel_extent = 1024
+    t_total = 1280
+    chunk = 640
+    q = mx.array(rng.standard_normal((t_total, 24, 128)).astype(np.float16)).astype(mx.bfloat16)
+    k = mx.array(rng.standard_normal((t_total, 8, 128)).astype(np.float16)).astype(mx.bfloat16)
+    v = mx.array(rng.standard_normal((t_total, 8, 128)).astype(np.float16)).astype(mx.bfloat16)
+    rel = mx.array(rng.standard_normal((t_total, 24, rel_extent)).astype(np.float32) * 0.1)
+    sinks = mx.array(rng.standard_normal((t_total, 24)).astype(np.float32) * 0.1)
+
+    # Full-history single-shot reference with true 1024 sliding window
+    ref = _prefill_sdpa_with_rel_and_sink(q, k, v, rel, sinks, 0, 0, True, window, rel_extent)
+
+    # Two-chunk prefill crossing window=1024 (second chunk overwrites early ring slots after SDPA)
+    kv = VisitKVCache(is_ring=True, window=window)
+    outs = []
+    for pos0 in (0, chunk):
+        pos1 = pos0 + chunk
+        q_c, k_c, v_c = q[pos0:pos1], k[pos0:pos1], v[pos0:pos1]
+        if kv.offset > 0:
+            k_prev, v_prev = kv.fetch_chronological()
+            k_all = mx.concatenate([k_prev, k_c], axis=0)
+            v_all = mx.concatenate([v_prev, v_c], axis=0)
+            k_abs = pos0 - int(k_prev.shape[0])
+        else:
+            k_all, v_all, k_abs = k_c, v_c, pos0
+        outs.append(_prefill_sdpa_with_rel_and_sink(q_c, k_all, v_all, rel[pos0:pos1], sinks[pos0:pos1], pos0, k_abs, True, window, rel_extent))
+        kv.append(k_c, v_c)
+
+    chunked = mx.concatenate(outs, axis=0)
+    mx.eval(ref, chunked, kv.k, kv.v)
+    assert kv.offset == t_total
+    assert float(mx.max(mx.abs(ref - chunked))) == 0.0
