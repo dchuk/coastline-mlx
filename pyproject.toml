@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "coastline-mlx"
-version = "0.3.1"
+version = "0.3.2"
 description = "Apple Silicon MLX inference runtime, custom Metal megakernels, and OpenAI-compatible server for Coastline Inkling-2-Mini, Qwen4-35B-A3B, and Qwen3.8-27B models — built by inductive.ml"
 readme = "README.md"
 license = { file = "LICENSE" }

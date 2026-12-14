@@ -495,7 +495,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
     """Create the OpenAI-compatible FastAPI app bound to `engine`."""
     app = FastAPI(
         title="Coastline MLX Server",
-        version="0.3.1",
+        version="0.3.2",
         description="OpenAI-compatible Apple Silicon MLX inference server by inductive.ml",
     )
     app.add_middleware(
