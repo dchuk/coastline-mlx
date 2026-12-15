@@ -14,6 +14,7 @@ Supports:
 from __future__ import annotations
 
 import functools
+import os
 from typing import Optional
 
 import mlx.core as mx
@@ -331,6 +332,139 @@ def _get_unpack_soa_to_dense_kernel(bpw_int: int):
     )
 
 
+@functools.lru_cache(maxsize=1)
+def is_apple_g13_gpu() -> bool:
+    """Return True on Apple M1-family (`applegpu_g13*`) GPUs."""
+    try:
+        arch = str(mx.device_info().get("architecture", "")).lower()
+        return arch.startswith("applegpu_g13")
+    except Exception:
+        return False
+
+
+def resolve_qwen4_opt_flag(env_name: str, *, default_on_g13: bool = True) -> bool:
+    """Resolve an optimization env toggle (`1`/`0`/`auto`; defaults on for `applegpu_g13*`)."""
+    raw = os.environ.get(env_name, "auto").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(default_on_g13 and is_apple_g13_gpu())
+
+
+def _use_unpack_tg8k(use_tg8k: Optional[bool]) -> bool:
+    if use_tg8k is not None:
+        return bool(use_tg8k)
+    return resolve_qwen4_opt_flag("COASTLINE_QWEN4_UNPACK_TG8K")
+
+
+@functools.lru_cache(maxsize=None)
+def _get_unpack_soa_to_dense_tg8k_kernel(bpw_int: int, num_sg: int = 4):
+    """8 KB TG-SRAM LUT direct Metal dequant from SoA `(mt, kb, 2/3, 32, 4)` uint32 -> `(m, n)` (bit-exact)."""
+    n_threads = num_sg * 32
+    if bpw_int == 200:
+        def _emit(u_expr: str, t_idx: int) -> str:
+            return f"""{{
+                uint _u = ({u_expr});
+                uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+                uint _w26 = ((_up & 0x3FFu) << 16) | _u;
+                ulong _ro = row_base + ulong(kb * 256u + {t_idx * 16}u + local_c0);
+                out[_ro + 0ul] = static_cast<T>(tg_lut[(_w26 >> 14) & 0xFFFu]);
+                out[_ro + 1ul] = static_cast<T>(tg_lut[(_w26 >> 12) & 0xFFFu]);
+                out[_ro + 2ul] = static_cast<T>(tg_lut[(_w26 >> 10) & 0xFFFu]);
+                out[_ro + 3ul] = static_cast<T>(tg_lut[(_w26 >>  8) & 0xFFFu]);
+                out[_ro + 4ul] = static_cast<T>(tg_lut[(_w26 >>  6) & 0xFFFu]);
+                out[_ro + 5ul] = static_cast<T>(tg_lut[(_w26 >>  4) & 0xFFFu]);
+                out[_ro + 6ul] = static_cast<T>(tg_lut[(_w26 >>  2) & 0xFFFu]);
+                out[_ro + 7ul] = static_cast<T>(tg_lut[ _w26        & 0xFFFu]);
+            }}"""
+        body = f"""
+            const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (ulong(blk_idx) * 2ul) * 32ul + ulong(lane);
+            uint4 c0 = p4[0];
+            uint4 c1 = p4[32];
+            {_emit("c0.x >> 16", 0)} {_emit("c0.x & 0xFFFFu", 1)}
+            {_emit("c0.y >> 16", 2)} {_emit("c0.y & 0xFFFFu", 3)}
+            {_emit("c0.z >> 16", 4)} {_emit("c0.z & 0xFFFFu", 5)}
+            {_emit("c0.w >> 16", 6)} {_emit("c0.w & 0xFFFFu", 7)}
+            {_emit("c1.x >> 16", 8)} {_emit("c1.x & 0xFFFFu", 9)}
+            {_emit("c1.y >> 16", 10)} {_emit("c1.y & 0xFFFFu", 11)}
+            {_emit("c1.z >> 16", 12)} {_emit("c1.z & 0xFFFFu", 13)}
+            {_emit("c1.w >> 16", 14)} {_emit("c1.w & 0xFFFFu", 15)}
+        """
+    elif bpw_int == 300:
+        def _emit(u_expr: str, t_idx: int) -> str:
+            return f"""{{
+                uint _u = ({u_expr});
+                uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+                ulong _ro = row_base + ulong(kb * 256u + {t_idx * 16}u + local_c0);
+                out[_ro + 0ul] = static_cast<T>(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]);
+                out[_ro + 1ul] = static_cast<T>(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)]);
+                out[_ro + 2ul] = static_cast<T>(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]);
+                out[_ro + 3ul] = static_cast<T>(tg_lut[(_u >> 12) & 0xFFFu]);
+                out[_ro + 4ul] = static_cast<T>(tg_lut[(_u >>  9) & 0xFFFu]);
+                out[_ro + 5ul] = static_cast<T>(tg_lut[(_u >>  6) & 0xFFFu]);
+                out[_ro + 6ul] = static_cast<T>(tg_lut[(_u >>  3) & 0xFFFu]);
+                out[_ro + 7ul] = static_cast<T>(tg_lut[ _u        & 0xFFFu]);
+            }}"""
+        body = f"""
+            const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (ulong(blk_idx) * 3ul) * 32ul + ulong(lane);
+            uint4 c0 = p4[0];
+            uint4 c1 = p4[32];
+            uint4 c2 = p4[64];
+            {_emit("c0.x >> 8", 0)}
+            {_emit("((c0.x & 0xFFu) << 16) | (c0.y >> 16)", 1)}
+            {_emit("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", 2)}
+            {_emit("c0.z & 0xFFFFFFu", 3)}
+            {_emit("c0.w >> 8", 4)}
+            {_emit("((c0.w & 0xFFu) << 16) | (c1.x >> 16)", 5)}
+            {_emit("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", 6)}
+            {_emit("c1.y & 0xFFFFFFu", 7)}
+            {_emit("c1.z >> 8", 8)}
+            {_emit("((c1.z & 0xFFu) << 16) | (c1.w >> 16)", 9)}
+            {_emit("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", 10)}
+            {_emit("c2.x & 0xFFFFFFu", 11)}
+            {_emit("c2.y >> 8", 12)}
+            {_emit("((c2.y & 0xFFu) << 16) | (c2.z >> 16)", 13)}
+            {_emit("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", 14)}
+            {_emit("c2.w & 0xFFFFFFu", 15)}
+        """
+    else:
+        raise ValueError(f"Unsupported bpw_int={bpw_int}")
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint mt_total = uint(soa_shape[0]);
+        uint kb_total = uint(soa_shape[1]);
+        uint total_blks = mt_total * kb_total;
+        uint blk_idx = threadgroup_position_in_grid.x * {num_sg}u + sg;
+
+        threadgroup uint4 tg_u4[512]; // 8 KB
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (blk_idx >= total_blks) return;
+        uint m_tile = blk_idx / kb_total;
+        uint kb = blk_idx - m_tile * kb_total;
+        uint n_cols = kb_total * 256u;
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        ulong row_base = ulong(m_tile * 16u + local_r) * ulong(n_cols);
+        {body}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_unpack_soa_{bpw_int}_to_dense_tg8k_sg{num_sg}",
+        input_names=["soa", "lut"],
+        output_names=["out"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
 def unpack_soa_to_dense_mlx(
     soa: mx.array,
     lut: mx.array,
@@ -338,13 +472,27 @@ def unpack_soa_to_dense_mlx(
     n: int,
     bpw: float,
     out_dtype: mx.Dtype = mx.bfloat16,
+    use_tg8k: Optional[bool] = None,
 ) -> mx.array:
     """Direct Metal dequant from SoA `(mt, kt/16, 2/3, 32, 4)` uint32 -> `(m, n)` out_dtype."""
     bpw_int = int(round(float(bpw) * 100))
     mt = m // 16
     kb_total = n // 256
-    k = _get_unpack_soa_to_dense_kernel(bpw_int)
     lut_h = lut if lut.dtype == mx.float16 else lut.astype(mx.float16)
+    if _use_unpack_tg8k(use_tg8k):
+        num_sg = 4
+        total_blks = mt * kb_total
+        n_tg = (total_blks + num_sg - 1) // num_sg
+        k = _get_unpack_soa_to_dense_tg8k_kernel(bpw_int, num_sg)
+        return k(
+            inputs=[soa, lut_h],
+            template=[("T", out_dtype)],
+            grid=(n_tg * num_sg * 32, 1, 1),
+            threadgroup=(num_sg * 32, 1, 1),
+            output_shapes=[(m, n)],
+            output_dtypes=[out_dtype],
+        )[0]
+    k = _get_unpack_soa_to_dense_kernel(bpw_int)
     return k(
         inputs=[soa, lut_h],
         template=[("T", out_dtype)],
@@ -462,6 +610,120 @@ def _get_unpack_soa_experts_batch_kernel(bpw_int: int):
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _get_unpack_soa_experts_batch_tg8k_kernel(bpw_int: int, num_sg: int = 4):
+    """8 KB TG-SRAM LUT batch expert unpack from `[E, mt, kb, 2/3, 32, 4]` SoA -> `[C, m, n]` (bit-exact)."""
+    n_threads = num_sg * 32
+    if bpw_int == 200:
+        def _emit(u_expr: str, t_idx: int) -> str:
+            return f"""{{
+                uint _u = ({u_expr});
+                uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+                uint _w26 = ((_up & 0x3FFu) << 16) | _u;
+                ulong _ro = row_base + ulong(kb * 256u + {t_idx * 16}u + local_c0);
+                out[_ro + 0ul] = static_cast<T>(float(tg_lut[(_w26 >> 14) & 0xFFFu]) * alpha);
+                out[_ro + 1ul] = static_cast<T>(float(tg_lut[(_w26 >> 12) & 0xFFFu]) * alpha);
+                out[_ro + 2ul] = static_cast<T>(float(tg_lut[(_w26 >> 10) & 0xFFFu]) * alpha);
+                out[_ro + 3ul] = static_cast<T>(float(tg_lut[(_w26 >>  8) & 0xFFFu]) * alpha);
+                out[_ro + 4ul] = static_cast<T>(float(tg_lut[(_w26 >>  6) & 0xFFFu]) * alpha);
+                out[_ro + 5ul] = static_cast<T>(float(tg_lut[(_w26 >>  4) & 0xFFFu]) * alpha);
+                out[_ro + 6ul] = static_cast<T>(float(tg_lut[(_w26 >>  2) & 0xFFFu]) * alpha);
+                out[_ro + 7ul] = static_cast<T>(float(tg_lut[ _w26        & 0xFFFu]) * alpha);
+            }}"""
+        body = f"""
+            const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (ulong(blk_idx) * 2ul) * 32ul + ulong(lane);
+            uint4 c0 = p4[0];
+            uint4 c1 = p4[32];
+            {_emit("c0.x >> 16", 0)} {_emit("c0.x & 0xFFFFu", 1)}
+            {_emit("c0.y >> 16", 2)} {_emit("c0.y & 0xFFFFu", 3)}
+            {_emit("c0.z >> 16", 4)} {_emit("c0.z & 0xFFFFu", 5)}
+            {_emit("c0.w >> 16", 6)} {_emit("c0.w & 0xFFFFu", 7)}
+            {_emit("c1.x >> 16", 8)} {_emit("c1.x & 0xFFFFu", 9)}
+            {_emit("c1.y >> 16", 10)} {_emit("c1.y & 0xFFFFu", 11)}
+            {_emit("c1.z >> 16", 12)} {_emit("c1.z & 0xFFFFu", 13)}
+            {_emit("c1.w >> 16", 14)} {_emit("c1.w & 0xFFFFu", 15)}
+        """
+    else:
+        def _emit(u_expr: str, t_idx: int) -> str:
+            return f"""{{
+                uint _u = ({u_expr});
+                uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+                ulong _ro = row_base + ulong(kb * 256u + {t_idx * 16}u + local_c0);
+                out[_ro + 0ul] = static_cast<T>(float(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]) * alpha);
+                out[_ro + 1ul] = static_cast<T>(float(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)]) * alpha);
+                out[_ro + 2ul] = static_cast<T>(float(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]) * alpha);
+                out[_ro + 3ul] = static_cast<T>(float(tg_lut[(_u >> 12) & 0xFFFu]) * alpha);
+                out[_ro + 4ul] = static_cast<T>(float(tg_lut[(_u >>  9) & 0xFFFu]) * alpha);
+                out[_ro + 5ul] = static_cast<T>(float(tg_lut[(_u >>  6) & 0xFFFu]) * alpha);
+                out[_ro + 6ul] = static_cast<T>(float(tg_lut[(_u >>  3) & 0xFFFu]) * alpha);
+                out[_ro + 7ul] = static_cast<T>(float(tg_lut[ _u        & 0xFFFu]) * alpha);
+            }}"""
+        body = f"""
+            const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (ulong(blk_idx) * 3ul) * 32ul + ulong(lane);
+            uint4 c0 = p4[0];
+            uint4 c1 = p4[32];
+            uint4 c2 = p4[64];
+            {_emit("c0.x >> 8", 0)}
+            {_emit("((c0.x & 0xFFu) << 16) | (c0.y >> 16)", 1)}
+            {_emit("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", 2)}
+            {_emit("c0.z & 0xFFFFFFu", 3)}
+            {_emit("c0.w >> 8", 4)}
+            {_emit("((c0.w & 0xFFu) << 16) | (c1.x >> 16)", 5)}
+            {_emit("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", 6)}
+            {_emit("c1.y & 0xFFFFFFu", 7)}
+            {_emit("c1.z >> 8", 8)}
+            {_emit("((c1.z & 0xFFu) << 16) | (c1.w >> 16)", 9)}
+            {_emit("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", 10)}
+            {_emit("c2.x & 0xFFFFFFu", 11)}
+            {_emit("c2.y >> 8", 12)}
+            {_emit("((c2.y & 0xFFu) << 16) | (c2.z >> 16)", 13)}
+            {_emit("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", 14)}
+            {_emit("c2.w & 0xFFFFFFu", 15)}
+        """
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint c_idx = threadgroup_position_in_grid.y;
+        uint mt_total = uint(soa_shape[1]);
+        uint kb_total = uint(soa_shape[2]);
+        uint total_blks = mt_total * kb_total;
+        uint local_blk = threadgroup_position_in_grid.x * {num_sg}u + sg;
+
+        uint e_idx = uint(expert_ids[c_idx]);
+        uint cid = uint(cids[e_idx]);
+        threadgroup uint4 tg_u4[512]; // 8 KB
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(luts + ulong(cid) * 4096ul);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (local_blk >= total_blks) return;
+        uint m_tile = local_blk / kb_total;
+        uint kb = local_blk - m_tile * kb_total;
+
+        uint m_rows = mt_total * 16u;
+        uint n_cols = kb_total * 256u;
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        uint row = m_tile * 16u + local_r;
+        float alpha = float(alphas[ulong(e_idx) * ulong(m_rows) + ulong(row)]);
+
+        ulong blk_idx = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total) + ulong(kb);
+        ulong row_base = (ulong(c_idx) * ulong(m_rows) + ulong(row)) * ulong(n_cols);
+        {body}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_unpack_soa_exp_batch_{bpw_int}_tg8k_sg{num_sg}",
+        input_names=["soa", "luts", "alphas", "cids", "expert_ids"],
+        output_names=["out"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
 def unpack_soa_experts_batch_to_dense_mlx(
     soa: mx.array,
     luts: mx.array,
@@ -472,12 +734,26 @@ def unpack_soa_experts_batch_to_dense_mlx(
     n: int,
     bpw: float,
     out_dtype: mx.Dtype = mx.bfloat16,
+    use_tg8k: Optional[bool] = None,
 ) -> mx.array:
     """Batch-unpack `C` active experts from `[E, mt, kb, 2/3, 32, 4]` SoA -> `[C, m, n]` scaled BF16."""
     C = int(expert_ids.shape[0])
     mt = m // 16
     kb_total = n // 256
     bpw_int = int(round(float(bpw) * 100))
+    if _use_unpack_tg8k(use_tg8k):
+        num_sg = 4
+        total_blks = mt * kb_total
+        n_tg_x = (total_blks + num_sg - 1) // num_sg
+        k = _get_unpack_soa_experts_batch_tg8k_kernel(bpw_int, num_sg)
+        return k(
+            inputs=[soa, luts, alphas, cids, expert_ids.astype(mx.uint16)],
+            template=[("T", out_dtype)],
+            grid=(n_tg_x * num_sg * 32, C, 1),
+            threadgroup=(num_sg * 32, 1, 1),
+            output_shapes=[(C, m, n)],
+            output_dtypes=[out_dtype],
+        )[0]
     k = _get_unpack_soa_experts_batch_kernel(bpw_int)
     return k(
         inputs=[soa, luts, alphas, cids, expert_ids.astype(mx.uint16)],

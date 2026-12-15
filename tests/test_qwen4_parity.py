@@ -42,6 +42,7 @@ from coastline_mlx.qwen4.megakernel import (
     fused_ple_gate_conv_t1,
     megakernel_moe_9slot_80tg,
     moe_9slot_split,
+    moe_9slot_split_v2,
 )
 from coastline_mlx.qwen4.model import resolve_engram_mode
 
@@ -158,8 +159,8 @@ def test_qwen4_fused_hc_and_swiglu_kernels() -> None:
 
 @pytest.mark.parametrize(
     "moe_fn",
-    [megakernel_moe_9slot_80tg, moe_9slot_split],
-    ids=["persistent", "split"],
+    [megakernel_moe_9slot_80tg, moe_9slot_split, moe_9slot_split_v2],
+    ids=["persistent", "split", "split_v2"],
 )
 def test_qwen4_megakernel_moe_9slot_80tg_parity(moe_fn) -> None:
     rng = np.random.default_rng(42)
@@ -278,3 +279,217 @@ def test_engram_ssd_stream_bit_exact_parity(tmp_path: Path) -> None:
         assert float(mx.max(mx.abs(y_metal.astype(mx.float32) - y_ssd1.astype(mx.float32))).item()) == 0.0
     finally:
         tbl_ssd.close()
+
+
+def test_qwen4_hc_v2_kernels_parity() -> None:
+    from coastline_mlx.qwen4.fused import fused_hc_mid_rht256_silu_rht256
+    from coastline_mlx.qwen4.megakernel import fused_hc_down_intratg_300, fused_hc_mid_up_300
+
+    rng = np.random.default_rng(77)
+    x = mx.array(rng.standard_normal((8192,)).astype(np.float32))
+    b256_l = get_qwen4_basis(256, BACKBONE_LEFT_SEED)
+    b256_r = get_qwen4_basis(256, BACKBONE_RIGHT_SEED)
+
+    def _mk(m: int, n: int):
+        pk = mx.array(rng.integers(0, 256, size=((m // 16) * (n // 16), 96), dtype=np.uint8))
+        soa = repack_lane_soa_mlx(pk, m, n, 3.0)
+        lut = mx.array(rng.standard_normal(4096).astype(np.float16))
+        alp = mx.array((0.02 * np.abs(rng.standard_normal(m))).astype(np.float16))
+        return soa, lut, alp
+
+    dn_soa, dn_lut, dn_alp = _mk(256, 8192)
+    up_soa, up_lut, up_alp = _mk(8192, 256)
+
+    ref_dn = cquant_gemv_soa(x, dn_soa, dn_lut, dn_alp, 256, 8192, 3.0, lut_mode="tg8k", split_k=1, num_sg=2)
+    got_dn = fused_hc_down_intratg_300(x, dn_soa, dn_lut, dn_alp)
+
+    ref_mid = fused_hc_mid_rht256_silu_rht256(ref_dn, b256_l.signs, b256_r.signs)
+    ref_up = cquant_gemv_soa(ref_mid, up_soa, up_lut, up_alp, 8192, 256, 3.0, lut_mode="tg8k", split_k=1, num_sg=4)
+    got_up = fused_hc_mid_up_300(ref_dn, b256_l.signs, b256_r.signs, up_soa, up_lut, up_alp)
+    mx.eval(ref_dn, got_dn, ref_up, got_up)
+
+    dn_diff = float(mx.max(mx.abs(ref_dn - got_dn)).item())
+    up_diff = float(mx.max(mx.abs(ref_up - got_up)).item())
+    assert dn_diff < 1e-4, f"hc_down_intratg_300 max diff {dn_diff}"
+    assert up_diff == 0.0, f"hc_mid_up_300 max diff {up_diff}"
+
+
+def test_qwen4_hc_fuse_boundary_kernels_parity() -> None:
+    from coastline_mlx.qwen4.fused import fused_hc_epilogue_rht8192_mix, fused_hc_prologue_8192
+    from coastline_mlx.qwen4.megakernel import (
+        fused_hc_epilogue_rht8192_basis2048,
+        fused_hc_inject_weights_8192,
+        fused_inv_basis2048_hc_inject,
+        fused_inv_basis2048_inject_hc_prologue,
+        moe_9slot_split_v2,
+    )
+
+    rng = np.random.default_rng(88)
+    hyper_in = mx.array(rng.standard_normal((1, 1, 8192)).astype(np.float32)).astype(mx.bfloat16)
+    sub_rot = mx.array(rng.standard_normal((2048,)).astype(np.float32))
+    up_rot = mx.array(rng.standard_normal((8192,)).astype(np.float32))
+    norm_w1 = mx.array((1.0 + 0.1 * rng.standard_normal(8192)).astype(np.float32))
+    inj_mat = mx.array((0.05 * rng.standard_normal((4, 8192))).astype(np.float32)).astype(mx.bfloat16)
+    iw = mx.array([0.8, 1.1, 0.9, 1.2], dtype=mx.bfloat16)
+    eps_mx = mx.array([1e-6], dtype=mx.float32)
+
+    b8192_r = get_qwen4_basis(8192, BACKBONE_RIGHT_SEED)
+    b8192_l = get_qwen4_basis(8192, BACKBONE_LEFT_SEED)
+    b2048_l = get_qwen4_basis(2048, BACKBONE_LEFT_SEED)
+    b2048_r = get_qwen4_basis(2048, BACKBONE_RIGHT_SEED)
+
+    # 1. Decoupled inject_w
+    ref_n, ref_nr, ref_iw = fused_hc_prologue_8192(hyper_in, norm_w1, b8192_r.signs, 1e-6, inj_mat)
+    got_iw = fused_hc_inject_weights_8192(ref_n, inj_mat)
+    # 2. Fused inv_Basis_2048 + inject + next HC prologue
+    ref_h = fused_inv_basis2048_hc_inject(sub_rot, b2048_l.signs, hyper_in, iw)
+    ref_n2, ref_nr2, _ = fused_hc_prologue_8192(ref_h, norm_w1, b8192_r.signs, 1e-6, None)
+    got_h, got_n2, got_nr2 = fused_inv_basis2048_inject_hc_prologue(
+        sub_rot, b2048_l.signs, hyper_in, iw, norm_w1, b8192_r.signs, eps_mx
+    )
+    # 3. Fused HC epilogue + fwd_Basis_2048
+    ref_m = fused_hc_epilogue_rht8192_mix(up_rot, ref_n, b8192_l.signs)
+    ref_mr = b2048_r.apply_last(ref_m, out_dtype=mx.float32)
+    got_m, got_mr = fused_hc_epilogue_rht8192_basis2048(up_rot, ref_n, b8192_l.signs, b2048_r.signs)
+    mx.eval(ref_iw, got_iw, ref_h, ref_n2, ref_nr2, got_h, got_n2, got_nr2, ref_m, ref_mr, got_m, got_mr)
+
+    assert float(mx.max(mx.abs(ref_iw.astype(mx.float32) - got_iw.astype(mx.float32))).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_h.astype(mx.float32) - got_h.astype(mx.float32))).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_n2.astype(mx.float32) - got_n2.astype(mx.float32))).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_nr2 - got_nr2)).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_m.astype(mx.float32) - got_m.astype(mx.float32))).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_mr - got_mr)).item()) == 0.0
+
+    # 4. moe_9slot_split_v2 with x_rot_in + next_hc_prologue fused
+    H, I, E, C = 2048, 512, 256, 8
+    x = mx.array(rng.standard_normal((1, 1, H)).astype(np.float32)).astype(mx.bfloat16)
+    x_rot = b2048_r.apply_last(x, out_dtype=mx.float32)
+    router_256 = mx.array((0.05 * rng.standard_normal((E, H))).astype(np.float32)).astype(mx.bfloat16)
+    sh_gate_w = mx.array((0.05 * rng.standard_normal((1, H))).astype(np.float32)).astype(mx.bfloat16)
+    bi_l = get_qwen4_basis(I, BACKBONE_LEFT_SEED)
+    bi_r = get_qwen4_basis(I, BACKBONE_RIGHT_SEED)
+
+    def _mk_dense(m: int, n: int, bpw: float):
+        pk = mx.array(rng.integers(0, 256, size=((m // 16) * (n // 16), int(round(bpw * 32))), dtype=np.uint8))
+        return repack_lane_soa_mlx(pk, m, n, bpw), mx.array(rng.standard_normal(4096).astype(np.float16)), mx.array((0.01 * np.abs(rng.standard_normal(m))).astype(np.float16))
+
+    def _mk_moe(m: int, n: int, bpw: float):
+        pk = mx.array(rng.integers(0, 256, size=(E, (m // 16) * (n // 16), int(round(bpw * 32))), dtype=np.uint8))
+        return repack_lane_soa_mlx(pk, m, n, bpw), mx.array(rng.standard_normal((C, 4096)).astype(np.float16)), mx.array((0.01 * np.abs(rng.standard_normal((E, m)))).astype(np.float16)), mx.array(rng.integers(0, C, size=(E,), dtype=np.uint8))
+
+    sh_g, sh_u, sh_d = _mk_dense(I, H, 3.0), _mk_dense(I, H, 3.0), _mk_dense(H, I, 3.0)
+    mg, mu, md = _mk_moe(I, H, 2.0), _mk_moe(I, H, 2.0), _mk_moe(H, I, 3.0)
+
+    ref_mh, _ = moe_9slot_split_v2(
+        x, hyper_in, iw, router_256, sh_gate_w, b2048_r.signs, b2048_l.signs, bi_l.signs, bi_r.signs,
+        *sh_g, *sh_u, *sh_d, *mg, *mu, *md,
+    )
+    ref_mn, ref_mnr, _ = fused_hc_prologue_8192(ref_mh, norm_w1, b8192_r.signs, 1e-6, None)
+    got_mh, (got_mn, got_mnr) = moe_9slot_split_v2(
+        x, hyper_in, iw, router_256, sh_gate_w, b2048_r.signs, b2048_l.signs, bi_l.signs, bi_r.signs,
+        *sh_g, *sh_u, *sh_d, *mg, *mu, *md,
+        x_rot_in=x_rot,
+        next_hc_prologue=(norm_w1, b8192_r.signs, eps_mx),
+    )
+    mx.eval(ref_mh, ref_mn, ref_mnr, got_mh, got_mn, got_mnr)
+    assert float(mx.max(mx.abs(ref_mh.astype(mx.float32) - got_mh.astype(mx.float32))).item()) < 1e-3
+    assert float(mx.max(mx.abs(ref_mn.astype(mx.float32) - got_mn.astype(mx.float32))).item()) < 1e-3
+    assert float(mx.max(mx.abs(ref_mnr - got_mnr)).item()) < 1e-3
+
+
+@pytest.mark.parametrize("bpw", [2.0, 3.0])
+def test_qwen4_unpack_tg8k_bit_exact_parity(bpw: float) -> None:
+    from coastline_mlx.qwen4.decode import unpack_soa_experts_batch_to_dense_mlx, unpack_soa_to_dense_mlx
+
+    rng = np.random.default_rng(101)
+    m, n, E, C = 128, 512, 8, 4
+    nb = int(round(bpw * 32))
+    pk = mx.array(rng.integers(0, 256, size=((m // 16) * (n // 16), nb), dtype=np.uint8))
+    soa = repack_lane_soa_mlx(pk, m, n, bpw)
+    lut = mx.array(rng.standard_normal(4096).astype(np.float16))
+    ref_d = unpack_soa_to_dense_mlx(soa, lut, m, n, bpw, mx.bfloat16, use_tg8k=False)
+    got_d = unpack_soa_to_dense_mlx(soa, lut, m, n, bpw, mx.bfloat16, use_tg8k=True)
+
+    pk_e = mx.array(rng.integers(0, 256, size=(E, (m // 16) * (n // 16), nb), dtype=np.uint8))
+    soa_e = repack_lane_soa_mlx(pk_e, m, n, bpw)
+    luts_e = mx.array(rng.standard_normal((C, 4096)).astype(np.float16))
+    alp_e = mx.array((0.02 * np.abs(rng.standard_normal((E, m)))).astype(np.float16))
+    cids_e = mx.array(rng.integers(0, C, size=(E,), dtype=np.uint8))
+    e_ids = mx.array([0, 3, 5, 7], dtype=mx.uint16)
+    ref_e = unpack_soa_experts_batch_to_dense_mlx(soa_e, luts_e, alp_e, cids_e, e_ids, m, n, bpw, mx.bfloat16, use_tg8k=False)
+    got_e = unpack_soa_experts_batch_to_dense_mlx(soa_e, luts_e, alp_e, cids_e, e_ids, m, n, bpw, mx.bfloat16, use_tg8k=True)
+    mx.eval(ref_d, got_d, ref_e, got_e)
+
+    assert float(mx.max(mx.abs(ref_d.astype(mx.float32) - got_d.astype(mx.float32))).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_e.astype(mx.float32) - got_e.astype(mx.float32))).item()) == 0.0
+
+
+def test_qwen4_gdn_v2_kernels_parity() -> None:
+    from mlx_lm.models.gated_delta import gated_delta_kernel
+    from coastline_mlx.kernels.fused import fused_gdn_pre_delta_decode
+    from coastline_mlx.qwen4.megakernel import (
+        fused_gated_delta_t1_f4,
+        fused_gdn_ab_gates_t1,
+        fused_gdn_pre_delta_noab_t1,
+    )
+
+    rng = np.random.default_rng(144)
+    x = mx.array(rng.standard_normal((1, 1, 2048)).astype(np.float32)).astype(mx.bfloat16)
+    ab_w = mx.array((0.05 * rng.standard_normal((64, 2048))).astype(np.float32)).astype(mx.bfloat16)
+    a_log = mx.array((-2.0 + 0.2 * rng.standard_normal(32)).astype(np.float32))
+    dt_bias = mx.array((0.5 + 0.1 * rng.standard_normal(32)).astype(np.float32))
+    mixed_qkv = mx.array(rng.standard_normal((1, 1, 8192)).astype(np.float32)).astype(mx.bfloat16)
+    conv_state = mx.array(rng.standard_normal((1, 3, 8192)).astype(np.float32)).astype(mx.bfloat16)
+    conv_w = mx.array((0.1 * rng.standard_normal((8192, 4))).astype(np.float32)).astype(mx.bfloat16)
+    state = mx.array((0.1 * rng.standard_normal((1, 32, 128, 128))).astype(np.float32))
+
+    ab = mx.matmul(x, ab_w.T)
+    ref_q, ref_k, ref_v, ref_g, ref_b, ref_cs = fused_gdn_pre_delta_decode(
+        mixed_qkv, ab[..., :32], ab[..., 32:], conv_state, conv_w, a_log, dt_bias,
+        key_dim=2048, value_dim=4096, num_k_heads=16, head_k_dim=128, num_v_heads=32, head_v_dim=128,
+    )
+    ref_y, ref_st = gated_delta_kernel(ref_q, ref_k, ref_v, ref_g, ref_b, state, mask=None)
+
+    got_g, got_b = fused_gdn_ab_gates_t1(x, ab_w, a_log, dt_bias)
+    got_q, got_k, got_v, got_cs = fused_gdn_pre_delta_noab_t1(mixed_qkv, conv_state, conv_w)
+    got_y, got_st = fused_gated_delta_t1_f4(got_q, got_k, got_v, got_g, got_b, state)
+    mx.eval(ref_cs, got_cs, ref_y, got_y, ref_st, got_st)
+
+    assert float(mx.max(mx.abs(ref_cs.astype(mx.float32) - got_cs.astype(mx.float32))).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_st - got_st)).item()) < 1e-4
+    assert float(mx.max(mx.abs(ref_y.astype(mx.float32) - got_y.astype(mx.float32))).item()) < 1e-2
+
+
+def test_qwen4_gpu_auto_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    from coastline_mlx.qwen4 import decode as decode_mod
+    from coastline_mlx.qwen4 import megakernel as mk_mod
+
+    monkeypatch.delenv("COASTLINE_MOE_KERNEL", raising=False)
+    monkeypatch.delenv("COASTLINE_QWEN4_HC_TG8K", raising=False)
+
+    with mock.patch.object(decode_mod, "is_apple_g13_gpu", return_value=True), mock.patch.object(
+        mk_mod, "is_apple_g13_gpu", return_value=True
+    ):
+        assert mk_mod.resolve_moe_kernel_mode() == "split_v2"
+        assert decode_mod.resolve_qwen4_opt_flag("COASTLINE_QWEN4_HC_TG8K") is True
+        monkeypatch.setenv("COASTLINE_MOE_KERNEL", "split")
+        monkeypatch.setenv("COASTLINE_QWEN4_HC_TG8K", "0")
+        assert mk_mod.resolve_moe_kernel_mode() == "split"
+        assert decode_mod.resolve_qwen4_opt_flag("COASTLINE_QWEN4_HC_TG8K") is False
+
+    monkeypatch.delenv("COASTLINE_MOE_KERNEL", raising=False)
+    monkeypatch.delenv("COASTLINE_QWEN4_HC_TG8K", raising=False)
+    with mock.patch.object(decode_mod, "is_apple_g13_gpu", return_value=False), mock.patch.object(
+        mk_mod, "is_apple_g13_gpu", return_value=False
+    ):
+        assert mk_mod.resolve_moe_kernel_mode() == "persistent"
+        assert decode_mod.resolve_qwen4_opt_flag("COASTLINE_QWEN4_HC_TG8K") is False
+        monkeypatch.setenv("COASTLINE_MOE_KERNEL", "split_v2")
+        monkeypatch.setenv("COASTLINE_QWEN4_HC_TG8K", "1")
+        assert mk_mod.resolve_moe_kernel_mode() == "split_v2"
+        assert decode_mod.resolve_qwen4_opt_flag("COASTLINE_QWEN4_HC_TG8K") is True
+
+
+
+
+
