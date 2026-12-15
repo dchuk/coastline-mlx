@@ -386,7 +386,9 @@ class CoastlineInkling2Drafter:
                 z = self.SOFTCAP * mx.tanh((base_logits[step] + fold_bias + dyn) * (1.0 / self.SOFTCAP))
                 q_probs = _filtered_probs(z, temp=temp, top_p=top_p, top_k=top_k)
                 tid = mx.random.categorical(mx.log(mx.maximum(q_probs, 1e-30)))
-                prob = q_probs[tid]
+                # Use proposal peak probability (independent of sampled `tid`) so adaptive
+                # gating never introduces outcome-conditioned selection bias at temp > 0.
+                prob = mx.max(q_probs)
                 assert draft_probs_list is not None
                 draft_probs_list.append(q_probs)
 
@@ -567,6 +569,7 @@ def speculative_stream_generate_inkling2(
         conf_cum_threshold = 0.35 if g13_spec else 0.20
     if plain_cooldown_steps is None:
         plain_cooldown_steps = 4 if g13_spec else 2
+    plain_cooldown_steps = max(0, int(plain_cooldown_steps))
 
     drafter.bind(model)
     eos = eos_token_ids or {model.config.eos_token_id}
@@ -608,27 +611,46 @@ def speculative_stream_generate_inkling2(
         return tid_1, taps_1
 
     def _run_plain_burst(start_tok: int, n_steps: int, base_taps: Optional[mx.array]):
-        """Run `n_steps` consecutive plain B=1 steps with async_eval double-buffering."""
+        """Run `n_steps` consecutive plain B=1 steps (double-buffered on G13, sequential otherwise)."""
         nonlocal gen, tok, pending_taps
+        if n_steps <= 0:
+            return
         tap_chunks: List[mx.array] = [] if base_taps is None else [base_taps]
-        cur_id, cur_taps = _run_plain_step_arr(mx.array([[start_tok]], dtype=mx.int32))
-        mx.async_eval(cur_id, cur_taps)
-        for s_idx in range(n_steps):
-            nxt_id = nxt_taps = None
-            if s_idx + 1 < n_steps:
-                nxt_id, nxt_taps = _run_plain_step_arr(cur_id)
-                mx.async_eval(nxt_id, nxt_taps)
-            tok = int(cur_id.item())
-            tap_chunks.append(cur_taps)
-            stats.plain_steps += 1
-            gen += 1
-            stats.generation_tokens = gen
-            stats.generation_sec = max(time.perf_counter() - t_g0, 1e-9)
-            peak_gb_b = float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
-            yield Inkling2StreamStep(tok, p_len, gen, stats.prompt_tps, (gen - 1) / stats.generation_sec, peak_gb_b, False)
-            if tok in eos:
-                return
-            cur_id, cur_taps = nxt_id, nxt_taps  # type: ignore[assignment]
+        if g13_spec and n_steps > 1:
+            cur_id, cur_taps = _run_plain_step_arr(mx.array([[start_tok]], dtype=mx.int32))
+            mx.async_eval(cur_id, cur_taps)
+            for s_idx in range(n_steps):
+                nxt_id = nxt_taps = None
+                if s_idx + 1 < n_steps:
+                    nxt_id, nxt_taps = _run_plain_step_arr(cur_id)
+                    mx.async_eval(nxt_id, nxt_taps)
+                tok = int(cur_id.item())
+                tap_chunks.append(cur_taps)
+                stats.plain_steps += 1
+                gen += 1
+                stats.generation_tokens = gen
+                stats.generation_sec = max(time.perf_counter() - t_g0, 1e-9)
+                peak_gb_b = float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
+                yield Inkling2StreamStep(tok, p_len, gen, stats.prompt_tps, (gen - 1) / stats.generation_sec, peak_gb_b, False)
+                if tok in eos:
+                    return
+                cur_id, cur_taps = nxt_id, nxt_taps  # type: ignore[assignment]
+        else:
+            cur_tok = start_tok
+            for _ in range(n_steps):
+                cur_id, cur_taps = _run_plain_step_arr(mx.array([[cur_tok]], dtype=mx.int32))
+                mx.eval(cur_id, cur_taps)
+                tok = int(cur_id.item())
+                cur_tok = tok
+                tap_chunks.append(cur_taps)
+                stats.plain_steps += 1
+                gen += 1
+                stats.generation_tokens = gen
+                stats.generation_sec = max(time.perf_counter() - t_g0, 1e-9)
+                peak_gb_b = float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
+                yield Inkling2StreamStep(tok, p_len, gen, stats.prompt_tps, (gen - 1) / stats.generation_sec, peak_gb_b, False)
+                if tok in eos:
+                    return
         pending_taps = mx.concatenate(tap_chunks, axis=1) if len(tap_chunks) > 1 else tap_chunks[0]
 
     while gen < max_tokens:
@@ -637,7 +659,9 @@ def speculative_stream_generate_inkling2(
             yield from _run_plain_burst(tok, 1, pending_taps)
             break
 
-        k_cur = min(int(k_draft), rem - 1, drafter.BLOCK_SIZE - 1)
+        # Cap drafts at BLOCK_SIZE - 2 (= 6) so verify batch B = K + 1 <= 7 stays inside
+        # the rollback-capable small-B decode path (T > 7 enters prefill without conv history).
+        k_cur = min(int(k_draft), rem - 1, drafter.BLOCK_SIZE - 2)
 
         # 2) Draft K tokens with 4-bit DSpark
         t_d0 = time.perf_counter()

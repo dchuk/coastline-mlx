@@ -576,12 +576,14 @@ def _moe_9slot_source() -> str:
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float gmax = max(max(max(smem_f[0], smem_f[1]), max(smem_f[2], smem_f[3])),
                              max(max(smem_f[4], smem_f[5]), max(smem_f[6], smem_f[7])));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             float ex = metal::exp(logit - gmax);
             float sg_sum = metal::simd_sum(ex);
             if (lane == 0u) smem_f[sg] = sg_sum;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float inv_sum = 1.0f / (smem_f[0] + smem_f[1] + smem_f[2] + smem_f[3]
                                   + smem_f[4] + smem_f[5] + smem_f[6] + smem_f[7]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             smem_f[tid] = ex * inv_sum;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0u) {{
@@ -953,12 +955,9 @@ def moe_9slot_split(
         signs_all = mx.contiguous(mx.concatenate([signs_h_right, signs_h_left, signs_i_left, signs_i_right], axis=0))
         mx.eval(signs_all)
         _MOE_SIGNS_CACHE[key] = signs_all
-    lkey = id(gate_soa)
-    sc_buf = _PERSIST_MOE_BUFS.get(lkey)
-    if sc_buf is None:
-        sc_buf = mx.zeros((36868,), dtype=mx.float32)
-        mx.eval(sc_buf)
-        _PERSIST_MOE_BUFS[lkey] = sc_buf
+    # Allocate per-call scratch so two lazy moe_9slot_split invocations sharing the same
+    # layer weights never alias or overwrite each other's intermediate activations/routing.
+    sc_buf = mx.zeros((36868,), dtype=mx.float32)
     inputs = [
         x_in.reshape(2048).astype(mx.bfloat16),
         hyper_in.reshape(8192).astype(mx.bfloat16),
@@ -2590,6 +2589,4 @@ def fused_gated_delta_t1_f4(
         output_shapes=[(1, 1, 32, 128), (1, 32, 128, 128)],
         output_dtypes=[mx.bfloat16, mx.float32],
     )
-
-
 

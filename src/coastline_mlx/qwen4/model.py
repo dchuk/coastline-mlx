@@ -15,6 +15,7 @@ import inspect
 import json
 import math
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -313,13 +314,15 @@ class Qwen4QuantLinear(nn.Module):
             num_sg=self.num_sg,
             mt_per_sg=self.mt_per_sg,
         )
-        if apply_left and self.basis_left is not None:
-            y = self.basis_left.apply_last_inv(y_rot, out_dtype=eff_dtype)
-        else:
-            y = y_rot.astype(eff_dtype)
         if self.bias is not None:
-            y = y + self.bias.astype(eff_dtype)
-        return y
+            if apply_left and self.basis_left is not None:
+                y = self.basis_left.apply_last_inv(y_rot, out_dtype=mx.float32)
+            else:
+                y = y_rot.astype(mx.float32)
+            return (y + self.bias.astype(mx.float32)).astype(eff_dtype)
+        if apply_left and self.basis_left is not None:
+            return self.basis_left.apply_last_inv(y_rot, out_dtype=eff_dtype)
+        return y_rot.astype(eff_dtype)
 
 
 class Qwen4QuantEmbedding(nn.Module):
@@ -441,22 +444,28 @@ class Qwen4GatedResidual(nn.Module):
         self.basis_256_l = get_qwen4_basis(int(config.hc_lowrank), BACKBONE_LEFT_SEED)
         self.basis_256_r = get_qwen4_basis(int(config.hc_lowrank), BACKBONE_RIGHT_SEED)
 
+    def supports_hc_v2(self) -> bool:
+        return bool(
+            self.use_fused_hc
+            and self.use_hc_v2
+            and self.input_mix_weight_down is not None
+            and self.input_mix_weight_up is not None
+            and self.input_mix_weight_down.soa is not None
+            and self.input_mix_weight_up.soa is not None
+            and self.input_mix_weight_down.m == 256
+            and self.input_mix_weight_down.n == 8192
+            and round(self.input_mix_weight_down.bpw, 2) == 3.0
+            and self.input_mix_weight_up.m == 8192
+            and self.input_mix_weight_up.n == 256
+            and round(self.input_mix_weight_up.bpw, 2) == 3.0
+        )
+
     def __call__(self, hyper_input: mx.array):
         B, T, _ = hyper_input.shape
         assert self.input_mix_weight_down is not None and self.input_mix_weight_up is not None
 
         if self.use_fused_hc and B == 1 and T == 1:
-            if (
-                self.use_hc_v2
-                and self.input_mix_weight_down.soa is not None
-                and self.input_mix_weight_up.soa is not None
-                and self.input_mix_weight_down.m == 256
-                and self.input_mix_weight_down.n == 8192
-                and round(self.input_mix_weight_down.bpw, 2) == 3.0
-                and self.input_mix_weight_up.m == 8192
-                and self.input_mix_weight_up.n == 256
-                and round(self.input_mix_weight_up.bpw, 2) == 3.0
-            ):
+            if self.supports_hc_v2():
                 if self.use_hc_fuse:
                     normed, normed_rot, _ = fused_hc_prologue_8192(
                         hyper_input,
@@ -652,6 +661,8 @@ class Qwen4Q4_0EngramTable:
                     except OSError:
                         pass
                 self._ssd_fd = fd
+                self._lock = threading.Lock()
+                self._closed = False
                 if resolve_qwen4_opt_flag("COASTLINE_QWEN4_SSD_POOL"):
                     from concurrent.futures import ThreadPoolExecutor
 
@@ -661,81 +672,130 @@ class Qwen4Q4_0EngramTable:
                 self._cache_sc = np.empty((self._SSD_CACHE_SLOTS, 4), dtype=np.float16)
 
     def close(self) -> None:
-        if self._ssd_pool is not None:
-            try:
-                self._ssd_pool.shutdown(wait=False)
-            except Exception:
-                pass
-            self._ssd_pool = None
-        if self._ssd_fd is not None:
-            try:
-                os.close(self._ssd_fd)
-            except OSError:
-                pass
-            self._ssd_fd = None
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            self._closed = True
+            if self._ssd_pool is not None:
+                try:
+                    self._ssd_pool.shutdown(wait=True)
+                except Exception:
+                    pass
+                self._ssd_pool = None
+            if self._ssd_fd is not None:
+                try:
+                    os.close(self._ssd_fd)
+                except OSError:
+                    pass
+                self._ssd_fd = None
+        finally:
+            if lock is not None:
+                lock.release()
 
     def __del__(self) -> None:
         self.close()
 
-    def _read_ssd_rows(self, flat_idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        assert (
-            self._ssd_fd is not None
-            and self._cache_keys is not None
-            and self._cache_qp is not None
-            and self._cache_sc is not None
+    @staticmethod
+    def _decode_ssd_row_pair(
+        q_buf: bytes, s_buf: bytes, qp_rb: int, sc_rb: int, row_idx: int
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        if len(q_buf) != qp_rb or len(s_buf) != sc_rb:
+            raise OSError(
+                f"Short SSD Engram pread for row {row_idx}: "
+                f"q_packed={len(q_buf)}/{qp_rb}B, scales={len(s_buf)}/{sc_rb}B"
+            )
+        return (
+            np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16),
+            np.frombuffer(s_buf, dtype=np.float16),
         )
-        n = int(flat_idx.shape[0])
-        mask = self._SSD_CACHE_SLOTS - 1
-        slots = flat_idx & mask
-        hits = self._cache_keys[slots] == flat_idx
 
-        if bool(np.all(hits)):
-            p_sel = np.ascontiguousarray(self._cache_qp[slots])  # (N, 4, 16) uint8
-            s_sel = np.ascontiguousarray(self._cache_sc[slots])  # (N, 4) fp16
-            return p_sel, s_sel
+    def _read_ssd_rows(self, flat_idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._lock = lock
+        with lock:
+            if getattr(self, "_closed", False) or self._ssd_fd is None:
+                raise RuntimeError("Qwen4Q4_0EngramTable SSD descriptor is closed.")
+            assert (
+                self._cache_keys is not None
+                and self._cache_qp is not None
+                and self._cache_sc is not None
+            )
+            n = int(flat_idx.shape[0])
+            mask = self._SSD_CACHE_SLOTS - 1
+            slots = flat_idx & mask
+            hits = self._cache_keys[slots] == flat_idx
 
-        # Copy cache hits into request-owned buffers BEFORE any miss can evict a colliding slot.
-        p_sel = np.empty((n, 4, 16), dtype=np.uint8)
-        s_sel = np.empty((n, 4), dtype=np.float16)
-        if bool(np.any(hits)):
-            hit_slots = slots[hits]
-            p_sel[hits] = self._cache_qp[hit_slots]
-            s_sel[hits] = self._cache_sc[hit_slots]
+            if bool(np.all(hits)):
+                p_sel = np.ascontiguousarray(self._cache_qp[slots])  # (N, 4, 16) uint8
+                s_sel = np.ascontiguousarray(self._cache_sc[slots])  # (N, 4) fp16
+                return p_sel, s_sel
 
-        miss_pos = np.flatnonzero(~hits)
-        miss_rows, miss_inv = np.unique(flat_idx[miss_pos], return_inverse=True)
-        n_m = int(miss_rows.shape[0])
-        miss_qp = np.empty((n_m, 4, 16), dtype=np.uint8)
-        miss_sc = np.empty((n_m, 4), dtype=np.float16)
+            # Copy cache hits into request-owned buffers BEFORE any miss can evict a colliding slot.
+            p_sel = np.empty((n, 4, 16), dtype=np.uint8)
+            s_sel = np.empty((n, 4), dtype=np.float16)
+            if bool(np.any(hits)):
+                hit_slots = slots[hits]
+                p_sel[hits] = self._cache_qp[hit_slots]
+                s_sel[hits] = self._cache_sc[hit_slots]
 
-        fd = self._ssd_fd
-        qp_base = self._qp_offset
-        sc_base = self._sc_offset
-        qp_rb = self._qp_row_bytes
-        sc_rb = self._sc_row_bytes
-        ck = self._cache_keys
-        cqp = self._cache_qp
-        csc = self._cache_sc
-        rows_list = miss_rows.tolist()
+            miss_pos = np.flatnonzero(~hits)
+            miss_rows, miss_inv = np.unique(flat_idx[miss_pos], return_inverse=True)
+            n_m = int(miss_rows.shape[0])
+            miss_qp = np.empty((n_m, 4, 16), dtype=np.uint8)
+            miss_sc = np.empty((n_m, 4), dtype=np.float16)
 
-        if self._ssd_pool is not None and n_m >= 2:
-            if n_m <= 32:
-                # Decode path: issue all q_packed + scales preads concurrently across 16 workers
-                reqs = [(qp_rb, qp_base + r * qp_rb) for r in rows_list] + [
-                    (sc_rb, sc_base + r * sc_rb) for r in rows_list
-                ]
-                bufs = list(self._ssd_pool.map(lambda p: os.pread(fd, p[0], p[1]), reqs))
-                for idx_r, r in enumerate(rows_list):
-                    q_arr = np.frombuffer(bufs[idx_r], dtype=np.uint8).reshape(4, 16)
-                    s_arr = np.frombuffer(bufs[n_m + idx_r], dtype=np.float16)
-                    miss_qp[idx_r] = q_arr
-                    miss_sc[idx_r] = s_arr
-                    sl = r & mask
-                    cqp[sl] = q_arr
-                    csc[sl] = s_arr
-                    ck[sl] = r
-            else:
-                n_workers = 16
+            fd = self._ssd_fd
+            qp_base = self._qp_offset
+            sc_base = self._sc_offset
+            qp_rb = self._qp_row_bytes
+            sc_rb = self._sc_row_bytes
+            ck = self._cache_keys
+            cqp = self._cache_qp
+            csc = self._cache_sc
+            rows_list = miss_rows.tolist()
+            decode_pair = self._decode_ssd_row_pair
+
+            if self._ssd_pool is not None and n_m >= 2:
+                if n_m <= 32:
+                    reqs = [(qp_rb, qp_base + r * qp_rb) for r in rows_list] + [
+                        (sc_rb, sc_base + r * sc_rb) for r in rows_list
+                    ]
+                    bufs = list(self._ssd_pool.map(lambda p: os.pread(fd, p[0], p[1]), reqs))
+                    for idx_r, r in enumerate(rows_list):
+                        q_arr, s_arr = decode_pair(bufs[idx_r], bufs[n_m + idx_r], qp_rb, sc_rb, r)
+                        miss_qp[idx_r] = q_arr
+                        miss_sc[idx_r] = s_arr
+                        sl = r & mask
+                        cqp[sl] = q_arr
+                        csc[sl] = s_arr
+                        ck[sl] = r
+                else:
+                    n_workers = 16
+                    indexed_rows = list(enumerate(rows_list))
+                    chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
+
+                    def _fetch_chunk(chunk: List[Tuple[int, int]]) -> List[Tuple[int, int, bytes, bytes]]:
+                        out = []
+                        for idx_r, r in chunk:
+                            out.append((idx_r, r, os.pread(fd, qp_rb, qp_base + r * qp_rb), os.pread(fd, sc_rb, sc_base + r * sc_rb)))
+                        return out
+
+                    for batch in self._ssd_pool.map(_fetch_chunk, chunks):
+                        for idx_r, r, q_buf, s_buf in batch:
+                            q_arr, s_arr = decode_pair(q_buf, s_buf, qp_rb, sc_rb, r)
+                            miss_qp[idx_r] = q_arr
+                            miss_sc[idx_r] = s_arr
+                            sl = r & mask
+                            cqp[sl] = q_arr
+                            csc[sl] = s_arr
+                            ck[sl] = r
+            elif n_m > 32:
+                from concurrent.futures import ThreadPoolExecutor
+
+                n_workers = 8
                 indexed_rows = list(enumerate(rows_list))
                 chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
 
@@ -745,57 +805,31 @@ class Qwen4Q4_0EngramTable:
                         out.append((idx_r, r, os.pread(fd, qp_rb, qp_base + r * qp_rb), os.pread(fd, sc_rb, sc_base + r * sc_rb)))
                     return out
 
-                for batch in self._ssd_pool.map(_fetch_chunk, chunks):
-                    for idx_r, r, q_buf, s_buf in batch:
-                        q_arr = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
-                        s_arr = np.frombuffer(s_buf, dtype=np.float16)
-                        miss_qp[idx_r] = q_arr
-                        miss_sc[idx_r] = s_arr
-                        sl = r & mask
-                        cqp[sl] = q_arr
-                        csc[sl] = s_arr
-                        ck[sl] = r
-        elif n_m > 32:
-            # Prefill path: saturate NVMe queue depth with 8 concurrent pread workers
-            from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                    for batch in ex.map(_fetch_chunk, chunks):
+                        for idx_r, r, q_buf, s_buf in batch:
+                            q_arr, s_arr = decode_pair(q_buf, s_buf, qp_rb, sc_rb, r)
+                            miss_qp[idx_r] = q_arr
+                            miss_sc[idx_r] = s_arr
+                            sl = r & mask
+                            cqp[sl] = q_arr
+                            csc[sl] = s_arr
+                            ck[sl] = r
+            else:
+                for idx_r, r in enumerate(rows_list):
+                    q_buf = os.pread(fd, qp_rb, qp_base + r * qp_rb)
+                    s_buf = os.pread(fd, sc_rb, sc_base + r * sc_rb)
+                    q_arr, s_arr = decode_pair(q_buf, s_buf, qp_rb, sc_rb, r)
+                    miss_qp[idx_r] = q_arr
+                    miss_sc[idx_r] = s_arr
+                    sl = r & mask
+                    cqp[sl] = q_arr
+                    csc[sl] = s_arr
+                    ck[sl] = r
 
-            n_workers = 8
-            indexed_rows = list(enumerate(rows_list))
-            chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
-
-            def _fetch_chunk(chunk: List[Tuple[int, int]]) -> List[Tuple[int, int, bytes, bytes]]:
-                out = []
-                for idx_r, r in chunk:
-                    out.append((idx_r, r, os.pread(fd, qp_rb, qp_base + r * qp_rb), os.pread(fd, sc_rb, sc_base + r * sc_rb)))
-                return out
-
-            with ThreadPoolExecutor(max_workers=n_workers) as ex:
-                for batch in ex.map(_fetch_chunk, chunks):
-                    for idx_r, r, q_buf, s_buf in batch:
-                        q_arr = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
-                        s_arr = np.frombuffer(s_buf, dtype=np.float16)
-                        miss_qp[idx_r] = q_arr
-                        miss_sc[idx_r] = s_arr
-                        sl = r & mask
-                        cqp[sl] = q_arr
-                        csc[sl] = s_arr
-                        ck[sl] = r
-        else:
-            for idx_r, r in enumerate(rows_list):
-                q_buf = os.pread(fd, qp_rb, qp_base + r * qp_rb)
-                s_buf = os.pread(fd, sc_rb, sc_base + r * sc_rb)
-                q_arr = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
-                s_arr = np.frombuffer(s_buf, dtype=np.float16)
-                miss_qp[idx_r] = q_arr
-                miss_sc[idx_r] = s_arr
-                sl = r & mask
-                cqp[sl] = q_arr
-                csc[sl] = s_arr
-                ck[sl] = r
-
-        p_sel[miss_pos] = miss_qp[miss_inv]
-        s_sel[miss_pos] = miss_sc[miss_inv]
-        return p_sel, s_sel
+            p_sel[miss_pos] = miss_qp[miss_inv]
+            s_sel[miss_pos] = miss_sc[miss_inv]
+            return p_sel, s_sel
 
     def gather(self, indices_np: np.ndarray) -> mx.array:
         """Gather `(B, T, 16)` int64 row indices -> `(B, T, 2048)` BF16."""
@@ -856,6 +890,9 @@ class Qwen4PLELayer(nn.Module):
         """Compute `(B, T, 16)` Engram row indices purely from `input_ids` + 2-token history."""
         B, T = input_ids_np.shape
         ids = input_ids_np.astype(np.int64)
+        if ple_cache is not None and ple_cache.get("ngram_ctx_gpu_dirty") and ple_cache.get("ngram_ctx_mx") is not None:
+            ple_cache["ngram_ctx"] = np.asarray(ple_cache["ngram_ctx_mx"], dtype=np.int64).reshape(B, self.context_len).copy()
+            ple_cache["ngram_ctx_gpu_dirty"] = False
         if ple_cache is not None and ple_cache.get("ngram_ctx") is not None:
             prev_ctx = ple_cache["ngram_ctx"]
         else:
@@ -865,6 +902,7 @@ class Qwen4PLELayer(nn.Module):
         if ple_cache is not None:
             ple_cache["ngram_ctx"] = history[:, -self.context_len:].copy()
             ple_cache["ngram_ctx_mx"] = mx.array(ple_cache["ngram_ctx"], dtype=mx.int64)
+            ple_cache["ngram_ctx_gpu_dirty"] = False
 
         shifted = [_shift_right_ignore_eos_np(history, s, self.eos_id) for s in range(self.ngram_size)]
         assert self.layer_multipliers_np is not None and self.vocab_sizes_np is not None and self.offsets_np is not None
@@ -892,6 +930,7 @@ class Qwen4PLELayer(nn.Module):
             t_m2, t_m1 = eos, eos
         if ple_cache is not None:
             ple_cache["ngram_ctx_mx"] = mx.concatenate([t_m1, t0], axis=0)[None, :]
+            ple_cache["ngram_ctx_gpu_dirty"] = True
 
         # Exact _shift_right_ignore_eos for [t_m2, t_m1, t0] at position 2:
         # s0 = t0; s1 = eos if (t_m1 == eos) else t_m1; s2 = eos if (t_m1 == eos or t_m2 == eos) else t_m2
@@ -1195,14 +1234,26 @@ class Qwen4Attention(nn.Module):
         offset: int,
         kv_len: int,
         idx_cache: Optional[Dict[str, Any]],
-        raw_k_precomputed: Optional[mx.array] = None,
     ) -> Optional[mx.array]:
         """Exact QSA block indexer with incremental pooled+normed+RoPE'd block cache. Fast-paths when `kv_len <= indexer_budget`."""
         B, L, _ = hidden_states.shape
         k_start = self.idx_n_heads * self.idx_head_dim
-        raw_k_cur = raw_k_precomputed if raw_k_precomputed is not None else mx.matmul(hidden_states, self.index_qk_weight[k_start:].T)  # (B, L, 128)
+        raw_k_cur = mx.matmul(hidden_states, self.index_qk_weight[k_start:].T)  # (B, L, 128)
 
         if idx_cache is not None:
+            n_pooled_cur = int(idx_cache.get("n_pooled", 0))
+            prev_partial_cur = idx_cache.get("partial_keys")
+            pending_cur = idx_cache.get("pending_chunks") or ()
+            rep_len = (
+                n_pooled_cur * self.idx_compress
+                + (int(prev_partial_cur.shape[1]) if prev_partial_cur is not None else 0)
+                + sum(int(p.shape[1]) for p in pending_cur)
+            )
+            if rep_len != offset:
+                raise ValueError(
+                    f"QSA indexer cache length ({rep_len}) does not match KV cache offset ({offset}); "
+                    "resuming or trimming KV cache without a matching indexer cache is unsupported."
+                )
             pending = idx_cache.get("pending_chunks")
             if pending is None:
                 pending = []
@@ -1319,7 +1370,6 @@ class Qwen4Attention(nn.Module):
         x_rot = x_rot_in if x_rot_in is not None else self.basis_in.apply_last(
             hidden_states, out_dtype=mx.float32 if B * L <= 8 else mx.bfloat16
         )
-        raw_k_precomputed: Optional[mx.array] = None
         q_out = self.q_proj(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
         k_flat = self.k_proj(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
         v_flat = self.v_proj(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
@@ -1352,10 +1402,24 @@ class Qwen4Attention(nn.Module):
             keys = mx.fast.rope(keys, dims=self.rotary_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=offset)
 
         if cache is not None:
+            if idx_cache is not None:
+                n_pooled_cur = int(idx_cache.get("n_pooled", 0))
+                prev_partial_cur = idx_cache.get("partial_keys")
+                pending_cur = idx_cache.get("pending_chunks") or ()
+                rep_len = (
+                    n_pooled_cur * self.idx_compress
+                    + (int(prev_partial_cur.shape[1]) if prev_partial_cur is not None else 0)
+                    + sum(int(p.shape[1]) for p in pending_cur)
+                )
+                if rep_len != offset:
+                    raise ValueError(
+                        f"QSA indexer cache length ({rep_len}) does not match KV cache offset ({offset}); "
+                        "resuming or trimming KV cache without a matching indexer cache is unsupported."
+                    )
             keys, values = cache.update_and_fetch(keys, values)
         kv_len = int(keys.shape[2])
 
-        qsa_mask = self._compute_qsa_mask(hidden_states, offset, kv_len, idx_cache, raw_k_precomputed=raw_k_precomputed)
+        qsa_mask = self._compute_qsa_mask(hidden_states, offset, kv_len, idx_cache)
         eff_mask = qsa_mask if qsa_mask is not None else mask
         attn = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=self.scale, mask=eff_mask)
         attn = attn.transpose(0, 2, 1, 3).reshape(B, L, self.num_heads * self.head_dim)
@@ -1755,6 +1819,20 @@ class Qwen4DecoderLayer(nn.Module):
         self.attn_hyper_connection = Qwen4GatedResidual(config, use_combine=True)
         self.mlp_hyper_connection = Qwen4GatedResidual(config, use_combine=True)
 
+    def supports_hc_fuse_decode(self, use_fused: bool) -> bool:
+        return bool(
+            use_fused
+            and self.attn_hyper_connection.use_hc_fuse
+            and self.mlp_hyper_connection.use_hc_fuse
+            and self.attn_hyper_connection.supports_hc_v2()
+            and self.mlp_hyper_connection.supports_hc_v2()
+            and getattr(self.mlp, "use_megakernel_moe", False)
+            and self.mlp.gate_soa is not None
+            and self.mlp.shared_gate is not None
+            and self.mlp.shared_gate.soa is not None
+            and resolve_moe_kernel_mode() == "split_v2"
+        )
+
     def __call__(
         self,
         hidden_states: mx.array,
@@ -1773,22 +1851,7 @@ class Qwen4DecoderLayer(nn.Module):
             hidden_states = hidden_states + self.ple(hidden_states, ple_embeddings, ple_cache=ple_cache)
             pre_prologue = None
 
-        use_hc_fuse_path = (
-            B == 1
-            and T == 1
-            and use_fused
-            and self.attn_hyper_connection.use_hc_fuse
-            and self.mlp_hyper_connection.use_hc_fuse
-            and self.attn_hyper_connection.use_hc_v2
-            and self.mlp_hyper_connection.use_hc_v2
-            and self.attn_hyper_connection.use_fused_hc
-            and self.mlp_hyper_connection.use_fused_hc
-            and getattr(self.mlp, "use_megakernel_moe", False)
-            and self.mlp.gate_soa is not None
-            and self.mlp.shared_gate is not None
-            and self.mlp.shared_gate.soa is not None
-            and resolve_moe_kernel_mode() == "split_v2"
-        )
+        use_hc_fuse_path = B == 1 and T == 1 and self.supports_hc_fuse_decode(use_fused)
         if use_hc_fuse_path:
             if pre_prologue is not None:
                 normed, normed_rot = pre_prologue
@@ -1938,6 +2001,8 @@ class CoastlineQwen4Cache:
 class CoastlineQwen4Model(nn.Module):
     """Full 40-layer Coastline Qwen4-35B-A3B 2.41-bit MLX Model."""
 
+    _supports_tail_absorb_last_only = True
+
     def __init__(
         self,
         config: CoastlineQwen4Config,
@@ -1992,43 +2057,76 @@ class CoastlineQwen4Model(nn.Module):
         ple_lyr = self._ple_layer()
 
         if async_pipe and ple_lyr is not None and len(self.layers) > 1 and self.layers[0].ple is None:
-            # Zero-bubble pipelined decode for ssd_stream / cpu_mmap:
-            # 1. Queue embed + Layer 0 on GPU immediately (depends only on GPU `input_ids`, no PLE needed!)
-            hc_fuse_active = (
-                self.use_fused
-                and self.hyper_connection_mixer.use_hc_fuse
-                and self.hyper_connection_mixer.use_hc_v2
-                and resolve_moe_kernel_mode() == "split_v2"
+            # Validate cuts BEFORE mutating Layer 0 or PLE history so bad env values fail cleanly.
+            async_cuts = _resolve_async_pipe_cuts()
+            # Snapshot Layer 0 state & PLE n-gram history so an Engram I/O error never leaves partial state.
+            l0_cache = cache.layer_caches[0] if cache is not None else None
+            l0_snap = None
+            if l0_cache is not None and isinstance(l0_cache, ArraysCache):
+                l0_snap = list(l0_cache.state)
+            elif l0_cache is not None and isinstance(l0_cache, KVCache):
+                l0_snap = (l0_cache.keys, l0_cache.values, int(l0_cache.offset))
+            ple_c = cache.ple_cache if cache is not None else None
+            ple_snap = (
+                (
+                    ple_c.get("ngram_ctx").copy() if ple_c.get("ngram_ctx") is not None else None,
+                    ple_c.get("ngram_ctx_mx"),
+                    ple_c.get("ngram_ctx_gpu_dirty", False),
+                )
+                if ple_c is not None
+                else None
             )
+
+            # 1. Queue embed + Layer 0 on GPU immediately (depends only on GPU `input_ids`, no PLE needed!)
             h = mx.tile(self.embed_tokens(input_ids), (1, 1, self.config.hc_count))
             mask = create_attention_mask(h, attn_cache_ref)
-            h = self.layers[0](
-                h,
-                mask=mask,
-                layer_cache=cache.layer_caches[0] if cache is not None else None,
-                idx_cache=cache.idx_caches.get(0) if cache is not None else None,
-                ple_embeddings=None,
-                ple_cache=None,
-                use_fused=self.use_fused,
-            )
-            mx.async_eval(h)
-            # 2. Fetch Engram on CPU/NVMe CONCURRENTLY while GPU runs embed + Layer 0 (~1.2 ms)!
-            ids_np = np.array([[int(input_ids.item())]], dtype=np.int64)
-            ngram_ids = ple_lyr.compute_ngram_ids(ids_np, cache.ple_cache if cache is not None else None)
-            ple_embeddings = self.engram_table.gather(ngram_ids)
+            try:
+                h = self.layers[0](
+                    h,
+                    mask=mask,
+                    layer_cache=l0_cache,
+                    idx_cache=cache.idx_caches.get(0) if cache is not None else None,
+                    ple_embeddings=None,
+                    ple_cache=None,
+                    use_fused=self.use_fused,
+                )
+                mx.async_eval(h)
+                # 2. Fetch Engram on CPU/NVMe CONCURRENTLY while GPU runs embed + Layer 0 (~1.2 ms)!
+                ids_np = np.array([[int(input_ids.item())]], dtype=np.int64)
+                ngram_ids = ple_lyr.compute_ngram_ids(ids_np, ple_c)
+                ple_embeddings = self.engram_table.gather(ngram_ids)
+            except Exception:
+                if l0_cache is not None and l0_snap is not None:
+                    if isinstance(l0_cache, ArraysCache):
+                        l0_cache.state = l0_snap
+                    elif isinstance(l0_cache, KVCache):
+                        l0_cache.keys, l0_cache.values, l0_cache.offset = l0_snap
+                if ple_c is not None and ple_snap is not None:
+                    if ple_snap[0] is None:
+                        ple_c.pop("ngram_ctx", None)
+                    else:
+                        ple_c["ngram_ctx"] = ple_snap[0]
+                    if ple_snap[1] is None:
+                        ple_c.pop("ngram_ctx_mx", None)
+                    else:
+                        ple_c["ngram_ctx_mx"] = ple_snap[1]
+                    ple_c["ngram_ctx_gpu_dirty"] = ple_snap[2]
+                raise
+
             # 3. Run Layers 1..39, flushing early so CPU graph build hides behind GPU!
-            async_cuts = _resolve_async_pipe_cuts()
             n_layers = len(self.layers)
             pre_pro: Optional[Tuple[mx.array, mx.array]] = None
             for i in range(1, n_layers):
                 layer = self.layers[i]
                 next_hc = None
-                if hc_fuse_active:
-                    if i + 1 < n_layers:
-                        if self.layers[i + 1].ple is None:
-                            next_hc = self.layers[i + 1].attn_hyper_connection
-                    else:
-                        next_hc = self.hyper_connection_mixer
+                if layer.supports_hc_fuse_decode(self.use_fused):
+                    cand_hc = (
+                        self.layers[i + 1].attn_hyper_connection
+                        if (i + 1 < n_layers and self.layers[i + 1].ple is None)
+                        else (self.hyper_connection_mixer if i + 1 == n_layers else None)
+                    )
+                    if cand_hc is not None and cand_hc.use_hc_fuse and cand_hc.supports_hc_v2():
+                        next_hc = cand_hc
                 res = layer(
                     h,
                     mask=mask,
@@ -2069,9 +2167,32 @@ class CoastlineQwen4Model(nn.Module):
                     self.engram_table.q_packed_mx, self.engram_table.scales_mx, ng_gpu, out_dtype=mx.bfloat16
                 ).reshape(1, 1, 2048)
             else:
-                ids_np = input_ids_np if input_ids_np is not None else np.asarray(input_ids, dtype=np.int64)
-                ngram_ids = ple_lyr.compute_ngram_ids(ids_np, cache.ple_cache if cache is not None else None)
-                ple_embeddings = self.engram_table.gather(ngram_ids)
+                ple_c = cache.ple_cache if cache is not None else None
+                ple_snap = (
+                    (
+                        ple_c.get("ngram_ctx").copy() if ple_c.get("ngram_ctx") is not None else None,
+                        ple_c.get("ngram_ctx_mx"),
+                        ple_c.get("ngram_ctx_gpu_dirty", False),
+                    )
+                    if ple_c is not None
+                    else None
+                )
+                try:
+                    ids_np = input_ids_np if input_ids_np is not None else np.asarray(input_ids, dtype=np.int64)
+                    ngram_ids = ple_lyr.compute_ngram_ids(ids_np, ple_c)
+                    ple_embeddings = self.engram_table.gather(ngram_ids)
+                except Exception:
+                    if ple_c is not None and ple_snap is not None:
+                        if ple_snap[0] is None:
+                            ple_c.pop("ngram_ctx", None)
+                        else:
+                            ple_c["ngram_ctx"] = ple_snap[0]
+                        if ple_snap[1] is None:
+                            ple_c.pop("ngram_ctx_mx", None)
+                        else:
+                            ple_c["ngram_ctx_mx"] = ple_snap[1]
+                        ple_c["ngram_ctx_gpu_dirty"] = ple_snap[2]
+                    raise
 
         h = self.embed_tokens(input_ids)  # (B, T, 2048) BF16
         # Broadcast to 4 HyperConnection streams -> (B, T, 8192)
@@ -2079,24 +2200,18 @@ class CoastlineQwen4Model(nn.Module):
 
         mask = create_attention_mask(h, attn_cache_ref)
 
-        hc_fuse_active = (
-            B == 1
-            and T == 1
-            and self.use_fused
-            and self.hyper_connection_mixer.use_hc_fuse
-            and self.hyper_connection_mixer.use_hc_v2
-            and resolve_moe_kernel_mode() == "split_v2"
-        )
         n_layers = len(self.layers)
         pre_pro: Optional[Tuple[mx.array, mx.array]] = None
         for i, layer in enumerate(self.layers):
             next_hc = None
-            if hc_fuse_active:
-                if i + 1 < n_layers:
-                    if self.layers[i + 1].ple is None:
-                        next_hc = self.layers[i + 1].attn_hyper_connection
-                else:
-                    next_hc = self.hyper_connection_mixer
+            if B == 1 and T == 1 and layer.supports_hc_fuse_decode(self.use_fused):
+                cand_hc = (
+                    self.layers[i + 1].attn_hyper_connection
+                    if (i + 1 < n_layers and self.layers[i + 1].ple is None)
+                    else (self.hyper_connection_mixer if i + 1 == n_layers else None)
+                )
+                if cand_hc is not None and cand_hc.use_hc_fuse and cand_hc.supports_hc_v2():
+                    next_hc = cand_hc
             res = layer(
                 h,
                 mask=mask,
@@ -2299,9 +2414,10 @@ def load_coastline_qwen4(
         hc_up_lm = "paired" if use_megakernel else ("l1_8k" if tune_shapes else lut_mode)
         hc_up_sg = 2 if use_megakernel else (4 if tune_shapes else 2)
 
+    eff_hc_fuse = bool(hc_fuse and hc_v2 and use_fused_hc and eff_mk_moe and use_soa)
     model.hyper_connection_mixer.use_fused_hc = bool(use_fused_hc)
     model.hyper_connection_mixer.use_hc_v2 = bool(hc_v2 and use_fused_hc)
-    model.hyper_connection_mixer.use_hc_fuse = bool(hc_fuse and hc_v2 and use_fused_hc)
+    model.hyper_connection_mixer.use_hc_fuse = eff_hc_fuse
     model.hyper_connection_mixer.use_megakernel_hc = eff_mk_hc
     model.hyper_connection_mixer.hc_norm.load_raw_weight(weights.pop("raw.model.hyper_connection_mixer.hc_norm.weight"))
     model.hyper_connection_mixer.input_mix_weight_down = make_dense("top:hyper_connection_mixer.input_mix_weight_down", split_k=hc_dn_sk, num_sg=hc_dn_sg, lm_override=hc_dn_lm)
@@ -2315,7 +2431,7 @@ def load_coastline_qwen4(
         # HyperConnections
         lyr.attn_hyper_connection.use_fused_hc = bool(use_fused_hc)
         lyr.attn_hyper_connection.use_hc_v2 = bool(hc_v2 and use_fused_hc)
-        lyr.attn_hyper_connection.use_hc_fuse = bool(hc_fuse and hc_v2 and use_fused_hc)
+        lyr.attn_hyper_connection.use_hc_fuse = eff_hc_fuse
         lyr.attn_hyper_connection.use_megakernel_hc = eff_mk_hc
         lyr.attn_hyper_connection.hc_norm.load_raw_weight(weights.pop(f"{pfx}.attn_hyper_connection.hc_norm.weight"))
         lyr.attn_hyper_connection.block_inject_weight = weights.pop(f"{pfx}.attn_hyper_connection.block_inject_weight.weight").astype(mx.bfloat16)
@@ -2324,7 +2440,7 @@ def load_coastline_qwen4(
 
         lyr.mlp_hyper_connection.use_fused_hc = bool(use_fused_hc)
         lyr.mlp_hyper_connection.use_hc_v2 = bool(hc_v2 and use_fused_hc)
-        lyr.mlp_hyper_connection.use_hc_fuse = bool(hc_fuse and hc_v2 and use_fused_hc)
+        lyr.mlp_hyper_connection.use_hc_fuse = eff_hc_fuse
         lyr.mlp_hyper_connection.use_megakernel_hc = eff_mk_hc
         lyr.mlp_hyper_connection.hc_norm.load_raw_weight(weights.pop(f"{pfx}.mlp_hyper_connection.hc_norm.weight"))
         lyr.mlp_hyper_connection.block_inject_weight = weights.pop(f"{pfx}.mlp_hyper_connection.block_inject_weight.weight").astype(mx.bfloat16)

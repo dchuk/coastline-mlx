@@ -2207,254 +2207,6 @@ def fused_attnres_rowpar_msggate_norm_mix2304(
     return out_raw, out_mix
 
 
-def fused_attnres_matmul_msggate_norm_mix2304_nblk(
-    state_list,
-    query: mx.array,
-    msgs: mx.array,
-    down_w: mx.array,
-    fg_w: mx.array,
-    norm_w: mx.array,
-    perm: mx.array,
-    signs: mx.array,
-    *,
-    n_gates: int,
-    shared_query: bool,
-    shared_norm_w: bool,
-) -> Tuple[mx.array, mx.array]:
-    """Matrix-unit prefill (`T > 7`) BlockAttnRes + MessageGate + RMSNorm + Mix2304 (~30x faster than scalar loop!)."""
-    n_blk = len(state_list)
-    t = int(state_list[0].shape[0])
-    k_prep = _get_zero_stack_ar_prep_mg_kernel(n_blk, n_gates, shared_query)
-    h_out, hm_bf16 = k_prep(
-        inputs=[*state_list, query, msgs],
-        grid=(n_gates * 288, t, 1),
-        threadgroup=(288, 1, 1),
-        output_shapes=[(t, n_gates, 2304), (t, n_gates, 4608)],
-        output_dtypes=[mx.float32, mx.bfloat16],
-    )
-    # Batched matrix-unit rank-64 down + forget/gain projections across all `n_gates`
-    hm_g = hm_bf16.swapaxes(0, 1)  # [n_gates, T, 4608] bf16
-    dn_3d = down_w.reshape(n_gates, 64, 4608)
-    z_bf16 = mx.matmul(hm_g, dn_3d.swapaxes(-1, -2))  # [n_gates, T, 64] bf16
-    fg_3d = fg_w.reshape(n_gates, 4608, 64)  # interleaved [forget_row, gain_row] per channel
-    fg_out = mx.matmul(z_bf16, fg_3d.swapaxes(-1, -2)).astype(mx.float32).reshape(n_gates, t, 2304, 2)
-    fa = fg_out[..., 0].swapaxes(0, 1)  # [T, n_gates, 2304] fp32
-    ga = fg_out[..., 1].swapaxes(0, 1)  # [T, n_gates, 2304] fp32
-    y_gated = (1.0 - mx.tanh(fa)) * h_out + mx.tanh(ga) * msgs
-    k_nm = _get_fused_norm_mix2304_nway_kernel(n_gates, shared_norm_w)
-    out_raw, out_mix = k_nm(
-        inputs=[y_gated, norm_w, perm, signs],
-        grid=(n_gates * 288, t, 1),
-        threadgroup=(288, 1, 1),
-        output_shapes=[(t, n_gates, 2304), (t, n_gates, 2304)],
-        output_dtypes=[mx.bfloat16, mx.float32],
-    )
-    return out_raw, out_mix
-
-
-# ---------------------------------------------------------------------------
-# 11b. Flash Prefill GQA with In-Kernel Relative Position Bias + Query Sink
-#      (Adapted from ml-explore/mlx-lm#2086 & Neywa-Labs/mlx-vlm#2805:
-#       0 [H, T, S] additive bias mask allocation, 0 K/V sink concat!)
-# ---------------------------------------------------------------------------
-
-_FLASH_PREFILL_REL_SINK_SOURCE = r"""
-    constexpr float LOG2E = 1.4426950408889634f;
-    constexpr int BQ = 32;
-    constexpr int BK = 16;
-    constexpr int TG = 128;
-    constexpr int D = 128;
-    constexpr int HQ = 24;
-    constexpr int HKV = 8;
-    constexpr int LDK = BK + 8;
-    constexpr int LDV = D + 8;
-
-    const int L = sizes[0];
-    const int S = sizes[1];
-    const int q_minus_k = sizes[2]; // q_start_abs - k_start_abs
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const int head = int(threadgroup_position_in_grid.y);
-    const int kv_head = head / 3;
-    const int q0 = int(threadgroup_position_in_grid.x) * BQ;
-    const float qscale = 0.08838834764831845f * LOG2E; // (1/sqrt(128)) * log2(e)
-
-    // Apple Silicon simdgroup_matrix 8x8 lane mapping
-    const short fm = ((lane / 4) & 4) + (lane / 2) % 4;
-    const short fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
-    const int row = q0 + int(sg) * 8 + fm;
-    const bool row_ok = row < L;
-    const int diag = q_minus_k + row;
-
-    threadgroup half Ks[D * LDK];
-    threadgroup half Vs[BK * LDV];
-
-    simdgroup_half8x8 q_frag[D / 8];
-    for (int db = 0; db < D / 8; ++db) {
-        half2 qv = half2(0.0h);
-        if (row_ok) {
-            const device bfloat16_t* qp = q + (size_t(row) * HQ + head) * D + db * 8 + fn;
-            qv = half2(float(qp[0]), float(qp[1]));
-        }
-        q_frag[db].thread_elements()[0] = qv.x;
-        q_frag[db].thread_elements()[1] = qv.y;
-    }
-
-    simdgroup_float8x8 acc[D / 8];
-    for (int db = 0; db < D / 8; ++db) {
-        acc[db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-
-    float row_max = row_ok ? sinks[row * HQ + head] * LOG2E : 0.0f;
-    float row_sum = 1.0f;
-    const int bias_row = row_ok ? row : 0;
-    const device float* bias = rel + (size_t(bias_row) * HQ + head) * R;
-
-    const int first_diag = q_minus_k + q0;
-    const int last_diag = min(S - 1, q_minus_k + min(q0 + BQ, L) - 1);
-    const int first_key = WINDOW > 0 ? max(0, first_diag - WINDOW + 1) : 0;
-
-    for (int k0 = (first_key / BK) * BK; k0 <= last_diag; k0 += BK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int c = int(tid); c < BK * (D / 8); c += TG) {
-            const int r = c / (D / 8);
-            const int col = (c % (D / 8)) * 8;
-            const int key = k0 + r;
-            half kf[8] = {0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h};
-            half vf[8] = {0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h};
-            if (key < S) {
-                const device T_KV* krow = k + (size_t(key) * HKV + kv_head) * D + col;
-                const device T_KV* vrow = v + (size_t(key) * HKV + kv_head) * D + col;
-                for (int j = 0; j < 8; ++j) {
-                    kf[j] = half(float(krow[j]));
-                    vf[j] = half(float(vrow[j]));
-                }
-            }
-            for (int j = 0; j < 8; ++j) {
-                Ks[(col + j) * LDK + r] = kf[j];
-                Vs[r * LDV + col + j] = vf[j];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (q0 + int(sg) * 8 >= L) {
-            continue;
-        }
-
-        simdgroup_float8x8 scores[BK / 8];
-        for (int kb = 0; kb < BK / 8; ++kb) {
-            scores[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (int db = 0; db < D / 8; ++db) {
-                simdgroup_half8x8 k_frag;
-                simdgroup_load(k_frag, Ks + db * 8 * LDK + kb * 8, LDK);
-                simdgroup_multiply_accumulate(scores[kb], q_frag[db], k_frag, scores[kb]);
-            }
-        }
-
-        float tile_max = -INFINITY;
-        for (int kb = 0; kb < BK / 8; ++kb) {
-            for (int e = 0; e < 2; ++e) {
-                const int key = k0 + kb * 8 + fn + e;
-                const int d = diag - key;
-                const bool visible = row_ok && key < S && d >= 0 && (WINDOW == 0 || d < WINDOW);
-                float s = -INFINITY;
-                if (visible) {
-                    s = scores[kb].thread_elements()[e] * qscale;
-                    if (d < R) {
-                        s += bias[d] * LOG2E;
-                    }
-                }
-                scores[kb].thread_elements()[e] = s;
-                tile_max = max(tile_max, s);
-            }
-        }
-        tile_max = max(tile_max, metal::simd_shuffle_xor(tile_max, ushort(1)));
-        tile_max = max(tile_max, metal::simd_shuffle_xor(tile_max, ushort(8)));
-        const float new_max = max(row_max, tile_max);
-        const float factor = metal::fast::exp2(row_max - new_max);
-        float tile_sum = 0.0f;
-        simdgroup_half8x8 probs[BK / 8];
-        for (int kb = 0; kb < BK / 8; ++kb) {
-            for (int e = 0; e < 2; ++e) {
-                const float p = metal::fast::exp2(scores[kb].thread_elements()[e] - new_max);
-                probs[kb].thread_elements()[e] = half(p);
-                tile_sum += p;
-            }
-        }
-        tile_sum += metal::simd_shuffle_xor(tile_sum, ushort(1));
-        tile_sum += metal::simd_shuffle_xor(tile_sum, ushort(8));
-        row_sum = row_sum * factor + tile_sum;
-        row_max = new_max;
-
-        for (int db = 0; db < D / 8; ++db) {
-            acc[db].thread_elements()[0] *= factor;
-            acc[db].thread_elements()[1] *= factor;
-            for (int kb = 0; kb < BK / 8; ++kb) {
-                simdgroup_half8x8 v_frag;
-                simdgroup_load(v_frag, Vs + kb * 8 * LDV + db * 8, LDV);
-                simdgroup_multiply_accumulate(acc[db], probs[kb], v_frag, acc[db]);
-            }
-        }
-    }
-
-    if (row_ok) {
-        device bfloat16_t* op = out + (size_t(row) * HQ + head) * D;
-        const float inv_s = 1.0f / row_sum;
-        for (int db = 0; db < D / 8; ++db) {
-            op[db * 8 + fn]     = bfloat16_t(acc[db].thread_elements()[0] * inv_s);
-            op[db * 8 + fn + 1] = bfloat16_t(acc[db].thread_elements()[1] * inv_s);
-        }
-    }
-"""
-
-
-@functools.lru_cache(maxsize=None)
-def _get_flash_prefill_gqa_rel_sink_kernel():
-    return mx.fast.metal_kernel(
-        name="coastline_flash_prefill_gqa_rel_sink",
-        input_names=["q", "k", "v", "rel", "sinks", "sizes"],
-        output_names=["out"],
-        header="#include <metal_simdgroup_matrix>\n",
-        source=_FLASH_PREFILL_REL_SINK_SOURCE,
-        ensure_row_contiguous=True,
-    )
-
-
-def flash_prefill_gqa_rel_sink(
-    q: mx.array,           # [T, 24, 128] bf16
-    k_all: mx.array,       # [S, 8, 128] fp16 or bf16
-    v_all: mx.array,       # [S, 8, 128] fp16 or bf16
-    rel_logits: mx.array,  # [T, 24, R] fp32
-    sinks: mx.array,       # [T, 24] fp32
-    q_start_abs: int,
-    k_start_abs: int,
-    is_sliding: bool,
-    window: int,
-    rel_extent: int,
-) -> mx.array:
-    """Flash prefill GQA with in-kernel relative bias & query sink (0 [24, T, S] mask, 0 K/V sink copy!)."""
-    t = int(q.shape[0])
-    s = int(k_all.shape[0])
-    kv_dtype = k_all.dtype if k_all.dtype in (mx.float16, mx.bfloat16) else mx.float16
-    k_in = k_all if k_all.dtype == kv_dtype else k_all.astype(kv_dtype)
-    v_in = v_all if v_all.dtype == kv_dtype else v_all.astype(kv_dtype)
-    q_in = q if q.dtype == mx.bfloat16 else q.astype(mx.bfloat16)
-    rel_in = rel_logits if rel_logits.dtype == mx.float32 else rel_logits.astype(mx.float32)
-    sinks_in = sinks if sinks.dtype == mx.float32 else sinks.astype(mx.float32)
-    sizes = mx.array([t, s, int(q_start_abs) - int(k_start_abs)], dtype=mx.int32)
-    win = int(window) if is_sliding else 0
-    k = _get_flash_prefill_gqa_rel_sink_kernel()
-    out = k(
-        inputs=[q_in, k_in, v_in, rel_in, sinks_in, sizes],
-        template=[("T_KV", kv_dtype), ("R", int(rel_extent)), ("WINDOW", win)],
-        grid=(((t + 31) // 32) * 128, 24, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(t, 3072)],
-        output_dtypes=[mx.bfloat16],
-    )[0]
-    return out
-
-
 # On-the-fly `dot16` relative position bias inside `gqa_online_decode` (0 `[B,24,1024]` DRAM writes!)
 @functools.lru_cache(maxsize=None)
 def _get_gqa_online_softmax_rel_kernel(is_ring: bool, apply_log_scale: bool):
@@ -2572,7 +2324,6 @@ def _gqa_shared_kv_body(is_ring: bool, apply_log_scale: bool, single_block: bool
         const uint kv_head = threadgroup_position_in_grid.x; // 0..7
         const uint t_idx = threadgroup_position_in_grid.y;   // 0..T-1
         const int start = 0;
-        const int end = max_ki;
         """
         epilogue = f"""
         for (uint c = tid; c < 384u; c += {_GQA_SPLITK_SG * 32}u) {{
@@ -2603,7 +2354,6 @@ def _gqa_shared_kv_body(is_ring: bool, apply_log_scale: bool, single_block: bool
         const uint kv_head = threadgroup_position_in_grid.y; // 0..7
         const uint t_idx = threadgroup_position_in_grid.z;   // 0..T-1
         const int start = int(blk) * {_GQA_SPLITK_BS};
-        const int end = min(start + {_GQA_SPLITK_BS}, max_ki);
         """
         epilogue = f"""
         const uint nblocks = threadgroups_per_grid.x;
@@ -2634,7 +2384,7 @@ def _gqa_shared_kv_body(is_ring: bool, apply_log_scale: bool, single_block: bool
         const int n_valid = meta[0];
         const int oldest = meta[1];
         const int k_start_abs = meta[3];
-        {blk_hdr.replace("const int end = min(start + " + str(_GQA_SPLITK_BS) + ", max_ki);", "").replace("const int end = max_ki;", "")}
+        {blk_hdr}
         const int q_abs = meta[2] + int(t_idx);
         const int max_ki = min(n_valid, q_abs - k_start_abs + 1);
         const int end = {"max_ki" if single_block else f"min(start + {_GQA_SPLITK_BS}, max_ki)"};

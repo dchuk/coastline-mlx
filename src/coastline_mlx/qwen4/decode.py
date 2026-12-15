@@ -19,6 +19,8 @@ from typing import Optional
 
 import mlx.core as mx
 
+from coastline_mlx._device import is_apple_g13_gpu, resolve_g13_bool_flag
+
 
 # ==============================================================================
 # 1. Bit-Exact Sequence Unpackers (2.00 bpw & 3.00 bpw)
@@ -332,24 +334,9 @@ def _get_unpack_soa_to_dense_kernel(bpw_int: int):
     )
 
 
-@functools.lru_cache(maxsize=1)
-def is_apple_g13_gpu() -> bool:
-    """Return True on Apple M1-family (`applegpu_g13*`) GPUs."""
-    try:
-        arch = str(mx.device_info().get("architecture", "")).lower()
-        return arch.startswith("applegpu_g13")
-    except Exception:
-        return False
-
-
 def resolve_qwen4_opt_flag(env_name: str, *, default_on_g13: bool = True) -> bool:
     """Resolve an optimization env toggle (`1`/`0`/`auto`; defaults on for `applegpu_g13*`)."""
-    raw = os.environ.get(env_name, "auto").strip().lower()
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    return bool(default_on_g13 and is_apple_g13_gpu())
+    return resolve_g13_bool_flag(env_name, default_on_g13=default_on_g13, detector=is_apple_g13_gpu)
 
 
 def _use_unpack_tg8k(use_tg8k: Optional[bool]) -> bool:

@@ -2,16 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import platform
-
-# MLX's default 50 MB command-buffer threshold counts full registered MoE expert
-# array element counts on every decode layer, forcing ~40 tiny Metal commits/token.
-# Raising only the MB threshold (keeping MLX_MAX_OPS_PER_BUFFER=50) batches decode
-# layers cleanly without letting prefill retain excessive temporary buffers.
-if platform.system() == "Darwin" and platform.machine() == "arm64":
-    os.environ.setdefault("MLX_MAX_MB_PER_BUFFER", "200")
-
 from coastline_mlx.hub import (
     DEFAULT_INKLING2_MODEL_ID,
     DEFAULT_MODEL_ID,

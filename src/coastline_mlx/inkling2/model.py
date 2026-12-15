@@ -306,11 +306,16 @@ class CoastlineInkling2Cache:
         return arrs
 
     def begin_verify_snapshot(self, batch_size: int) -> None:
-        """Prepare O(1) rollback state before a B-token speculative verify pass."""
+        """Prepare O(1) rollback state before a B-token (1 <= B <= 7) speculative verify pass."""
+        if not (1 <= int(batch_size) <= 7):
+            raise ValueError(
+                f"Speculative verify batch_size must be in 1..7 (got {batch_size}); "
+                "T > 7 enters the prefill path without convolution rollback history."
+            )
         ring_backups: Dict[int, Tuple[int, mx.array, mx.array]] = {}
         for vi, kv in enumerate(self.kv):
             if kv.is_ring and (kv.offset + batch_size > kv.window):
-                # Save only the B overwritten slots (tiny: <= 6 slots!)
+                # Save only the B overwritten slots (tiny: <= 7 slots!)
                 w = kv.window
                 p = kv.ring_ptr
                 end = p + batch_size
@@ -994,12 +999,28 @@ class CoastlineInkling2Layer:
             if save_hist:
                 snap["k_hist"][visit_idx] = kh
                 snap["v_hist"][visit_idx] = vh
-            n_valid, oldest, q_abs, k_abs = kv_cache.append(k_h, v_h)
-            attn_gated = gqa_online_decode_rel(
-                q_h, kv_cache.k, kv_cache.v, r_raw, self.rel_scale, self.rel_proj_t, sinks, g_lin,
-                is_ring=kv_cache.is_ring, n_valid=n_valid, oldest=oldest,
-                q_start_abs=q_abs, k_start_abs=k_abs, meta_mx=_meta_use,
-            )
+            if kv_cache.is_ring and t > 1 and (kv_cache.offset + t > kv_cache.window):
+                # Preserve exact sliding-window keys for early rows before later rows overwrite
+                # those ring slots (projections remain batched; rollback snapshot still covers all t slots).
+                attn_rows: List[mx.array] = []
+                for j in range(t):
+                    nv_j, old_j, qa_j, ka_j = kv_cache.append(k_h[j : j + 1], v_h[j : j + 1])
+                    attn_rows.append(
+                        gqa_online_decode_rel(
+                            q_h[j : j + 1], kv_cache.k, kv_cache.v, r_raw[j : j + 1],
+                            self.rel_scale, self.rel_proj_t, sinks[j : j + 1], g_lin[j : j + 1],
+                            is_ring=True, n_valid=nv_j, oldest=old_j,
+                            q_start_abs=qa_j, k_start_abs=ka_j, meta_mx=None,
+                        )
+                    )
+                attn_gated = mx.concatenate(attn_rows, axis=0)
+            else:
+                n_valid, oldest, q_abs, k_abs = kv_cache.append(k_h, v_h)
+                attn_gated = gqa_online_decode_rel(
+                    q_h, kv_cache.k, kv_cache.v, r_raw, self.rel_scale, self.rel_proj_t, sinks, g_lin,
+                    is_ring=kv_cache.is_ring, n_valid=n_valid, oldest=oldest,
+                    q_start_abs=q_abs, k_start_abs=k_abs, meta_mx=_meta_use,
+                )
             o_in = orthogonal_mix_3072(attn_gated, self.o_in_signs, inverse=False, out_dtype=mx.float32)
             o_rot = self.o_proj(o_in)
             local_blocks = [*blocks, block_residual] if self.is_block_boundary else blocks
@@ -1043,15 +1064,19 @@ class CoastlineInkling2Layer:
             k_h = _l2_clip(k_c.reshape(t, 8, 128), cfg.qk_l2_clip_threshold)
             v_h = mx.fast.rms_norm(v_c.reshape(t, 8, 128).astype(mx.float32), None, cfg.rms_norm_eps).astype(mx.bfloat16)
 
-            rs_all = q_raw @ self.rel_sink_w.T
-            r_lin = rs_all[:, :384].reshape(t, 24, cfg.d_rel)
+            if resolve_inkling_opt_flag("COASTLINE_INKLING_G13_PREFILL"):
+                rs_all = q_raw @ self.rel_sink_w.T
+                r_lin = rs_all[:, :384].reshape(t, 24, cfg.d_rel)
+                sinks = rs_all[:, 384:].astype(mx.float32)
+            else:
+                r_lin = (q_raw @ self.rel_sink_w[:384].T).reshape(t, 24, cfg.d_rel)
+                sinks = (q_raw @ self.rel_sink_w[384:].T).astype(mx.float32)
             r_h = _l2_clip(r_lin, cfg.rel_l2_clip_threshold, self.rel_scale)
             if not self.is_sliding:
                 pos = mx.arange(q_start_abs, q_start_abs + t, dtype=mx.int32)
                 q_h = _log_scale(q_h, pos, cfg.log_scaling_alpha, cfg.log_scaling_n_floor)
                 r_h = _log_scale(r_h, pos, cfg.log_scaling_alpha, cfg.log_scaling_n_floor)
             rel_logits = (r_h.astype(mx.float32) @ self.rel_proj_t.T)
-            sinks = rs_all[:, 384:].astype(mx.float32)
 
             if kv_cache.offset > 0:
                 k_prev, v_prev = kv_cache.fetch_chronological()

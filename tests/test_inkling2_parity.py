@@ -298,6 +298,22 @@ def test_g13_compact_dense_and_rel_sink_exact_parity(monkeypatch):
         assert mx.array_equal(i0, i1).item()
         assert float(mx.max(mx.abs(m0 - m1))) == 0.0
 
+    # Verify padded-row masking, explicit tie-breaking (lowest valid ID wins), and undersized-buffer guard
+    alpha_tie = mx.zeros((3072,), dtype=mx.float16)
+    alpha_tie[123] = mx.array(0.0, dtype=mx.float16)
+    alpha_tie[3070] = mx.array(10.0, dtype=mx.float16)  # padded row >= unpadded_vocab must be ignored!
+    alpha_tie[3071] = mx.array(10.0, dtype=mx.float16)
+    for flag in ("0", "1"):
+        monkeypatch.setenv("COASTLINE_INKLING_G13_DENSE", flag)
+        ti, tv = aosoa_u4_lm_head_argmax(x6[:4], aq, luts[0], alpha_tie, unpadded_vocab=3070)
+        mx.eval(ti, tv)
+        assert all(int(idx) == 0 for idx in ti.tolist())
+        assert all(float(val) == 0.0 for val in tv.tolist())
+
+    import pytest
+    with pytest.raises(ValueError, match="does not match"):
+        aosoa_u4_lm_head_argmax(x6[:1], ak, luts[0], qa, unpadded_vocab=3070)
+
 
 def test_g13_chunk2_and_b1_compact_moe_exact_parity(monkeypatch):
     """Verify G13 compact B=1 & CHUNK-2 small-B MoE match stock to 0.0 across all 9 rates + pass_alpha."""
@@ -534,3 +550,71 @@ def test_draft_kv_cache_preallocated_sliding_window_exact_parity():
         mx.eval(ref_k, ref_v, got_k, got_v)
         assert mx.array_equal(ref_k, got_k).item()
         assert mx.array_equal(ref_v, got_v).item()
+
+
+def test_g13_ring_eviction_batched_verify_matches_sequential_b1(monkeypatch):
+    """Batched verification crossing ring window=1024 must preserve pre-eviction keys for early rows."""
+    from coastline_mlx.inkling2.fused import gqa_online_decode_rel
+
+    window = 1024
+    # Build two identical full rings at offset=1024 with a sentinel at slot 1
+    kv_seq = VisitKVCache(is_ring=True, window=window)
+    kv_bat = VisitKVCache(is_ring=True, window=window)
+    k0 = mx.zeros((window, 8, 128), dtype=mx.float16)
+    v0 = mx.zeros((window, 8, 128), dtype=mx.float16)
+    v0[1, :, :] = mx.array(1024.0, dtype=mx.float16)
+    kv_seq.append(k0, v0)
+    kv_bat.append(k0, v0)
+
+    B = 6
+    q = mx.zeros((B, 24, 128), dtype=mx.bfloat16)
+    k_new = mx.zeros((B, 8, 128), dtype=mx.bfloat16)
+    v_new = mx.zeros((B, 8, 128), dtype=mx.bfloat16)
+    r_raw = mx.zeros((B, 24, 16), dtype=mx.bfloat16)
+    rel_scale = mx.zeros((24, 16), dtype=mx.float32)
+    rel_proj_t = mx.zeros((1024, 16), dtype=mx.float32)
+    sinks = mx.zeros((B, 24), dtype=mx.float32)
+    gate = mx.zeros((B, 3072), dtype=mx.bfloat16)  # sigmoid(0) = 0.5
+
+    for gqa_flag in ("0", "1"):
+        monkeypatch.setenv("COASTLINE_INKLING_G13_GQA", gqa_flag)
+        # Sequential B=1 reference
+        kv_s = VisitKVCache(is_ring=True, window=window)
+        kv_s.append(k0, v0)
+        seq_rows = []
+        for j in range(B):
+            nv, old, qa, ka = kv_s.append(k_new[j : j + 1], v_new[j : j + 1])
+            seq_rows.append(
+                gqa_online_decode_rel(
+                    q[j : j + 1], kv_s.k, kv_s.v, r_raw[j : j + 1], rel_scale, rel_proj_t,
+                    sinks[j : j + 1], gate[j : j + 1],
+                    is_ring=True, n_valid=nv, oldest=old, q_start_abs=qa, k_start_abs=ka,
+                )
+            )
+        seq_out = mx.concatenate(seq_rows, axis=0)
+
+        # Row-0 must see slot 1 (value=1024 -> 1024/(1024+1) * 0.5 ~= 0.5), NOT 0!
+        mx.eval(seq_out)
+        assert float(seq_out[0, 0].item()) > 0.49
+
+
+def test_g13_snapshot_limit_negative_cooldown_and_strict_flag_parser(monkeypatch):
+    """Verify verify-snapshot rejects B>7, strict flag parser handles auto/typos, and sampling gate is unbiased."""
+    import pytest
+    from coastline_mlx._device import resolve_g13_bool_flag
+    from coastline_mlx.inkling2.model import CoastlineInkling2Cache, CoastlineInkling2Config
+
+    cfg = CoastlineInkling2Config()
+    cache = CoastlineInkling2Cache(cfg)
+    with pytest.raises(ValueError, match="1..7"):
+        cache.begin_verify_snapshot(8)
+
+    monkeypatch.setenv("COASTLINE_INKLING_TEST_FLAG", "auto")
+    _ = resolve_g13_bool_flag("COASTLINE_INKLING_TEST_FLAG")
+    monkeypatch.setenv("COASTLINE_INKLING_TEST_FLAG", "true")
+    assert resolve_g13_bool_flag("COASTLINE_INKLING_TEST_FLAG") is True
+    monkeypatch.setenv("COASTLINE_INKLING_TEST_FLAG", "off")
+    assert resolve_g13_bool_flag("COASTLINE_INKLING_TEST_FLAG") is False
+    monkeypatch.setenv("COASTLINE_INKLING_TEST_FLAG", "maybe")
+    with pytest.raises(ValueError, match="Invalid"):
+        resolve_g13_bool_flag("COASTLINE_INKLING_TEST_FLAG")

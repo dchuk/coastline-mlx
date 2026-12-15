@@ -1358,10 +1358,13 @@ def _eval_prefill_cache(cache: Any) -> None:
     to_eval: List[Any] = [c.state for c in cache]
     if hasattr(cache, "idx_caches"):
         for d in cache.idx_caches.values():
-            for key in ("pooled_keys", "partial_keys", "raw_keys"):
+            for key in ("pooled_keys", "partial_keys"):
                 arr = d.get(key)
                 if arr is not None:
                     to_eval.append(arr)
+            pending = d.get("pending_chunks")
+            if pending:
+                to_eval.extend(pending)
     if hasattr(cache, "ple_cache"):
         cs = cache.ple_cache.get("conv_state")
         if cs is not None:
@@ -1402,15 +1405,26 @@ def stream_generate_tokens(
         return sample_next_token(logits[:, -1, :], temp=temp, top_p=top_p, top_k=top_k)
 
     t_prefill_start = time.perf_counter()
-    chunks = plan_prefill_chunks(total_prompt, prefill_step_size=prefill_step_size, tail_absorb=tail_absorb)
-    for c_start, c_end in chunks[:-1]:
-        chunk = prompt_arr[c_start:c_end]
-        model.forward_hidden(chunk[None, :], cache=cache, variant=variant)
-        _eval_prefill_cache(cache)
-        mx.clear_cache()
-
-    last_start, last_end = chunks[-1]
-    y = _decode_step(prompt_arr[last_start:last_end])
+    if getattr(model, "_supports_tail_absorb_last_only", False):
+        chunks = plan_prefill_chunks(total_prompt, prefill_step_size=prefill_step_size, tail_absorb=tail_absorb)
+        for c_start, c_end in chunks[:-1]:
+            chunk = prompt_arr[c_start:c_end]
+            model.forward_hidden(chunk[None, :], cache=cache, variant=variant)
+            _eval_prefill_cache(cache)
+            mx.clear_cache()
+        last_start, last_end = chunks[-1]
+        y = _decode_step(prompt_arr[last_start:last_end])
+    else:
+        # Preserve original Qwen3.8 schedule: prefill prompt[:-1] in step_size chunks, then decode prompt[-1].
+        prompt_prefix = prompt_arr[:-1]
+        pos = 0
+        while pos < int(prompt_prefix.shape[0]):
+            chunk = prompt_prefix[pos : pos + prefill_step_size]
+            model.forward_hidden(chunk[None, :], cache=cache, variant=variant)
+            mx.eval([c.state for c in cache])
+            mx.clear_cache()
+            pos += prefill_step_size
+        y = _decode_step(prompt_arr[-1:])
     mx.async_eval(y)
 
     t_gen_start = 0.0

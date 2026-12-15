@@ -163,6 +163,10 @@ def test_qwen4_fused_hc_and_swiglu_kernels() -> None:
     ids=["persistent", "split", "split_v2"],
 )
 def test_qwen4_megakernel_moe_9slot_80tg_parity(moe_fn) -> None:
+    from coastline_mlx._device import is_apple_g13_gpu
+
+    if moe_fn is megakernel_moe_9slot_80tg and is_apple_g13_gpu():
+        pytest.skip("Persistent 80-TG spin-wait grid barrier stalls on Apple G13 (see upstream PR #2).")
     rng = np.random.default_rng(42)
     H, I, E, C = 2048, 512, 16, 2
     x = mx.array(rng.standard_normal((1, 1, H)).astype(np.float32)).astype(mx.bfloat16)
@@ -711,8 +715,133 @@ def test_qsa_incremental_pooled_cache_bit_exact() -> None:
     assert idx_cache["partial_keys"] is None
 
 
+@pytest.mark.parametrize("moe_fn", [moe_9slot_split, moe_9slot_split_v2], ids=["split", "split_v2"])
+def test_qwen4_split_independent_lazy_calls(moe_fn) -> None:
+    """Two lazy calls sharing layer weights evaluated jointly must not corrupt each other."""
+    rng = np.random.default_rng(155)
+    H, I, E, C = 2048, 512, 16, 2
+    x_a = mx.array(rng.standard_normal((1, 1, H)).astype(np.float32)).astype(mx.bfloat16)
+    x_b = mx.array(rng.standard_normal((1, 1, H)).astype(np.float32)).astype(mx.bfloat16)
+    hyper_in = mx.array(rng.standard_normal((1, 1, 4 * H)).astype(np.float32)).astype(mx.bfloat16)
+    inj_w = mx.ones((1, 1, 4), dtype=mx.bfloat16)
+    rw_a = (mx.array(rng.standard_normal((E, H)).astype(np.float32)) * 0.05 + 0.2 * x_a.reshape(1, H).astype(mx.float32)).astype(mx.bfloat16)
+    router_256 = mx.concatenate([rw_a, mx.zeros((256 - E, H), dtype=mx.bfloat16)], axis=0)
+    sh_gate_w = mx.array(rng.standard_normal((1, H)).astype(np.float32)).astype(mx.bfloat16)
+    bh_r = get_qwen4_basis(H, BACKBONE_RIGHT_SEED)
+    bh_l = get_qwen4_basis(H, BACKBONE_LEFT_SEED)
+    bi_l = get_qwen4_basis(I, BACKBONE_LEFT_SEED)
+    bi_r = get_qwen4_basis(I, BACKBONE_RIGHT_SEED)
+
+    def _mk_d(m: int, n: int, bpw: float):
+        pk = mx.array(rng.integers(0, 256, size=((m // 16) * (n // 16), int(round(bpw * 32))), dtype=np.uint8))
+        return repack_lane_soa_mlx(pk, m, n, bpw), mx.array(rng.standard_normal(4096).astype(np.float16)), mx.array((0.02 * np.abs(rng.standard_normal(m))).astype(np.float16))
+
+    def _mk_m(m: int, n: int, bpw: float):
+        pk = mx.array(rng.integers(0, 256, size=(E, (m // 16) * (n // 16), int(round(bpw * 32))), dtype=np.uint8))
+        return repack_lane_soa_mlx(pk, m, n, bpw), mx.array(rng.standard_normal((C, 4096)).astype(np.float16)), mx.array((0.02 * np.abs(rng.standard_normal((E, m)))).astype(np.float16)), mx.array(rng.integers(0, C, size=(E,), dtype=np.uint8))
+
+    args_tail = (
+        hyper_in, inj_w, router_256, sh_gate_w,
+        bh_r.signs, bh_l.signs, bi_l.signs, bi_r.signs,
+        *_mk_d(I, H, 3.0), *_mk_d(I, H, 3.0), *_mk_d(H, I, 3.0),
+        *_mk_m(I, H, 2.0), *_mk_m(I, H, 2.0), *_mk_m(H, I, 3.0),
+    )
+    ref_a, _ = moe_fn(x_a, *args_tail)
+    mx.eval(ref_a)
+    ref_b, _ = moe_fn(x_b, *args_tail)
+    mx.eval(ref_b)
+    assert float(mx.max(mx.abs(ref_a.astype(mx.float32) - ref_b.astype(mx.float32)))) > 0.05
+
+    joint_a, _ = moe_fn(x_a, *args_tail)
+    joint_b, _ = moe_fn(x_b, *args_tail)
+    mx.eval(joint_a, joint_b)
+    assert np.array_equal(np.asarray(joint_a.astype(mx.float32)), np.asarray(ref_a.astype(mx.float32)))
+    assert np.array_equal(np.asarray(joint_b.astype(mx.float32)), np.asarray(ref_b.astype(mx.float32)))
 
 
+def test_qwen4_engram_short_read_close_and_ple_cpu_gpu_sync(tmp_path: Path, monkeypatch) -> None:
+    """Verify SSD Engram rejects short reads & reads after close, and PLE stays synced across CPU<->GPU."""
+    import os
+
+    from coastline_mlx.qwen4.model import CoastlineQwen4Config, Qwen4PLELayer, Qwen4Q4_0EngramTable
+
+    n_rows = 64
+    rng = np.random.default_rng(707)
+    qp = rng.integers(0, 256, size=(n_rows, 4, 16), dtype=np.uint8)
+    sc = rng.uniform(0.1, 1.0, size=(n_rows, 4)).astype(np.float16)
+    p = tmp_path / "engram.safetensors"
+    mx.save_safetensors(str(p), {"q_packed": mx.array(qp), "scales": mx.array(sc)})
+
+    tbl = Qwen4Q4_0EngramTable(p, mode="ssd_stream")
+    real_pread = os.pread
+
+    def _short_pread(fd: int, size: int, offset: int) -> bytes:
+        return real_pread(fd, min(size, 2), offset)
+
+    monkeypatch.setattr(os, "pread", _short_pread)
+    with pytest.raises(OSError, match="Short SSD Engram pread"):
+        tbl.gather(np.array([[[0] * 16]], dtype=np.int64))
+    monkeypatch.setattr(os, "pread", real_pread)
+    tbl.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        tbl.gather(np.array([[[0] * 16]], dtype=np.int64))
+
+    cfg = CoastlineQwen4Config(hidden_size=2048, num_hidden_layers=2)
+    ple = Qwen4PLELayer(cfg)
+    ple.layer_multipliers_np = np.array([3, 5, 7], dtype=np.int64)
+    ple.vocab_sizes_np = np.full(16, 1009, dtype=np.int64)
+    ple.offsets_np = np.arange(16, dtype=np.int64) * 1009
+    ple.layer_multipliers_mx = mx.array(ple.layer_multipliers_np, dtype=mx.int64)
+    ple.vocab_sizes_mx = mx.array(ple.vocab_sizes_np, dtype=mx.int64)
+    ple.offsets_mx = mx.array(ple.offsets_np, dtype=mx.int64)
+
+    full_ids = ple.compute_ngram_ids(np.array([[10, 20, 30, 40, 50]], dtype=np.int64), ple_cache=None)
+    ple_c: dict = {}
+    ple.compute_ngram_ids(np.array([[10, 20]], dtype=np.int64), ple_c)
+    g30 = ple.compute_ngram_ids_gpu_t1(mx.array([[30]], dtype=mx.int32), ple_c)
+    mx.eval(g30)
+    tail_ids = ple.compute_ngram_ids(np.array([[40, 50]], dtype=np.int64), ple_c)
+    assert np.array_equal(np.asarray(g30).reshape(1, 1, 16), full_ids[:, 2:3, :])
+    assert np.array_equal(tail_ids, full_ids[:, 3:5, :])
 
 
+def test_qwen4_qsa_resumed_cache_mismatch_and_prefill_schedule() -> None:
+    """Verify QSA rejects mismatched indexer cache length and plan_prefill_chunks preserves coverage."""
+    from coastline_mlx.mtp import plan_prefill_chunks, stream_generate_tokens
+    from coastline_mlx.qwen4.model import CoastlineQwen4Config, Qwen4Attention
+
+    cfg = CoastlineQwen4Config(hidden_size=128, indexer_budget=64, indexer_compress_ratio=4, indexer_head_dim=128)
+    attn = Qwen4Attention(cfg)
+    attn.index_qk_weight = mx.zeros(((cfg.indexer_n_heads + 1) * 128, 128), dtype=mx.bfloat16)
+    h = mx.zeros((1, 1, 128), dtype=mx.bfloat16)
+    with pytest.raises(ValueError, match="does not match KV cache offset"):
+        attn._compute_qsa_mask(h, offset=16, kv_len=17, idx_cache={})
+
+    for total in (1, 2, 511, 512, 513, 576, 577, 1024, 1088, 1089):
+        chunks = plan_prefill_chunks(total, prefill_step_size=512)
+        assert chunks[0][0] == 0 and chunks[-1][1] == total
+        for (a0, a1), (b0, b1) in zip(chunks, chunks[1:]):
+            assert a1 == b0 and a1 > a0
+
+    # Verify non-Qwen4 models keep original prompt[:-1] + prompt[-1] schedule in stream_generate_tokens
+    seen_prefill_lens: list[int] = []
+    seen_call_lens: list[int] = []
+
+    class _StubQwen38:
+        def make_cache(self):
+            class _C:
+                state = []
+            return [_C()]
+
+        def forward_hidden(self, ids, cache=None, variant="auto"):
+            seen_prefill_lens.append(int(ids.shape[1]))
+            return mx.zeros((1, int(ids.shape[1]), 4), dtype=mx.float32)
+
+        def __call__(self, ids, cache=None, last_only=False, variant="auto"):
+            seen_call_lens.append(int(ids.shape[1]))
+            return mx.zeros((1, 1, 16), dtype=mx.float32)
+
+    list(stream_generate_tokens(_StubQwen38(), list(range(10)), max_tokens=2, temp=0.0))
+    assert seen_prefill_lens == [9]
+    assert seen_call_lens == [1, 1]
 

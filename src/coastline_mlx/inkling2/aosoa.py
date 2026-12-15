@@ -26,15 +26,12 @@ from coastline_mlx.inkling2.gemv import (
     QUAD_BITS,
     VAR_DECODE_METAL_HEADER,
 )
-from coastline_mlx.qwen4.decode import is_apple_g13_gpu
+from coastline_mlx._device import resolve_g13_bool_flag
 
 
 def resolve_inkling_opt_flag(env_name: str, *, default_on_g13: bool = True) -> bool:
-    """Resolve an Inkling M1/G13 optimization flag with env override (`0`/`1`)."""
-    raw = os.environ.get(env_name)
-    if raw is not None:
-        return raw.strip().lower() not in ("0", "false", "off", "no")
-    return default_on_g13 and is_apple_g13_gpu()
+    """Resolve an Inkling M1/G13 optimization flag (`auto`/unset, `1`/`0`, `true`/`false`, `on`/`off`)."""
+    return resolve_g13_bool_flag(env_name, default_on_g13=default_on_g13)
 
 # ---------------------------------------------------------------------------
 # 1. Zero-Padding Load-Time GPU Repack Kernels (~135 ms for full 5.49 GB)
@@ -951,7 +948,6 @@ def _get_aosoa_u4_lm_head_argmax_stage1(b_const: int, num_sg: int, softcap_vocab
     p_args2 = ", ".join(f"p{j} + 128u" for j in range(b_const))
     p_args3 = ", ".join(f"p{j} + 192u" for j in range(b_const))
     adv = " ".join(f"p{j} += 256u;" for j in range(b_const))
-    n_tg_const = (12504 + num_sg - 1) // num_sg
 
     reduce_blocks = []
     for j in range(b_const):
@@ -978,18 +974,20 @@ def _get_aosoa_u4_lm_head_argmax_stage1(b_const: int, num_sg: int, softcap_vocab
                         bv = sh_v[s_i]; bi = sh_i[s_i];
                     }}
                 }}
-                part_val[ulong({j}) * {n_tg_const}ul + ulong(tgx)] = bv;
-                part_idx[ulong({j}) * {n_tg_const}ul + ulong(tgx)] = bi;
+                part_val[ulong({j}) * ulong(n_tg) + ulong(tgx)] = bv;
+                part_idx[ulong({j}) * ulong(n_tg) + ulong(tgx)] = bi;
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }}""")
 
     src = f"""
         const uint tgx = threadgroup_position_in_grid.x;
+        const uint n_tg = threadgroups_per_grid.x;
         const uint tid = thread_position_in_threadgroup.x;
         const uint sg = tid >> 5;
         const uint lane = tid & 31u;
         const ushort prev1 = ushort((lane + 31u) & 31u);
+        const uint n_tiles = uint(row_alpha_shape[0]) >> 4;
         threadgroup half tg_lut[4096];
         threadgroup float sh_v[{num_sg}];
         threadgroup uint sh_i[{num_sg}];
@@ -1002,10 +1000,10 @@ def _get_aosoa_u4_lm_head_argmax_stage1(b_const: int, num_sg: int, softcap_vocab
         const uint local_r = lane >> 1;
         const uint local_c0 = (lane & 1u) << 3;
         const uint row = m_tile * 16u + local_r;
-        const bool valid_row = (m_tile < 12504u) && (row < {softcap_vocab}u);
+        const bool valid_row = (m_tile < n_tiles) && (row < {softcap_vocab}u);
         {inits}
         float alpha = 0.0f;
-        if (m_tile < 12504u) {{
+        if (m_tile < n_tiles) {{
             {ptrs}
             const device uint4* w4 = reinterpret_cast<const device uint4*>(packed) + ulong(m_tile) * 9ul * 96ul + ulong(lane);
             for (uint sb = 0u; sb < 9u; ++sb) {{
@@ -1028,7 +1026,7 @@ def _get_aosoa_u4_lm_head_argmax_stage1(b_const: int, num_sg: int, softcap_vocab
         header=_build_u4_300_step4_helper(b_const),
         source=src,
         ensure_row_contiguous=True,
-    ), n_tg_const
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -1076,13 +1074,14 @@ def _get_argmax_stage2_kernel():
 def _get_aosoa_u4_lm_head_argmax_compact_stage1(b_const: int, num_sg: int, softcap_vocab: int):
     """Low-register 1-pointer compact fused lm_head + softcap + argmax stage 1 (`0.00e+00` exact, ~3x faster B=6 on G13)."""
     nt = num_sg * 32
-    n_tg_const = (12504 + num_sg - 1) // num_sg
     src = f"""
         const uint tgx = threadgroup_position_in_grid.x;
+        const uint n_tg = threadgroups_per_grid.x;
         const uint tid = thread_position_in_threadgroup.x;
         const uint sg = tid >> 5;
         const uint lane = tid & 31u;
         const ushort prev1 = ushort((lane + 31u) & 31u);
+        const uint n_tiles = uint(row_alpha_shape[0]) >> 4;
         threadgroup half tg_lut[4096];
         threadgroup float sh_v[{num_sg}];
         threadgroup uint sh_i[{num_sg}];
@@ -1095,11 +1094,11 @@ def _get_aosoa_u4_lm_head_argmax_compact_stage1(b_const: int, num_sg: int, softc
         const uint local_r = lane >> 1;
         const uint local_c0 = (lane & 1u) << 3;
         const uint row = m_tile * 16u + local_r;
-        const bool valid_row = (m_tile < 12504u) && (row < {softcap_vocab}u);
+        const bool valid_row = (m_tile < n_tiles) && (row < {softcap_vocab}u);
         float2 a0[{b_const}], a1[{b_const}];
         for (uint j = 0u; j < {b_const}u; ++j) {{ a0[j] = 0.0f; a1[j] = 0.0f; }}
         float alpha = 0.0f;
-        if (m_tile < 12504u) {{
+        if (m_tile < n_tiles) {{
             const device float* xb = x + local_c0;
             const device uint4* w4 = reinterpret_cast<const device uint4*>(packed) + ulong(m_tile) * 9ul * 96ul + ulong(lane);
             for (uint sb = 0u; sb < 9u; ++sb) {{
@@ -1136,8 +1135,8 @@ def _get_aosoa_u4_lm_head_argmax_compact_stage1(b_const: int, num_sg: int, softc
                         bv = sh_v[s_i]; bi = sh_i[s_i];
                     }}
                 }}
-                part_val[ulong(j) * {n_tg_const}ul + ulong(tgx)] = bv;
-                part_idx[ulong(j) * {n_tg_const}ul + ulong(tgx)] = bi;
+                part_val[ulong(j) * ulong(n_tg) + ulong(tgx)] = bv;
+                part_idx[ulong(j) * ulong(n_tg) + ulong(tgx)] = bi;
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }}
@@ -1149,7 +1148,7 @@ def _get_aosoa_u4_lm_head_argmax_compact_stage1(b_const: int, num_sg: int, softc
         header=_U4_300_STEP4_COMPACT_HEADER,
         source=src,
         ensure_row_contiguous=True,
-    ), n_tg_const
+    )
 
 
 def aosoa_u4_lm_head_argmax(
@@ -1165,15 +1164,28 @@ def aosoa_u4_lm_head_argmax(
     if x2.dtype != mx.float32:
         x2 = x2.astype(mx.float32)
     b = int(x2.shape[0])
+    padded_rows = int(row_alpha.shape[0])
+    if padded_rows <= 0 or (padded_rows % 16) != 0:
+        raise ValueError(f"row_alpha length ({padded_rows}) must be a positive multiple of 16.")
+    v_valid = int(unpadded_vocab)
+    if not (0 < v_valid <= padded_rows):
+        raise ValueError(f"unpadded_vocab ({v_valid}) must satisfy 0 < unpadded_vocab <= {padded_rows}.")
+    n_tiles = padded_rows // 16
+    expected_bytes = n_tiles * 9 * 3 * 32 * 16  # 144 K-tiles * 96 B/block = 13,824 B/tile
+    if int(packed.nbytes) != expected_bytes:
+        raise ValueError(
+            f"packed lm_head buffer size ({packed.nbytes} B) does not match {padded_rows} rows ({expected_bytes} B)."
+        )
     if resolve_inkling_opt_flag("COASTLINE_INKLING_G13_DENSE"):
         num_sg = 4
         if b == 1:
-            k1, n_tg = _get_aosoa_u4_lm_head_argmax_stage1(1, num_sg, int(unpadded_vocab))
+            k1 = _get_aosoa_u4_lm_head_argmax_stage1(1, num_sg, v_valid)
         else:
-            k1, n_tg = _get_aosoa_u4_lm_head_argmax_compact_stage1(b, num_sg, int(unpadded_vocab))
+            k1 = _get_aosoa_u4_lm_head_argmax_compact_stage1(b, num_sg, v_valid)
     else:
         num_sg = 2 if b == 1 else 4
-        k1, n_tg = _get_aosoa_u4_lm_head_argmax_stage1(b, num_sg, int(unpadded_vocab))
+        k1 = _get_aosoa_u4_lm_head_argmax_stage1(b, num_sg, v_valid)
+    n_tg = (n_tiles + num_sg - 1) // num_sg
     nt = num_sg * 32
     pv, pi = k1(
         inputs=[x2, packed, lut, row_alpha],
@@ -1499,6 +1511,7 @@ _MOE_AOSOA_COMPACT_HEADER = _MOE_AOSOA_HEADER.replace(
     "for (uint t = 0u; t < 8u; ++t) {",
     "#pragma clang loop unroll(disable)\n        for (uint t = 0u; t < 8u; ++t) {",
 )
+assert _MOE_AOSOA_COMPACT_HEADER.count("#pragma clang loop unroll(disable)") == 6
 
 
 @functools.lru_cache(maxsize=None)
