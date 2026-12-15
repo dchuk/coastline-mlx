@@ -394,7 +394,7 @@ def load_coastline_inkling2_drafter(
     verbose: bool = True,
 ) -> CoastlineInkling2Drafter:
     t0 = time.perf_counter()
-    p = Path(speculator_path).expanduser().resolve()
+    p = Path(speculator_path).expanduser().absolute()
     if p.is_dir():
         cands = [
             f for f in sorted(p.glob("*.safetensors"))
