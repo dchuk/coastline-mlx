@@ -1296,7 +1296,7 @@ class CoastlineInkling2Model:
 
 def resolve_inkling2_weight_path(model_dir: Path, safetensors_path: Optional[str | Path] = None) -> Path:
     if safetensors_path is not None:
-        return Path(safetensors_path).expanduser().resolve()
+        return Path(safetensors_path).expanduser()
     cands = [
         p for p in sorted(model_dir.glob("*.safetensors"))
         if "speculator" not in p.name.lower() and "dspark" not in p.name.lower() and "mtp" not in p.name.lower()
@@ -1337,7 +1337,7 @@ def load_coastline_inkling2(
             }
 
     cfg = CoastlineInkling2Config.from_dict(cfg_raw, embed_bpw=embed_bpw)
-    tensors = mx.load(str(wpath))
+    tensors = mx.load(str(wpath), format="safetensors")
     model = CoastlineInkling2Model(cfg, tensors, raw_rates, persistent_80tg=persistent_80tg)
     mx.eval(model.state)
     mx.synchronize()

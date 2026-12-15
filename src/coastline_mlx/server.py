@@ -9,7 +9,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, AsyncGenerator, Dict, Generator, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, AsyncGenerator, Callable, Dict, Generator, List, Optional, Sequence, Set, Tuple, Union
 
 import mlx.core as mx
 from fastapi import FastAPI, HTTPException
@@ -178,6 +178,7 @@ class CoastlineEngine:
         mtp_k_min: int = 3,
         mtp_k_max: int = 5,
         default_max_tokens: int = 512,
+        _executor: Optional[ThreadPoolExecutor] = None,
     ) -> None:
         self.model = model
         self.drafter = drafter
@@ -196,14 +197,103 @@ class CoastlineEngine:
         self.mtp_k_max = int(mtp_k_max)
         self.default_max_tokens = int(default_max_tokens)
 
-        # Materialize all model/drafter weights on the owning thread before worker dispatch
-        mx.eval(self.model.state)
-        if self.drafter is not None:
-            mx.eval(self.drafter.state)
+        self._gpu_lock = asyncio.Lock()
+        if _executor is None:
+            # Materialize weights on the owning thread when constructed directly
+            mx.eval(self.model.state)
+            if self.drafter is not None:
+                mx.eval(self.drafter.state)
+            mx.synchronize()
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
+        else:
+            self._executor = _executor
+
+    def _warmup_on_worker(self) -> None:
+        """Warm up MLX GPU stream and compiled kernels on the dedicated worker thread."""
+        prompt_ids = [1, 2]
+        if self.is_inkling2:
+            # Exercise both T > 7 prefill (gather_mm) and B = 1..K decode paths
+            warm_prefill = self.model(
+                mx.array([[1] * 8], dtype=mx.int32),
+                cache=self.model.make_cache(),
+                last_only=True,
+            )
+            mx.eval(warm_prefill)
+            for _ in stream_generate_inkling2(
+                self.model, prompt_ids, max_tokens=2, temp=0.0, eos_token_ids=self.eos_token_ids
+            ):
+                pass
+            if isinstance(self.drafter, CoastlineInkling2Drafter):
+                k_d = min(max(int(self.mtp_steps), 1), 7)
+                for _ in speculative_stream_generate_inkling2(
+                    self.model,
+                    self.drafter,
+                    prompt_ids,
+                    max_tokens=2,
+                    k_draft=k_d,
+                    temp=0.0,
+                    eos_token_ids=self.eos_token_ids,
+                    adaptive_gate=(self.speculative_mode == "auto"),
+                ):
+                    pass
+        elif self.drafter is not None:
+            for _ in speculative_stream_generate(
+                self.model,
+                self.drafter,
+                prompt_ids,
+                max_tokens=2,
+                num_draft_tokens=self.mtp_steps,
+                temp=0.0,
+                eos_token_ids=self.eos_token_ids,
+                shortlist_size=self.mtp_shortlist,
+                dynamic_mode=self.mtp_dynamic,
+                conf_threshold=self.mtp_conf_thresh,
+                k_min=self.mtp_k_min,
+                k_max=self.mtp_k_max,
+            ):
+                pass
+        else:
+            for _ in stream_generate_tokens(
+                self.model, prompt_ids, max_tokens=2, temp=0.0, eos_token_ids=self.eos_token_ids
+            ):
+                pass
+        mx.clear_cache()
         mx.synchronize()
 
-        self._gpu_lock = asyncio.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
+    @classmethod
+    def create_from_loader(
+        cls,
+        loader_fn: Callable[[], Tuple[Any, Any, Any, Set[int]]],
+        *,
+        warmup: bool = True,
+        **kwargs: Any,
+    ) -> "CoastlineEngine":
+        """Load, evaluate, and warm up the model on the dedicated GPU worker thread."""
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
+
+        def _init_on_worker() -> "CoastlineEngine":
+            model, drafter, tokenizer, eos_ids = loader_fn()
+            mx.eval(model.state)
+            if drafter is not None:
+                mx.eval(drafter.state)
+            mx.synchronize()
+            eng = cls(
+                model,
+                tokenizer,
+                eos_ids,
+                drafter=drafter,
+                _executor=executor,
+                **kwargs,
+            )
+            if warmup:
+                eng._warmup_on_worker()
+            return eng
+
+        try:
+            return executor.submit(_init_on_worker).result()
+        except Exception:
+            executor.shutdown(wait=False)
+            raise
 
     def format_chat_prompt(
         self,
@@ -495,7 +585,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
     """Create the OpenAI-compatible FastAPI app bound to `engine`."""
     app = FastAPI(
         title="Coastline MLX Server",
-        version="0.3.2",
+        version="0.3.3",
         description="OpenAI-compatible Apple Silicon MLX inference server by inductive.ml",
     )
     app.add_middleware(

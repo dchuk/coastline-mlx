@@ -503,7 +503,7 @@ class Qwen4Q4_0EngramTable:
         self._cache_sc: Optional[np.ndarray] = None
 
         if self.mode == "metal_nocopy":
-            tensors = mx.load(str(self.path))
+            tensors = mx.load(str(self.path), format="safetensors")
             self.q_packed_mx = tensors["q_packed"]
             self.scales_mx = tensors["scales"]
             mx.eval(self.q_packed_mx, self.scales_mx)
@@ -1623,7 +1623,7 @@ def resolve_qwen4_weight_paths(
 ) -> Tuple[Path, Optional[Path]]:
     """Auto-detect Qwen4 decoder and Layer-2 Engram safetensors files."""
     if safetensors_path is not None:
-        dec_path = Path(safetensors_path).expanduser().resolve()
+        dec_path = Path(safetensors_path).expanduser()
     else:
         dec_candidates = [
             model_dir / "coastline_qwen4_35b_a3b_2p41bpw.safetensors",
@@ -1680,7 +1680,7 @@ def load_coastline_qwen4(
     engram_tbl = Qwen4Q4_0EngramTable(eng_path, mode=eff_engram_mode) if (load_engram and eng_path is not None and eng_path.exists()) else None
     model = CoastlineQwen4Model(cfg, engram_table=engram_tbl)
 
-    weights, metadata = mx.load(str(dec_path), return_metadata=True)
+    weights, metadata = mx.load(str(dec_path), format="safetensors", return_metadata=True)
     manifest = json.loads(metadata["manifest_json"])
     mk_moe = None
     mk_hc = False

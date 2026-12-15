@@ -347,21 +347,23 @@ def _stream_single_turn(
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
-        args.model,
-        use_mtp=args.use_mtp,
-        speculative=args.speculative,
-        mtp_model=args.mtp_model,
-        engram_mode=args.engram_mode,
-        verbose=True,
-    )
     served_name = args.served_model_name or str(args.model)
-    engine = CoastlineEngine(
-        model,
-        tokenizer,
-        eos_ids,
+
+    def _load() -> tuple[Any, Any, Any, set[int]]:
+        model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
+            args.model,
+            use_mtp=args.use_mtp,
+            speculative=args.speculative,
+            mtp_model=args.mtp_model,
+            engram_mode=args.engram_mode,
+            verbose=True,
+        )
+        return model, drafter, tokenizer, eos_ids
+
+    engine = CoastlineEngine.create_from_loader(
+        _load,
+        warmup=True,
         model_id=served_name,
-        drafter=drafter,
         speculative_mode=args.speculative,
         mtp_steps=args.mtp_steps,
         mtp_shortlist=args.mtp_shortlist,
@@ -373,7 +375,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     )
     print(
         f"[Coastline Server] Serving {served_name} on http://{args.host}:{args.port}/v1 "
-        f"(speculative={'on' if drafter is not None else 'off'}, active RAM={_get_active_gb():.2f} GB)"
+        f"(speculative={'on' if engine.drafter is not None else 'off'}, active RAM={_get_active_gb():.2f} GB)"
     )
     run_server(engine, host=args.host, port=args.port)
     return 0

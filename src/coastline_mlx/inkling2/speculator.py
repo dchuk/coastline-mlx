@@ -394,7 +394,7 @@ def load_coastline_inkling2_drafter(
     verbose: bool = True,
 ) -> CoastlineInkling2Drafter:
     t0 = time.perf_counter()
-    p = Path(speculator_path).expanduser().resolve()
+    p = Path(speculator_path).expanduser()
     if p.is_dir():
         cands = [
             f for f in sorted(p.glob("*.safetensors"))
@@ -403,7 +403,7 @@ def load_coastline_inkling2_drafter(
         if not cands:
             raise FileNotFoundError(f"No 4-bit DSpark speculator .safetensors found in {p}")
         p = cands[0]
-    w = mx.load(str(p))
+    w = mx.load(str(p), format="safetensors")
     drafter = CoastlineInkling2Drafter(w)
     if target is not None:
         drafter.bind(target)
