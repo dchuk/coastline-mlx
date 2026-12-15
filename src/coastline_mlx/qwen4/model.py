@@ -58,6 +58,10 @@ from coastline_mlx.qwen4.gemv import (
     cquant_moe_indexed_down_2d_soa,
     cquant_moe_indexed_down_reduce_soa,
     cquant_moe_indexed_gate_up_soa,
+    cquant_moe_prefill_sgmm8_down_soa,
+    cquant_moe_prefill_sgmm8_gate_up_soa,
+    cquant_moe_prefill_small_reg_down_soa,
+    cquant_moe_prefill_small_reg_gate_up_soa,
 )
 from coastline_mlx.qwen4.basis import (
     PowerOf2BasisMLX,
@@ -290,8 +294,9 @@ class Qwen4QuantLinear(nn.Module):
         x: mx.array,
         apply_right: bool = True,
         apply_left: bool = True,
+        out_dtype: Optional[mx.Dtype] = None,
     ) -> mx.array:
-        out_dtype = x.dtype
+        eff_dtype = x.dtype if out_dtype is None else out_dtype
         x_in = self.basis_right.apply_last(x, out_dtype=mx.float32) if (apply_right and self.basis_right is not None) else x
         y_rot = cquant_linear_rot(
             x_in,
@@ -309,11 +314,11 @@ class Qwen4QuantLinear(nn.Module):
             mt_per_sg=self.mt_per_sg,
         )
         if apply_left and self.basis_left is not None:
-            y = self.basis_left.apply_last_inv(y_rot, out_dtype=out_dtype)
+            y = self.basis_left.apply_last_inv(y_rot, out_dtype=eff_dtype)
         else:
-            y = y_rot.astype(out_dtype)
+            y = y_rot.astype(eff_dtype)
         if self.bias is not None:
-            y = y + self.bias.astype(out_dtype)
+            y = y + self.bias.astype(eff_dtype)
         return y
 
 
@@ -684,78 +689,112 @@ class Qwen4Q4_0EngramTable:
         slots = flat_idx & mask
         hits = self._cache_keys[slots] == flat_idx
 
-        if not bool(np.all(hits)):
-            miss_rows = np.unique(flat_idx[~hits])
-            fd = self._ssd_fd
-            qp_base = self._qp_offset
-            sc_base = self._sc_offset
-            qp_rb = self._qp_row_bytes
-            sc_rb = self._sc_row_bytes
-            ck = self._cache_keys
-            cqp = self._cache_qp
-            csc = self._cache_sc
-            rows_list = miss_rows.tolist()
+        if bool(np.all(hits)):
+            p_sel = np.ascontiguousarray(self._cache_qp[slots])  # (N, 4, 16) uint8
+            s_sel = np.ascontiguousarray(self._cache_sc[slots])  # (N, 4) fp16
+            return p_sel, s_sel
 
-            if self._ssd_pool is not None and len(rows_list) >= 2:
-                if len(rows_list) <= 32:
-                    # Decode path: issue all q_packed + scales preads concurrently across 16 workers
-                    n_m = len(rows_list)
-                    reqs = [(qp_rb, qp_base + r * qp_rb) for r in rows_list] + [
-                        (sc_rb, sc_base + r * sc_rb) for r in rows_list
-                    ]
-                    bufs = list(self._ssd_pool.map(lambda p: os.pread(fd, p[0], p[1]), reqs))
-                    for idx_r, r in enumerate(rows_list):
-                        sl = r & mask
-                        cqp[sl] = np.frombuffer(bufs[idx_r], dtype=np.uint8).reshape(4, 16)
-                        csc[sl] = np.frombuffer(bufs[n_m + idx_r], dtype=np.float16)
-                        ck[sl] = r
-                else:
-                    n_workers = 16
-                    chunks = [rows_list[i::n_workers] for i in range(n_workers)]
+        # Copy cache hits into request-owned buffers BEFORE any miss can evict a colliding slot.
+        p_sel = np.empty((n, 4, 16), dtype=np.uint8)
+        s_sel = np.empty((n, 4), dtype=np.float16)
+        if bool(np.any(hits)):
+            hit_slots = slots[hits]
+            p_sel[hits] = self._cache_qp[hit_slots]
+            s_sel[hits] = self._cache_sc[hit_slots]
 
-                    def _fetch_chunk(chunk: List[int]) -> List[Tuple[int, bytes, bytes]]:
-                        out = []
-                        for r in chunk:
-                            out.append((r, os.pread(fd, qp_rb, qp_base + r * qp_rb), os.pread(fd, sc_rb, sc_base + r * sc_rb)))
-                        return out
+        miss_pos = np.flatnonzero(~hits)
+        miss_rows, miss_inv = np.unique(flat_idx[miss_pos], return_inverse=True)
+        n_m = int(miss_rows.shape[0])
+        miss_qp = np.empty((n_m, 4, 16), dtype=np.uint8)
+        miss_sc = np.empty((n_m, 4), dtype=np.float16)
 
-                    for batch in self._ssd_pool.map(_fetch_chunk, chunks):
-                        for r, q_buf, s_buf in batch:
-                            sl = r & mask
-                            cqp[sl] = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
-                            csc[sl] = np.frombuffer(s_buf, dtype=np.float16)
-                            ck[sl] = r
-            elif len(rows_list) > 32:
-                # Prefill path: saturate NVMe queue depth with 8 concurrent pread workers
-                from concurrent.futures import ThreadPoolExecutor
+        fd = self._ssd_fd
+        qp_base = self._qp_offset
+        sc_base = self._sc_offset
+        qp_rb = self._qp_row_bytes
+        sc_rb = self._sc_row_bytes
+        ck = self._cache_keys
+        cqp = self._cache_qp
+        csc = self._cache_sc
+        rows_list = miss_rows.tolist()
 
-                n_workers = 8
-                chunks = [rows_list[i::n_workers] for i in range(n_workers)]
+        if self._ssd_pool is not None and n_m >= 2:
+            if n_m <= 32:
+                # Decode path: issue all q_packed + scales preads concurrently across 16 workers
+                reqs = [(qp_rb, qp_base + r * qp_rb) for r in rows_list] + [
+                    (sc_rb, sc_base + r * sc_rb) for r in rows_list
+                ]
+                bufs = list(self._ssd_pool.map(lambda p: os.pread(fd, p[0], p[1]), reqs))
+                for idx_r, r in enumerate(rows_list):
+                    q_arr = np.frombuffer(bufs[idx_r], dtype=np.uint8).reshape(4, 16)
+                    s_arr = np.frombuffer(bufs[n_m + idx_r], dtype=np.float16)
+                    miss_qp[idx_r] = q_arr
+                    miss_sc[idx_r] = s_arr
+                    sl = r & mask
+                    cqp[sl] = q_arr
+                    csc[sl] = s_arr
+                    ck[sl] = r
+            else:
+                n_workers = 16
+                indexed_rows = list(enumerate(rows_list))
+                chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
 
-                def _fetch_chunk(chunk: List[int]) -> List[Tuple[int, bytes, bytes]]:
+                def _fetch_chunk(chunk: List[Tuple[int, int]]) -> List[Tuple[int, int, bytes, bytes]]:
                     out = []
-                    for r in chunk:
-                        out.append((r, os.pread(fd, qp_rb, qp_base + r * qp_rb), os.pread(fd, sc_rb, sc_base + r * sc_rb)))
+                    for idx_r, r in chunk:
+                        out.append((idx_r, r, os.pread(fd, qp_rb, qp_base + r * qp_rb), os.pread(fd, sc_rb, sc_base + r * sc_rb)))
                     return out
 
-                with ThreadPoolExecutor(max_workers=n_workers) as ex:
-                    for batch in ex.map(_fetch_chunk, chunks):
-                        for r, q_buf, s_buf in batch:
-                            sl = r & mask
-                            cqp[sl] = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
-                            csc[sl] = np.frombuffer(s_buf, dtype=np.float16)
-                            ck[sl] = r
-            else:
-                for r in rows_list:
-                    sl = r & mask
-                    q_buf = os.pread(fd, qp_rb, qp_base + r * qp_rb)
-                    s_buf = os.pread(fd, sc_rb, sc_base + r * sc_rb)
-                    cqp[sl] = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
-                    csc[sl] = np.frombuffer(s_buf, dtype=np.float16)
-                    ck[sl] = r
+                for batch in self._ssd_pool.map(_fetch_chunk, chunks):
+                    for idx_r, r, q_buf, s_buf in batch:
+                        q_arr = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
+                        s_arr = np.frombuffer(s_buf, dtype=np.float16)
+                        miss_qp[idx_r] = q_arr
+                        miss_sc[idx_r] = s_arr
+                        sl = r & mask
+                        cqp[sl] = q_arr
+                        csc[sl] = s_arr
+                        ck[sl] = r
+        elif n_m > 32:
+            # Prefill path: saturate NVMe queue depth with 8 concurrent pread workers
+            from concurrent.futures import ThreadPoolExecutor
 
-        p_sel = np.ascontiguousarray(self._cache_qp[slots])  # (N, 4, 16) uint8
-        s_sel = np.ascontiguousarray(self._cache_sc[slots])  # (N, 4) fp16
+            n_workers = 8
+            indexed_rows = list(enumerate(rows_list))
+            chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
+
+            def _fetch_chunk(chunk: List[Tuple[int, int]]) -> List[Tuple[int, int, bytes, bytes]]:
+                out = []
+                for idx_r, r in chunk:
+                    out.append((idx_r, r, os.pread(fd, qp_rb, qp_base + r * qp_rb), os.pread(fd, sc_rb, sc_base + r * sc_rb)))
+                return out
+
+            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                for batch in ex.map(_fetch_chunk, chunks):
+                    for idx_r, r, q_buf, s_buf in batch:
+                        q_arr = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
+                        s_arr = np.frombuffer(s_buf, dtype=np.float16)
+                        miss_qp[idx_r] = q_arr
+                        miss_sc[idx_r] = s_arr
+                        sl = r & mask
+                        cqp[sl] = q_arr
+                        csc[sl] = s_arr
+                        ck[sl] = r
+        else:
+            for idx_r, r in enumerate(rows_list):
+                q_buf = os.pread(fd, qp_rb, qp_base + r * qp_rb)
+                s_buf = os.pread(fd, sc_rb, sc_base + r * sc_rb)
+                q_arr = np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
+                s_arr = np.frombuffer(s_buf, dtype=np.float16)
+                miss_qp[idx_r] = q_arr
+                miss_sc[idx_r] = s_arr
+                sl = r & mask
+                cqp[sl] = q_arr
+                csc[sl] = s_arr
+                ck[sl] = r
+
+        p_sel[miss_pos] = miss_qp[miss_inv]
+        s_sel[miss_pos] = miss_sc[miss_inv]
         return p_sel, s_sel
 
     def gather(self, indices_np: np.ndarray) -> mx.array:
@@ -1007,8 +1046,8 @@ class Qwen4GatedDeltaNet(nn.Module):
         x_rot = x_rot_in if x_rot_in is not None else self.basis_in.apply_last(
             hidden_states, out_dtype=mx.float32 if B * L <= 8 else mx.bfloat16
         )
-        mixed_qkv = self.in_proj_qkv(x_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
-        z = self.in_proj_z(x_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype).reshape(
+        mixed_qkv = self.in_proj_qkv(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
+        z = self.in_proj_z(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype).reshape(
             B, L, self.num_v_heads, self.head_v_dim
         )
         if (
@@ -1043,7 +1082,7 @@ class Qwen4GatedDeltaNet(nn.Module):
             )
             if return_rot:
                 return self.out_proj(out_rot, apply_right=False, apply_left=False)
-            return self.out_proj(out_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
+            return self.out_proj(out_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
 
         if self.in_proj_ab_weight is not None and B * L == 1:
             ab = mx.matmul(hidden_states, self.in_proj_ab_weight.T)
@@ -1110,7 +1149,7 @@ class Qwen4GatedDeltaNet(nn.Module):
             )
             if return_rot:
                 return self.out_proj(out_rot, apply_right=False, apply_left=False)
-            return self.out_proj(out_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
+            return self.out_proj(out_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
 
         out = self.norm(out, z).reshape(B, L, self.value_dim)
         return self.out_proj(out, apply_right=True, apply_left=True)
@@ -1158,41 +1197,79 @@ class Qwen4Attention(nn.Module):
         idx_cache: Optional[Dict[str, Any]],
         raw_k_precomputed: Optional[mx.array] = None,
     ) -> Optional[mx.array]:
-        """Exact QSA block indexer. Fast-paths when `kv_len <= indexer_budget` (all blocks selected!)."""
+        """Exact QSA block indexer with incremental pooled+normed+RoPE'd block cache. Fast-paths when `kv_len <= indexer_budget`."""
         B, L, _ = hidden_states.shape
-        # Always update raw_keys cache if context may grow > 2048
         k_start = self.idx_n_heads * self.idx_head_dim
         raw_k_cur = raw_k_precomputed if raw_k_precomputed is not None else mx.matmul(hidden_states, self.index_qk_weight[k_start:].T)  # (B, L, 128)
-        if idx_cache is not None:
-            prev_k = idx_cache.get("raw_keys")
-            raw_keys = mx.concatenate([prev_k, raw_k_cur], axis=1) if prev_k is not None else raw_k_cur
-            idx_cache["raw_keys"] = raw_keys
-        else:
-            raw_keys = raw_k_cur
 
-        # Mathematically exact fast path: when kv_len <= 2048, num_complete_blocks <= 512 == block_topk!
-        if kv_len <= self.idx_budget:
-            return None
+        if idx_cache is not None:
+            pending = idx_cache.get("pending_chunks")
+            if pending is None:
+                pending = []
+                idx_cache["pending_chunks"] = pending
+            pending.append(raw_k_cur)
+            # Defer pooling/RoPE below indexer_budget on T=1 decode to avoid per-step work;
+            # always flush on prefill chunks (L > 1), every 16 decode steps, or once kv_len > idx_budget.
+            if kv_len > self.idx_budget or L > 1 or len(pending) >= 16:
+                prev_partial = idx_cache.get("partial_keys")
+                parts = ([prev_partial] if prev_partial is not None else []) + pending
+                partial = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+                pending.clear()
+                n_avail = int(partial.shape[1])
+                n_new = n_avail // self.idx_compress
+                rem = n_avail - n_new * self.idx_compress
+                pooled_keys = idx_cache.get("pooled_keys")
+                n_pooled = int(idx_cache.get("n_pooled", 0))
+                if n_new > 0:
+                    blk_k = partial[:, : n_new * self.idx_compress, :].reshape(B, n_new, self.idx_compress, self.idx_head_dim)
+                    new_pooled = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(partial.dtype))
+                    # Apply RoPE at absolute block start positions (n_pooled + j) * idx_compress
+                    new_pooled = mx.fast.rope(
+                        new_pooled[:, None, :, :],
+                        dims=self.rotary_dim,
+                        traditional=False,
+                        base=self.rope_theta,
+                        scale=float(self.idx_compress),
+                        offset=n_pooled,
+                    )[:, 0, :, :]
+                    step_blocks = 256
+                    if pooled_keys is None or (n_pooled + n_new) > int(pooled_keys.shape[1]):
+                        new_cap = ((n_pooled + n_new + step_blocks - 1) // step_blocks) * step_blocks
+                        new_buf = mx.zeros((B, new_cap, self.idx_head_dim), dtype=new_pooled.dtype)
+                        if pooled_keys is not None and n_pooled > 0:
+                            new_buf[:, :n_pooled, :] = pooled_keys[:, :n_pooled, :]
+                        pooled_keys = new_buf
+                    pooled_keys[:, n_pooled : n_pooled + n_new, :] = new_pooled
+                    n_pooled += n_new
+                    idx_cache["pooled_keys"] = pooled_keys
+                    idx_cache["n_pooled"] = n_pooled
+                idx_cache["partial_keys"] = partial[:, n_new * self.idx_compress :, :] if rem > 0 else None
+
+            # Mathematically exact fast path: when kv_len <= 2048, num_complete_blocks <= 512 == block_topk!
+            if kv_len <= self.idx_budget:
+                return None
+            n_blocks = int(idx_cache["n_pooled"])
+            pooled_k = idx_cache["pooled_keys"][:, :n_blocks, :]  # (B, n_blocks, 128)
+        else:
+            if kv_len <= self.idx_budget:
+                return None
+            n_blocks = kv_len // self.idx_compress
+            blk_k = raw_k_cur[:, : n_blocks * self.idx_compress, :].reshape(B, n_blocks, self.idx_compress, self.idx_head_dim)
+            pooled_k = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(raw_k_cur.dtype))
+            pooled_k = mx.fast.rope(
+                pooled_k[:, None, :, :],
+                dims=self.rotary_dim,
+                traditional=False,
+                base=self.rope_theta,
+                scale=float(self.idx_compress),
+                offset=0,
+            )[:, 0, :, :]
 
         # Full QSA sparse block selection for kv_len > 2048
         idx_q = mx.matmul(hidden_states, self.index_qk_weight[:k_start].T).reshape(B, L, self.idx_n_heads, self.idx_head_dim)
         idx_q = self.idx_q_norm(idx_q).transpose(0, 2, 1, 3)
         idx_q = mx.fast.rope(idx_q, dims=self.rotary_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=offset)
         idx_q = idx_q.transpose(0, 2, 1, 3)  # (B, L, 4, 128)
-
-        n_blocks = kv_len // self.idx_compress
-        blk_k = raw_keys[:, : n_blocks * self.idx_compress, :].reshape(B, n_blocks, self.idx_compress, self.idx_head_dim)
-        pooled_k = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(raw_keys.dtype))
-        # Apply RoPE at block start positions 0, 4, 8, ...
-        # Note: scale=compress_ratio gives positions 0, 4, 8, ... for block indices 0, 1, 2, ...!
-        pooled_k = mx.fast.rope(
-            pooled_k[:, None, :, :],
-            dims=self.rotary_dim,
-            traditional=False,
-            base=self.rope_theta,
-            scale=float(self.idx_compress),
-            offset=0,
-        )[:, 0, :, :]  # (B, n_blocks, 128)
 
         # Scores: (B, L, n_blocks)
         scores = mx.matmul(idx_q.astype(mx.float32), pooled_k.astype(mx.float32)[:, None, :, :].swapaxes(-1, -2))
@@ -1216,10 +1293,14 @@ class Qwen4Attention(nn.Module):
         if n_blocks * self.idx_compress < kv_len:
             tail = mx.ones((B, L, kv_len - n_blocks * self.idx_compress), dtype=mx.bool_)
             tok_mask = mx.concatenate([tok_mask, tail], axis=-1)
-        # Combine with causal mask
+        # Combine with causal mask + each query's own incomplete partial block (chunk-boundary invariant!)
         k_pos = mx.arange(kv_len, dtype=mx.int32)[None, :]
         causal = k_pos <= q_pos
-        return (tok_mask & causal[None, :, :])[:, None, :, :]
+        own_partial = (
+            (k_pos >= (q_pos // self.idx_compress) * self.idx_compress)
+            & ((q_pos % self.idx_compress) != (self.idx_compress - 1))
+        )
+        return ((tok_mask | own_partial[None, :, :]) & causal[None, :, :])[:, None, :, :]
 
     def __call__(
         self,
@@ -1239,9 +1320,9 @@ class Qwen4Attention(nn.Module):
             hidden_states, out_dtype=mx.float32 if B * L <= 8 else mx.bfloat16
         )
         raw_k_precomputed: Optional[mx.array] = None
-        q_out = self.q_proj(x_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
-        k_flat = self.k_proj(x_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
-        v_flat = self.v_proj(x_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
+        q_out = self.q_proj(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
+        k_flat = self.k_proj(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
+        v_flat = self.v_proj(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
 
         offset = cache.offset if cache is not None else 0
         if use_fused and L == 1:
@@ -1282,7 +1363,7 @@ class Qwen4Attention(nn.Module):
             attn_rot = fused_qsa_gate_rht4096(attn, gate, self.basis_out_in.signs)
             if return_rot:
                 return self.o_proj(attn_rot, apply_right=False, apply_left=False)
-            return self.o_proj(attn_rot, apply_right=False, apply_left=True).astype(hidden_states.dtype)
+            return self.o_proj(attn_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
         attn = (attn.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(hidden_states.dtype)
         return self.o_proj(attn, apply_right=True, apply_left=True)
 
@@ -1348,6 +1429,7 @@ class Qwen4SparseMoeBlock(nn.Module):
         self.moe_lut_mode = "l1_8k"
         self.moe_down_variant = "reduce"  # "reduce" (Variant A) or "2d" (Variant B)
         self.use_prefill_moe_fp16 = False
+        self.use_prefill_moe_hybrid = False
 
     def _shared_expert_forward_rot(self, x_raw: mx.array, x_rot: mx.array) -> Tuple[mx.array, mx.array]:
         """Compute shared expert in H_2048-rotated output space + scalar gate (avoids 2nd inv_Basis_2048!)."""
@@ -1456,6 +1538,91 @@ class Qwen4SparseMoeBlock(nn.Module):
             mm_dtype = mx.float16 if self.use_prefill_moe_fp16 else mx.bfloat16
             x_rot_mm = x_rot.astype(mm_dtype)
             final_rot = mx.zeros((N_tok, H), dtype=mx.float32)
+
+            if self.use_prefill_moe_hybrid and mm_dtype == mx.float16:
+                row_counts = np.repeat(counts, counts)
+
+                # Bucket 1: small expert groups (1..4 tokens/expert) — pure-register TG8K, zero dense unpack
+                m_sm = counts <= 4
+                if np.any(m_sm):
+                    r_sm = row_counts <= 4
+                    st_sm = s_t[r_sm]
+                    sw_sm = s_w[r_sm]
+                    se_sm = uniq_e[m_sm].astype(np.uint16)
+                    sc_sm = counts[m_sm].astype(np.uint16)
+                    so_sm = (np.cumsum(counts[m_sm], dtype=np.uint32) - counts[m_sm].astype(np.uint32))
+                    t_mx = mx.array(st_sm, dtype=mx.uint32)
+                    w_mx = mx.array(sw_sm, dtype=mx.float32)[:, None]
+                    te_mx = mx.array(se_sm, dtype=mx.uint16)
+                    to_mx = mx.array(so_sm, dtype=mx.uint32)
+                    tl_mx = mx.array(sc_sm, dtype=mx.uint16)
+                    g_rot, u_rot = cquant_moe_prefill_small_reg_gate_up_soa(
+                        x_rot_mm[t_mx], te_mx, to_mx, tl_mx,
+                        self.gate_soa, self.gate_luts, self.gate_alpha, self.gate_cid,
+                        self.up_soa, self.up_luts, self.up_alpha, self.up_cid,
+                    )
+                    mid_rot = fused_moe_rht512_swiglu_rht512(
+                        g_rot, u_rot, self.basis_i_left.signs, self.basis_i_right.signs, out_dtype=mx.float16
+                    )
+                    d_rot = cquant_moe_prefill_small_reg_down_soa(
+                        mid_rot, te_mx, to_mx, tl_mx,
+                        self.down_soa, self.down_luts, self.down_alpha, self.down_cid,
+                    )
+                    final_rot = final_rot.at[t_mx].add(d_rot * w_mx)
+
+                # Bucket 2: medium expert groups (5..16 tokens/expert) — fused TG8K simdgroup_half8x8, zero dense unpack
+                m_md = (counts > 4) & (counts <= 16)
+                if np.any(m_md):
+                    r_md = (row_counts > 4) & (row_counts <= 16)
+                    st_md = s_t[r_md]
+                    sw_md = s_w[r_md]
+                    p_md = int(len(st_md))
+                    se_md = uniq_e[m_md]
+                    sc_md = counts[m_md]
+                    so_md = np.cumsum(sc_md, dtype=np.uint32) - sc_md.astype(np.uint32)
+                    hi = sc_md > 8
+                    if np.any(hi):
+                        te_np = np.concatenate([se_md, se_md[hi]]).astype(np.uint16)
+                        to_np = np.concatenate([so_md, so_md[hi] + np.uint32(8)]).astype(np.uint32)
+                        tl_np = np.concatenate([np.minimum(sc_md, 8), sc_md[hi] - 8]).astype(np.uint16)
+                    else:
+                        te_np = se_md.astype(np.uint16)
+                        to_np = so_md.astype(np.uint32)
+                        tl_np = sc_md.astype(np.uint16)
+                    t_mx = mx.array(st_md, dtype=mx.uint32)
+                    w_mx = mx.array(sw_md, dtype=mx.float32)[:, None]
+                    te_mx = mx.array(te_np, dtype=mx.uint16)
+                    to_mx = mx.array(to_np, dtype=mx.uint32)
+                    tl_mx = mx.array(tl_np, dtype=mx.uint16)
+                    x_pad = mx.concatenate([x_rot_mm[t_mx], mx.zeros((8, H), dtype=mx.float16)], axis=0)
+                    g_rot, u_rot = cquant_moe_prefill_sgmm8_gate_up_soa(
+                        x_pad, p_md, te_mx, to_mx, tl_mx,
+                        self.gate_soa, self.gate_luts, self.gate_alpha, self.gate_cid,
+                        self.up_soa, self.up_luts, self.up_alpha, self.up_cid,
+                    )
+                    mid_rot = fused_moe_rht512_swiglu_rht512(
+                        g_rot, u_rot, self.basis_i_left.signs, self.basis_i_right.signs, out_dtype=mx.float16
+                    )
+                    mid_pad = mx.concatenate([mid_rot, mx.zeros((8, self.inter_size), dtype=mx.float16)], axis=0)
+                    d_rot = cquant_moe_prefill_sgmm8_down_soa(
+                        mid_pad, p_md, te_mx, to_mx, tl_mx,
+                        self.down_soa, self.down_luts, self.down_alpha, self.down_cid,
+                    )
+                    final_rot = final_rot.at[t_mx].add(d_rot * w_mx)
+
+                # Bucket 3: large expert groups (> 16 tokens/expert) — chunked unpack + sorted gather_mm
+                m_bg = counts > 16
+                if np.any(m_bg):
+                    r_bg = row_counts > 16
+                    s_t = s_t[r_bg]
+                    s_w = s_w[r_bg]
+                    uniq_e = uniq_e[m_bg]
+                    counts = counts[m_bg]
+                    starts = np.cumsum(counts, dtype=np.int64) - counts
+                    n_active = len(uniq_e)
+                else:
+                    n_active = 0
+
             chunk_c = 32
             for c0 in range(0, n_active, chunk_c):
                 c1 = min(c0 + chunk_c, n_active)
@@ -1556,6 +1723,24 @@ class Qwen4SparseMoeBlock(nn.Module):
 # ==============================================================================
 # 7. Decoder Layer & Full 40-Layer CoastlineQwen4Model
 # ==============================================================================
+
+
+_ASYNC_PIPE_CUTS_CACHE: Tuple[Optional[str], Tuple[int, ...]] = (None, (1, 4, 12))
+
+
+def _resolve_async_pipe_cuts() -> Tuple[int, ...]:
+    global _ASYNC_PIPE_CUTS_CACHE
+    raw = os.environ.get("COASTLINE_QWEN4_ASYNC_CUTS")
+    if raw == _ASYNC_PIPE_CUTS_CACHE[0]:
+        return _ASYNC_PIPE_CUTS_CACHE[1]
+    if raw is None or not raw.strip():
+        parsed: Tuple[int, ...] = (1, 4, 12)
+    elif raw.strip().lower() in ("none", "off", "0"):
+        parsed = ()
+    else:
+        parsed = tuple(int(p.strip()) for p in raw.split(",") if p.strip())
+    _ASYNC_PIPE_CUTS_CACHE = (raw, parsed)
+    return parsed
 
 
 class Qwen4DecoderLayer(nn.Module):
@@ -1828,10 +2013,11 @@ class CoastlineQwen4Model(nn.Module):
             )
             mx.async_eval(h)
             # 2. Fetch Engram on CPU/NVMe CONCURRENTLY while GPU runs embed + Layer 0 (~1.2 ms)!
-            ids_np = np.asarray(input_ids, dtype=np.int64)
+            ids_np = np.array([[int(input_ids.item())]], dtype=np.int64)
             ngram_ids = ple_lyr.compute_ngram_ids(ids_np, cache.ple_cache if cache is not None else None)
             ple_embeddings = self.engram_table.gather(ngram_ids)
-            # 3. Run Layers 1..39, flushing early at layers 3 & 15 so CPU graph build hides behind GPU!
+            # 3. Run Layers 1..39, flushing early so CPU graph build hides behind GPU!
+            async_cuts = _resolve_async_pipe_cuts()
             n_layers = len(self.layers)
             pre_pro: Optional[Tuple[mx.array, mx.array]] = None
             for i in range(1, n_layers):
@@ -1858,7 +2044,7 @@ class CoastlineQwen4Model(nn.Module):
                     h, pre_pro = res
                 else:
                     h, pre_pro = res, None
-                if i == 3 or i == 15:
+                if i in async_cuts:
                     if pre_pro is not None:
                         mx.async_eval(h, pre_pro[0], pre_pro[1])
                     else:
@@ -2244,6 +2430,7 @@ def load_coastline_qwen4(
         moe.moe_lut_mode = str(eff_moe_lm)
         moe.moe_down_variant = str(moe_down_variant)
         moe.use_prefill_moe_fp16 = resolve_qwen4_opt_flag("COASTLINE_QWEN4_PREFILL_MOE_FP16")
+        moe.use_prefill_moe_hybrid = resolve_qwen4_opt_flag("COASTLINE_QWEN4_PREFILL_MOE_HYBRID")
 
     # Clear unused weights if max_layers < 40 and materialize all arrays on owning thread
     weights.clear()

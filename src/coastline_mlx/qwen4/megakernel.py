@@ -112,6 +112,23 @@ inline void tg8k_tile_300(
                              float(tg_lut[ u        & 0xFFFu])), xv1.zw, acc1);
 }
 
+inline void tg8k_tile_200_up(
+    uint u,
+    uint up,
+    const threadgroup half* tg_lut,
+    const device float* x_ptr,
+    thread float2& acc0,
+    thread float2& acc1)
+{
+    uint w26 = ((up & 0x3FFu) << 16) | u;
+    float4 xv0 = *reinterpret_cast<const device float4*>(x_ptr);
+    float4 xv1 = *reinterpret_cast<const device float4*>(x_ptr + 4u);
+    acc0 = metal::fma(float2(float(tg_lut[(w26 >> 14) & 0xFFFu]), float(tg_lut[(w26 >> 12) & 0xFFFu])), xv0.xy, acc0);
+    acc1 = metal::fma(float2(float(tg_lut[(w26 >> 10) & 0xFFFu]), float(tg_lut[(w26 >>  8) & 0xFFFu])), xv0.zw, acc1);
+    acc0 = metal::fma(float2(float(tg_lut[(w26 >>  6) & 0xFFFu]), float(tg_lut[(w26 >>  4) & 0xFFFu])), xv1.xy, acc0);
+    acc1 = metal::fma(float2(float(tg_lut[(w26 >>  2) & 0xFFFu]), float(tg_lut[ w26        & 0xFFFu])), xv1.zw, acc1);
+}
+
 inline float tg8k_block_200(
     const device uint4* p4,
     uint lane,
@@ -125,22 +142,31 @@ inline float tg8k_block_200(
     uint4 c0 = p4[0];
     uint4 c1 = p4[32];
     const device float* x0 = x_kb + local_c0;
-    tg8k_tile_200(c0.x >> 16,      prev_lane, tg_lut, x0 +   0u, acc0, acc1);
-    tg8k_tile_200(c0.x & 0xFFFFu,  prev_lane, tg_lut, x0 +  16u, acc0, acc1);
-    tg8k_tile_200(c0.y >> 16,      prev_lane, tg_lut, x0 +  32u, acc0, acc1);
-    tg8k_tile_200(c0.y & 0xFFFFu,  prev_lane, tg_lut, x0 +  48u, acc0, acc1);
-    tg8k_tile_200(c0.z >> 16,      prev_lane, tg_lut, x0 +  64u, acc0, acc1);
-    tg8k_tile_200(c0.z & 0xFFFFu,  prev_lane, tg_lut, x0 +  80u, acc0, acc1);
-    tg8k_tile_200(c0.w >> 16,      prev_lane, tg_lut, x0 +  96u, acc0, acc1);
-    tg8k_tile_200(c0.w & 0xFFFFu,  prev_lane, tg_lut, x0 + 112u, acc0, acc1);
-    tg8k_tile_200(c1.x >> 16,      prev_lane, tg_lut, x0 + 128u, acc0, acc1);
-    tg8k_tile_200(c1.x & 0xFFFFu,  prev_lane, tg_lut, x0 + 144u, acc0, acc1);
-    tg8k_tile_200(c1.y >> 16,      prev_lane, tg_lut, x0 + 160u, acc0, acc1);
-    tg8k_tile_200(c1.y & 0xFFFFu,  prev_lane, tg_lut, x0 + 176u, acc0, acc1);
-    tg8k_tile_200(c1.z >> 16,      prev_lane, tg_lut, x0 + 192u, acc0, acc1);
-    tg8k_tile_200(c1.z & 0xFFFFu,  prev_lane, tg_lut, x0 + 208u, acc0, acc1);
-    tg8k_tile_200(c1.w >> 16,      prev_lane, tg_lut, x0 + 224u, acc0, acc1);
-    tg8k_tile_200(c1.w & 0xFFFFu,  prev_lane, tg_lut, x0 + 240u, acc0, acc1);
+    // Packed-pair 32-bit shuffles upfront: 8 shuffles per 256-col superblock instead of 16 (bit-exact!)
+    uint p0 = metal::simd_shuffle(c0.x, ushort(prev_lane));
+    uint p1 = metal::simd_shuffle(c0.y, ushort(prev_lane));
+    uint p2 = metal::simd_shuffle(c0.z, ushort(prev_lane));
+    uint p3 = metal::simd_shuffle(c0.w, ushort(prev_lane));
+    uint p4s = metal::simd_shuffle(c1.x, ushort(prev_lane));
+    uint p5 = metal::simd_shuffle(c1.y, ushort(prev_lane));
+    uint p6 = metal::simd_shuffle(c1.z, ushort(prev_lane));
+    uint p7 = metal::simd_shuffle(c1.w, ushort(prev_lane));
+    tg8k_tile_200_up(c0.x >> 16,      p0 >> 16,  tg_lut, x0 +   0u, acc0, acc1);
+    tg8k_tile_200_up(c0.x & 0xFFFFu,  p0,        tg_lut, x0 +  16u, acc0, acc1);
+    tg8k_tile_200_up(c0.y >> 16,      p1 >> 16,  tg_lut, x0 +  32u, acc0, acc1);
+    tg8k_tile_200_up(c0.y & 0xFFFFu,  p1,        tg_lut, x0 +  48u, acc0, acc1);
+    tg8k_tile_200_up(c0.z >> 16,      p2 >> 16,  tg_lut, x0 +  64u, acc0, acc1);
+    tg8k_tile_200_up(c0.z & 0xFFFFu,  p2,        tg_lut, x0 +  80u, acc0, acc1);
+    tg8k_tile_200_up(c0.w >> 16,      p3 >> 16,  tg_lut, x0 +  96u, acc0, acc1);
+    tg8k_tile_200_up(c0.w & 0xFFFFu,  p3,        tg_lut, x0 + 112u, acc0, acc1);
+    tg8k_tile_200_up(c1.x >> 16,      p4s >> 16, tg_lut, x0 + 128u, acc0, acc1);
+    tg8k_tile_200_up(c1.x & 0xFFFFu,  p4s,       tg_lut, x0 + 144u, acc0, acc1);
+    tg8k_tile_200_up(c1.y >> 16,      p5 >> 16,  tg_lut, x0 + 160u, acc0, acc1);
+    tg8k_tile_200_up(c1.y & 0xFFFFu,  p5,        tg_lut, x0 + 176u, acc0, acc1);
+    tg8k_tile_200_up(c1.z >> 16,      p6 >> 16,  tg_lut, x0 + 192u, acc0, acc1);
+    tg8k_tile_200_up(c1.z & 0xFFFFu,  p6,        tg_lut, x0 + 208u, acc0, acc1);
+    tg8k_tile_200_up(c1.w >> 16,      p7 >> 16,  tg_lut, x0 + 224u, acc0, acc1);
+    tg8k_tile_200_up(c1.w & 0xFFFFu,  p7,        tg_lut, x0 + 240u, acc0, acc1);
     return 0.0f;
 }
 

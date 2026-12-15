@@ -1337,6 +1337,38 @@ class StreamStep:
     peak_memory_gb: float
 
 
+def plan_prefill_chunks(
+    total_prompt: int,
+    prefill_step_size: int = 512,
+    tail_absorb: Optional[int] = None,
+) -> List[Tuple[int, int]]:
+    """Plan `(start, end)` prompt prefill chunks, absorbing small final tails into the last chunk."""
+    step_sz = max(int(prefill_step_size), 1)
+    absorb = min(64, step_sz // 8) if tail_absorb is None else max(int(tail_absorb), 0)
+    chunks: List[Tuple[int, int]] = []
+    pos = 0
+    while total_prompt - pos > step_sz + absorb:
+        chunks.append((pos, pos + step_sz))
+        pos += step_sz
+    chunks.append((pos, total_prompt))
+    return chunks
+
+
+def _eval_prefill_cache(cache: Any) -> None:
+    to_eval: List[Any] = [c.state for c in cache]
+    if hasattr(cache, "idx_caches"):
+        for d in cache.idx_caches.values():
+            for key in ("pooled_keys", "partial_keys", "raw_keys"):
+                arr = d.get(key)
+                if arr is not None:
+                    to_eval.append(arr)
+    if hasattr(cache, "ple_cache"):
+        cs = cache.ple_cache.get("conv_state")
+        if cs is not None:
+            to_eval.append(cs)
+    mx.eval(to_eval)
+
+
 def stream_generate_tokens(
     model: CoastlineQwen38Model,
     prompt_tokens: Sequence[int] | mx.array,
@@ -1347,6 +1379,7 @@ def stream_generate_tokens(
     top_k: int = 20,
     eos_token_ids: Optional[Set[int]] = None,
     prefill_step_size: int = 512,
+    tail_absorb: Optional[int] = None,
     variant: str = "auto",
 ) -> Generator[StreamStep, None, None]:
     """Double-buffered streaming token generator using `mx.async_eval` pipelining."""
@@ -1369,17 +1402,15 @@ def stream_generate_tokens(
         return sample_next_token(logits[:, -1, :], temp=temp, top_p=top_p, top_k=top_k)
 
     t_prefill_start = time.perf_counter()
-    pos = 0
-    while total_prompt - pos > 1:
-        remaining = (total_prompt - pos) - 1
-        step = min(int(prefill_step_size), remaining)
-        chunk = prompt_arr[pos : pos + step]
+    chunks = plan_prefill_chunks(total_prompt, prefill_step_size=prefill_step_size, tail_absorb=tail_absorb)
+    for c_start, c_end in chunks[:-1]:
+        chunk = prompt_arr[c_start:c_end]
         model.forward_hidden(chunk[None, :], cache=cache, variant=variant)
-        mx.eval([c.state for c in cache])
-        pos += step
+        _eval_prefill_cache(cache)
         mx.clear_cache()
 
-    y = _decode_step(prompt_arr[pos:])
+    last_start, last_end = chunks[-1]
+    y = _decode_step(prompt_arr[last_start:last_end])
     mx.async_eval(y)
 
     t_gen_start = 0.0

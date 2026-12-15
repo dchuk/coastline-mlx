@@ -281,6 +281,80 @@ def test_engram_ssd_stream_bit_exact_parity(tmp_path: Path) -> None:
         tbl_ssd.close()
 
 
+@pytest.mark.parametrize("use_pool", ["0", "1"])
+def test_engram_ssd_stream_collision_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_pool: str) -> None:
+    from safetensors.numpy import save_file
+    from coastline_mlx.qwen4.model import Qwen4Q4_0EngramTable
+
+    monkeypatch.setenv("COASTLINE_QWEN4_SSD_POOL", use_pool)
+    rng = np.random.default_rng(321)
+    # Use enough rows to force direct-mapped slot collisions (slot = row & 65535)
+    n_rows = 65600
+    q_packed = rng.integers(0, 256, size=(n_rows, 4, 16), dtype=np.uint8)
+    scales = (0.02 + np.abs(rng.standard_normal((n_rows, 4)))).astype(np.float16)
+    st_path = tmp_path / f"engram_coll_{use_pool}.safetensors"
+    save_file({"q_packed": q_packed, "scales": scales}, str(st_path))
+
+    tbl_mmap = Qwen4Q4_0EngramTable(st_path, mode="cpu_mmap")
+    tbl_ssd = Qwen4Q4_0EngramTable(st_path, mode="ssd_stream")
+    try:
+        # 1. Exact cold collision + repeat: rows 0 and 65536 share slot 0
+        idx1 = np.array([[[0, 65536, 0, 1, 65537, 1, 2, 65538, 0, 65536, 3, 65539, 4, 65540, 5, 65541]]], dtype=np.int64)
+        p_mm1, s_mm1 = tbl_mmap.q_packed_mm[idx1.reshape(-1)], tbl_mmap.scales_mm[idx1.reshape(-1)]
+        p_ss1, s_ss1 = tbl_ssd._read_ssd_rows(idx1.reshape(-1))
+        assert np.array_equal(p_mm1, p_ss1)
+        assert np.array_equal(s_mm1, s_ss1)
+
+        # 2. Immediate repeat: hit + miss collision where a miss evicts an earlier hit in the same call
+        p_ss2, s_ss2 = tbl_ssd._read_ssd_rows(idx1.reshape(-1))
+        assert np.array_equal(p_mm1, p_ss2)
+        assert np.array_equal(s_mm1, s_ss2)
+
+        # 3. Large prefill-sized batch (>32 unique misses) with heavy slot collisions
+        coll_rows = np.concatenate([np.arange(0, 64, dtype=np.int64), np.arange(65536, 65600, dtype=np.int64)])
+        big_idx = rng.choice(coll_rows, size=(1, 128, 16), replace=True)
+        p_mm3, s_mm3 = tbl_mmap.q_packed_mm[big_idx.reshape(-1)], tbl_mmap.scales_mm[big_idx.reshape(-1)]
+        p_ss3, s_ss3 = tbl_ssd._read_ssd_rows(big_idx.reshape(-1))
+        assert np.array_equal(p_mm3, p_ss3)
+        assert np.array_equal(s_mm3, s_ss3)
+    finally:
+        tbl_ssd.close()
+
+
+def test_qsa_chunk_boundary_mask_invariance() -> None:
+    from coastline_mlx.qwen4.model import CoastlineQwen4Config, Qwen4Attention
+
+    cfg = CoastlineQwen4Config(num_hidden_layers=1)
+    attn = Qwen4Attention(cfg)
+    rng = np.random.default_rng(99)
+    attn.index_qk_weight = mx.array((0.05 * rng.standard_normal(attn.index_qk_weight.shape)).astype(np.float32)).astype(mx.bfloat16)
+    h_all = mx.array((0.5 * rng.standard_normal((1, 2056, cfg.hidden_size))).astype(np.float32)).astype(mx.bfloat16)
+    mx.eval(attn.index_qk_weight, h_all)
+
+    # Seed both caches identically through position 2047 (2048 tokens)
+    ic_tok: dict = {}
+    ic_chk: dict = {}
+    m_seed1 = attn._compute_qsa_mask(h_all[:, :2048, :], offset=0, kv_len=2048, idx_cache=ic_tok)
+    m_seed2 = attn._compute_qsa_mask(h_all[:, :2048, :], offset=0, kv_len=2048, idx_cache=ic_chk)
+    assert m_seed1 is None and m_seed2 is None
+
+    # Compare 1-token-at-a-time (2048..2055) vs a single 8-token chunk [2048..2055]
+    m_chunk = attn._compute_qsa_mask(h_all[:, 2048:2056, :], offset=2048, kv_len=2056, idx_cache=ic_chk)
+    assert m_chunk is not None
+    mx.eval(m_chunk)
+    m_chunk_np = np.asarray(m_chunk)[0, 0]  # (8, 2056)
+
+    for step in range(8):
+        pos = 2048 + step
+        m_one = attn._compute_qsa_mask(h_all[:, pos : pos + 1, :], offset=pos, kv_len=pos + 1, idx_cache=ic_tok)
+        assert m_one is not None
+        mx.eval(m_one)
+        row_one = np.asarray(m_one)[0, 0, 0]  # (pos + 1,)
+        assert np.array_equal(m_chunk_np[step, : pos + 1], row_one), f"QSA mask mismatch at pos={pos}"
+        assert not np.any(m_chunk_np[step, pos + 1 :]), f"Causal violation at pos={pos}"
+
+
+
 def test_qwen4_hc_v2_kernels_parity() -> None:
     from coastline_mlx.qwen4.fused import fused_hc_mid_rht256_silu_rht256
     from coastline_mlx.qwen4.megakernel import fused_hc_down_intratg_300, fused_hc_mid_up_300
@@ -488,6 +562,155 @@ def test_qwen4_gpu_auto_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("COASTLINE_QWEN4_HC_TG8K", "1")
         assert mk_mod.resolve_moe_kernel_mode() == "split_v2"
         assert decode_mod.resolve_qwen4_opt_flag("COASTLINE_QWEN4_HC_TG8K") is True
+
+
+def test_qwen4_moe_prefill_hybrid_and_small_b_parity() -> None:
+    from coastline_mlx.qwen4.decode import (
+        repack_lane_soa_mlx,
+        unpack_soa_experts_batch_to_dense_mlx,
+        unpack_soa_to_dense_mlx,
+    )
+    from coastline_mlx.qwen4.gemv import (
+        cquant_gemm_small_b_soa,
+        cquant_moe_prefill_sgmm8_down_soa,
+        cquant_moe_prefill_sgmm8_gate_up_soa,
+        cquant_moe_prefill_small_reg_down_soa,
+        cquant_moe_prefill_small_reg_gate_up_soa,
+    )
+
+    rng = np.random.default_rng(2026)
+
+    # 1. Upgraded TG8K small-B dense GEMM (2 <= B <= 8) for both 2.00 and 3.00 bpw
+    for bpw, bpr in ((2.0, 64), (3.0, 96)):
+        m, n, b_sz = 64, 512, 5
+        packed = mx.array(rng.integers(0, 256, size=((m // 16) * (n // 16), bpr), dtype=np.uint8))
+        lut = mx.array(rng.standard_normal(4096).astype(np.float16))
+        alpha = mx.array((0.05 + 0.02 * np.abs(rng.standard_normal(m))).astype(np.float16))
+        soa = repack_lane_soa_mlx(packed, m, n, bpw)
+        x = mx.array(rng.standard_normal((b_sz, n)).astype(np.float32))
+        w_dense = unpack_soa_to_dense_mlx(soa, lut, m, n, bpw, out_dtype=mx.float32)
+        ref = mx.matmul(x, w_dense.T) * alpha.astype(mx.float32)
+        got = cquant_gemm_small_b_soa(x, soa, lut, alpha, m, n, bpw, num_sg=2)
+        mx.eval(ref, got)
+        ref_np = np.asarray(ref, dtype=np.float32)
+        got_np = np.asarray(got, dtype=np.float32)
+        rel = float(np.linalg.norm(got_np - ref_np) / max(np.linalg.norm(ref_np), 1e-9))
+        assert rel < 1e-4, f"small_b bpw={bpw} rel_l2={rel}"
+
+    # 2. Hybrid MoE prefill small_reg (1..4) and sgmm8 (<=8 per tile) vs exact FP32 dequantized reference
+    E, C, H, inter = 8, 4, 512, 256
+    g_pk = mx.array(rng.integers(0, 256, size=(E, (inter // 16) * (H // 16), 64), dtype=np.uint8))
+    u_pk = mx.array(rng.integers(0, 256, size=(E, (inter // 16) * (H // 16), 64), dtype=np.uint8))
+    d_pk = mx.array(rng.integers(0, 256, size=(E, (H // 16) * (inter // 16), 96), dtype=np.uint8))
+    g_soa = repack_lane_soa_mlx(g_pk, inter, H, 2.0)
+    u_soa = repack_lane_soa_mlx(u_pk, inter, H, 2.0)
+    d_soa = repack_lane_soa_mlx(d_pk, H, inter, 3.0)
+    g_luts = mx.array(rng.standard_normal((C, 4096)).astype(np.float16))
+    u_luts = mx.array(rng.standard_normal((C, 4096)).astype(np.float16))
+    d_luts = mx.array(rng.standard_normal((C, 4096)).astype(np.float16))
+    g_alpha = mx.array((0.05 + 0.02 * np.abs(rng.standard_normal((E, inter)))).astype(np.float16))
+    u_alpha = mx.array((0.05 + 0.02 * np.abs(rng.standard_normal((E, inter)))).astype(np.float16))
+    d_alpha = mx.array((0.05 + 0.02 * np.abs(rng.standard_normal((E, H)))).astype(np.float16))
+    g_cid = mx.array(rng.integers(0, C, size=(E,), dtype=np.uint8))
+    u_cid = mx.array(rng.integers(0, C, size=(E,), dtype=np.uint8))
+    d_cid = mx.array(rng.integers(0, C, size=(E,), dtype=np.uint8))
+
+    # Exercise lengths 1, 2, 3, 4 in small_reg and lengths 5, 8, 6 (split from 14) in sgmm8
+    e_all = mx.array(np.arange(E, dtype=np.uint16))
+    wg_ref = unpack_soa_experts_batch_to_dense_mlx(g_soa, g_luts, g_alpha, g_cid, e_all, inter, H, 2.0, mx.float32)
+    wu_ref = unpack_soa_experts_batch_to_dense_mlx(u_soa, u_luts, u_alpha, u_cid, e_all, inter, H, 2.0, mx.float32)
+    wd_ref = unpack_soa_experts_batch_to_dense_mlx(d_soa, d_luts, d_alpha, d_cid, e_all, H, inter, 3.0, mx.float32)
+
+    # Small reg tiles: lengths 1, 2, 3, 4 -> P = 10
+    sm_e = np.array([0, 2, 5, 7], dtype=np.uint16)
+    sm_len = np.array([1, 2, 3, 4], dtype=np.uint16)
+    sm_off = np.array([0, 1, 3, 6], dtype=np.uint32)
+    P_sm = int(sm_len.sum())
+    x_sm = mx.array(rng.standard_normal((P_sm, H)).astype(np.float16))
+    m_sm = mx.array(rng.standard_normal((P_sm, inter)).astype(np.float16))
+    g_got, u_got = cquant_moe_prefill_small_reg_gate_up_soa(
+        x_sm, mx.array(sm_e), mx.array(sm_off), mx.array(sm_len),
+        g_soa, g_luts, g_alpha, g_cid, u_soa, u_luts, u_alpha, u_cid,
+    )
+    d_got = cquant_moe_prefill_small_reg_down_soa(
+        m_sm, mx.array(sm_e), mx.array(sm_off), mx.array(sm_len),
+        d_soa, d_luts, d_alpha, d_cid,
+    )
+    mx.eval(wg_ref, wu_ref, wd_ref, g_got, u_got, d_got)
+    x_sm_f = np.asarray(x_sm, dtype=np.float32)
+    m_sm_f = np.asarray(m_sm, dtype=np.float32)
+    for e, off, ln in zip(sm_e.tolist(), sm_off.tolist(), sm_len.tolist()):
+        gr = x_sm_f[off : off + ln] @ np.asarray(wg_ref[e], dtype=np.float32).T
+        ur = x_sm_f[off : off + ln] @ np.asarray(wu_ref[e], dtype=np.float32).T
+        dr = m_sm_f[off : off + ln] @ np.asarray(wd_ref[e], dtype=np.float32).T
+        assert np.linalg.norm(np.asarray(g_got[off : off + ln]) - gr) / np.linalg.norm(gr) < 2e-3
+        assert np.linalg.norm(np.asarray(u_got[off : off + ln]) - ur) / np.linalg.norm(ur) < 2e-3
+        assert np.linalg.norm(np.asarray(d_got[off : off + ln]) - dr) / np.linalg.norm(dr) < 2e-3
+
+    # SGMM8 tiles: expert 1 (len=5), expert 3 (len=8), expert 6 (len=11 split into 8+3) -> P = 24
+    md_e = np.array([1, 3, 6, 6], dtype=np.uint16)
+    md_len = np.array([5, 8, 8, 3], dtype=np.uint16)
+    md_off = np.array([0, 5, 13, 21], dtype=np.uint32)
+    P_md = int(md_len.sum())
+    x_md = mx.array(rng.standard_normal((P_md, H)).astype(np.float16))
+    m_md = mx.array(rng.standard_normal((P_md, inter)).astype(np.float16))
+    x_md_pad = mx.concatenate([x_md, mx.zeros((8, H), dtype=mx.float16)], axis=0)
+    m_md_pad = mx.concatenate([m_md, mx.zeros((8, inter), dtype=mx.float16)], axis=0)
+    g_sg, u_sg = cquant_moe_prefill_sgmm8_gate_up_soa(
+        x_md_pad, P_md, mx.array(md_e), mx.array(md_off), mx.array(md_len),
+        g_soa, g_luts, g_alpha, g_cid, u_soa, u_luts, u_alpha, u_cid,
+    )
+    d_sg = cquant_moe_prefill_sgmm8_down_soa(
+        m_md_pad, P_md, mx.array(md_e), mx.array(md_off), mx.array(md_len),
+        d_soa, d_luts, d_alpha, d_cid,
+    )
+    mx.eval(g_sg, u_sg, d_sg)
+    x_md_f = np.asarray(x_md, dtype=np.float32)
+    m_md_f = np.asarray(m_md, dtype=np.float32)
+    for e, off, ln in zip(md_e.tolist(), md_off.tolist(), md_len.tolist()):
+        gr = x_md_f[off : off + ln] @ np.asarray(wg_ref[e], dtype=np.float32).T
+        ur = x_md_f[off : off + ln] @ np.asarray(wu_ref[e], dtype=np.float32).T
+        dr = m_md_f[off : off + ln] @ np.asarray(wd_ref[e], dtype=np.float32).T
+        assert np.linalg.norm(np.asarray(g_sg[off : off + ln]) - gr) / np.linalg.norm(gr) < 2e-3
+        assert np.linalg.norm(np.asarray(u_sg[off : off + ln]) - ur) / np.linalg.norm(ur) < 2e-3
+        assert np.linalg.norm(np.asarray(d_sg[off : off + ln]) - dr) / np.linalg.norm(dr) < 2e-3
+
+
+def test_qsa_incremental_pooled_cache_bit_exact() -> None:
+    from coastline_mlx.qwen4.model import CoastlineQwen4Config, Qwen4Attention
+
+    cfg = CoastlineQwen4Config(hidden_size=128, indexer_budget=64, indexer_compress_ratio=4, indexer_head_dim=128)
+    attn = Qwen4Attention(cfg)
+    rng = np.random.default_rng(77)
+    attn.index_qk_weight = mx.array((0.05 * rng.standard_normal(((cfg.indexer_n_heads + 1) * 128, 128))).astype(np.float32)).astype(mx.bfloat16)
+    attn.idx_q_norm.load_raw_weight(mx.array((0.05 * rng.standard_normal(128)).astype(np.float32)))
+    attn.idx_k_norm.load_raw_weight(mx.array((0.05 * rng.standard_normal(128)).astype(np.float32)))
+
+    # Exercise unaligned prefill chunks + decode crossing capacity & indexer_budget (total 1100 > 256*4 = 1024)
+    total_len = 1100
+    h = mx.array(rng.standard_normal((1, total_len, 128)).astype(np.float32)).astype(mx.bfloat16)
+    ref_full = attn._compute_qsa_mask(h, offset=0, kv_len=total_len, idx_cache=None)
+    assert ref_full is not None
+
+    idx_cache: dict = {}
+    splits = [53, 509, 521, 5] + [1] * 12
+    assert sum(splits) == total_len
+    pos = 0
+    for step in splits:
+        cur = h[:, pos : pos + step, :]
+        m = attn._compute_qsa_mask(cur, offset=pos, kv_len=pos + step, idx_cache=idx_cache)
+        if pos + step > cfg.indexer_budget:
+            assert m is not None
+            # Compare against full-prefix stateless call at kv_len = pos + step
+            ref_cur = attn._compute_qsa_mask(h[:, : pos + step, :], offset=0, kv_len=pos + step, idx_cache=None)
+            assert ref_cur is not None
+            mx.eval(m, ref_cur)
+            assert np.array_equal(np.asarray(m), np.asarray(ref_cur[:, :, pos : pos + step, :]))
+        pos += step
+    assert idx_cache["n_pooled"] == total_len // 4
+    assert idx_cache["partial_keys"] is None
+
+
 
 
 
