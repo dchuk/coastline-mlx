@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from typing import Tuple
 
 import mlx.core as mx
@@ -460,12 +461,11 @@ inline void paired_block_300(
 # ==============================================================================
 
 
-@functools.lru_cache(maxsize=None)
+def _moe_9slot_source() -> str:
+    """Body of the 9-slot MoE kernel: six phases separated by grid barriers.
 
-
-def _get_megakernel_moe_9slot_80tg():
-    """80-TG x 256-thread (2 TGs/core x 8 KB TG SRAM = 16 KB/core -> 100% co-resident on M4 Max!)
-    1-launch persistent unified 9-slot MoE megakernel. Doubles occupancy vs 40x256!
+    The persistent kernel runs it as written. The split path cuts it at the barriers
+    into one launch per phase.
     """
     source = f"""
         const uint tg_id = threadgroup_position_in_grid.x;   // 0..79
@@ -768,25 +768,73 @@ def _get_megakernel_moe_9slot_80tg():
             }}
         }}
     """
+    return source
+
+
+_MOE_INPUT_NAMES = [
+    "x_in", "hyper_in", "inj_w",
+    "router_w", "shared_gate_w",
+    "signs_all",
+    "sh_gate_soa", "sh_gate_lut", "sh_gate_alpha",
+    "sh_up_soa",   "sh_up_lut",   "sh_up_alpha",
+    "sh_down_soa", "sh_down_lut", "sh_down_alpha",
+    "gate_soa", "gate_luts", "gate_alpha", "gate_cid",
+    "up_soa",   "up_luts",   "up_alpha",   "up_cid",
+    "down_soa", "down_luts", "down_alpha", "down_cid",
+    "scratch_buf",
+]
+
+
+@functools.lru_cache(maxsize=None)
+def _get_megakernel_moe_9slot_80tg():
+    """80-TG x 256-thread (2 TGs/core x 8 KB TG SRAM = 16 KB/core -> 100% co-resident on M4 Max!)
+    1-launch persistent unified 9-slot MoE megakernel. Doubles occupancy vs 40x256!
+    """
     return mx.fast.metal_kernel(
         name="qwen4_megakernel_moe_9slot_80tg_inj_noinit",
-        input_names=[
-            "x_in", "hyper_in", "inj_w",
-            "router_w", "shared_gate_w",
-            "signs_all",
-            "sh_gate_soa", "sh_gate_lut", "sh_gate_alpha",
-            "sh_up_soa",   "sh_up_lut",   "sh_up_alpha",
-            "sh_down_soa", "sh_down_lut", "sh_down_alpha",
-            "gate_soa", "gate_luts", "gate_alpha", "gate_cid",
-            "up_soa",   "up_luts",   "up_alpha",   "up_cid",
-            "down_soa", "down_luts", "down_alpha", "down_cid",
-            "scratch_buf",
-        ],
+        input_names=_MOE_INPUT_NAMES,
         output_names=["hyper_out"],
-        source=source,
+        source=_moe_9slot_source(),
         header=_MEGAKERNEL_HEADER,
         ensure_row_contiguous=True,
     )
+
+
+# Threadgroups each phase uses: router (66), top-8 (1), gate/up (72), SwiGLU (9), down (72), combine (1).
+_MOE_PHASE_TGS = (66, 1, 72, 9, 72, 1)
+_MOE_BAR_DECL = "device atomic_uint* bar = reinterpret_cast<device atomic_uint*>(sc_raw + 36864u);"
+_MOE_SENSE_DECL = "uint sense = atomic_load_explicit(&bar[1], memory_order_relaxed);"
+_MOE_GRID_BARRIER = "if (grid_barrier_ntg<80u>(tid, bar, sense)) return;"
+
+# Phases 0-4 emit this array and the next phase takes it as an input. It carries no data,
+# but the dependency makes MLX put a memory barrier between launches, so each phase sees
+# the previous phase's writes to the scratch buffer. 4096 words keeps it out of constant space.
+_MOE_DEP_SHAPE = (4096,)
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_9slot_phase_kernels() -> Tuple:
+    """Six kernels, one per phase of the 9-slot MoE kernel, with no grid barrier.
+
+    Every phase rebuilds its threadgroup memory from the scratch buffer, so the kernel
+    splits at its barriers without changing any math.
+    """
+    head, body = _moe_9slot_source().split(_MOE_SENSE_DECL, 1)
+    head = head.replace(_MOE_BAR_DECL, "")
+    phases = body.split(_MOE_GRID_BARRIER)
+    assert len(phases) == len(_MOE_PHASE_TGS), f"expected 6 MoE phases, found {len(phases)}"
+    kernels = []
+    for i, phase in enumerate(phases):
+        last = i == len(phases) - 1
+        kernels.append(mx.fast.metal_kernel(
+            name=f"qwen4_moe_9slot_phase{i}",
+            input_names=_MOE_INPUT_NAMES + ([] if i == 0 else ["dep_in"]),
+            output_names=["hyper_out"] if last else ["dep_out"],
+            source=head + phase,
+            header=_MEGAKERNEL_HEADER,
+            ensure_row_contiguous=True,
+        ))
+    return tuple(kernels)
 
 
 _PERSIST_MOE_BUFS: dict[int, mx.array] = {}
@@ -846,6 +894,83 @@ def megakernel_moe_9slot_80tg(
         output_dtypes=[mx.bfloat16],
     )[0]
     return hyper_out, sc_buf
+
+
+def moe_9slot_split(
+    x_in: mx.array,
+    hyper_in: mx.array,
+    inj_w: mx.array,
+    router_w: mx.array,
+    shared_gate_w: mx.array,
+    signs_h_right: mx.array,
+    signs_h_left: mx.array,
+    signs_i_left: mx.array,
+    signs_i_right: mx.array,
+    sh_gate_soa: mx.array, sh_gate_lut: mx.array, sh_gate_alpha: mx.array,
+    sh_up_soa: mx.array,   sh_up_lut: mx.array,   sh_up_alpha: mx.array,
+    sh_down_soa: mx.array, sh_down_lut: mx.array, sh_down_alpha: mx.array,
+    gate_soa: mx.array, gate_luts: mx.array, gate_alpha: mx.array, gate_cid: mx.array,
+    up_soa: mx.array,   up_luts: mx.array,   up_alpha: mx.array,   up_cid: mx.array,
+    down_soa: mx.array, down_luts: mx.array, down_alpha: mx.array, down_cid: mx.array,
+) -> Tuple[mx.array, mx.array]:
+    """Same computation as `megakernel_moe_9slot_80tg`, as six chained launches.
+
+    Launch boundaries replace the grid barriers, so no threadgroup waits on another and
+    the result does not depend on how many threadgroups the GPU runs at once.
+    """
+    key = (id(signs_h_right), id(signs_h_left), id(signs_i_left), id(signs_i_right))
+    signs_all = _MOE_SIGNS_CACHE.get(key)
+    if signs_all is None:
+        signs_all = mx.contiguous(mx.concatenate([signs_h_right, signs_h_left, signs_i_left, signs_i_right], axis=0))
+        mx.eval(signs_all)
+        _MOE_SIGNS_CACHE[key] = signs_all
+    lkey = id(gate_soa)
+    sc_buf = _PERSIST_MOE_BUFS.get(lkey)
+    if sc_buf is None:
+        sc_buf = mx.zeros((36868,), dtype=mx.float32)
+        mx.eval(sc_buf)
+        _PERSIST_MOE_BUFS[lkey] = sc_buf
+    inputs = [
+        x_in.reshape(2048).astype(mx.bfloat16),
+        hyper_in.reshape(8192).astype(mx.bfloat16),
+        inj_w.reshape(4).astype(mx.bfloat16),
+        router_w,
+        shared_gate_w.reshape(2048),
+        signs_all,
+        sh_gate_soa, sh_gate_lut, sh_gate_alpha,
+        sh_up_soa,   sh_up_lut,   sh_up_alpha,
+        sh_down_soa, sh_down_lut, sh_down_alpha,
+        gate_soa, gate_luts, gate_alpha, gate_cid,
+        up_soa,   up_luts,   up_alpha,   up_cid,
+        down_soa, down_luts, down_alpha, down_cid,
+        sc_buf,
+    ]
+    kernels = _get_moe_9slot_phase_kernels()
+    dep = None
+    for i, (k, n_tg) in enumerate(zip(kernels, _MOE_PHASE_TGS)):
+        last = i == len(kernels) - 1
+        dep = k(
+            inputs=inputs if dep is None else inputs + [dep],
+            grid=(n_tg * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1, 1, 8192)] if last else [_MOE_DEP_SHAPE],
+            output_dtypes=[mx.bfloat16] if last else [mx.uint32],
+        )[0]
+    return dep, sc_buf
+
+
+def moe_9slot(*args: mx.array) -> Tuple[mx.array, mx.array]:
+    """Run the fused 9-slot MoE with the kernel `COASTLINE_MOE_KERNEL` selects.
+
+    `persistent` (default) is the one-launch grid-barrier kernel. `split` runs one launch
+    per phase, for GPUs where the grid barrier stalls.
+    """
+    mode = os.environ.get("COASTLINE_MOE_KERNEL", "persistent")
+    if mode == "split":
+        return moe_9slot_split(*args)
+    if mode != "persistent":
+        raise ValueError(f"COASTLINE_MOE_KERNEL must be 'persistent' or 'split', got {mode!r}")
+    return megakernel_moe_9slot_80tg(*args)
 
 
 # ==============================================================================

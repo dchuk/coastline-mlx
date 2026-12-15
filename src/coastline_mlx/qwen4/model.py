@@ -67,7 +67,7 @@ from coastline_mlx.qwen4.basis import (
 from coastline_mlx.qwen4.megakernel import (
     fused_inv_basis2048_hc_inject,
     fused_ple_gate_conv_t1,
-    megakernel_moe_9slot_80tg,
+    moe_9slot,
 )
 from coastline_mlx.qwen4.decode import (
     embed_lookup_cquant_200_mlx,
@@ -1431,7 +1431,7 @@ class Qwen4DecoderLayer(nn.Module):
             and self.mlp.shared_gate is not None
             and self.mlp.shared_gate.soa is not None
         ):
-            hidden_states, _bar = megakernel_moe_9slot_80tg(
+            hidden_states, _bar = moe_9slot(
                 mixed, hyper_in, inj_w,
                 self.mlp.router_weight, self.mlp.shared_gate_weight,
                 self.mlp.basis_h_right.signs, self.mlp.basis_h_left.signs,

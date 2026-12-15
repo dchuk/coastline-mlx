@@ -41,6 +41,7 @@ from coastline_mlx.qwen4.megakernel import (
     fused_inv_basis2048_hc_inject,
     fused_ple_gate_conv_t1,
     megakernel_moe_9slot_80tg,
+    moe_9slot_split,
 )
 from coastline_mlx.qwen4.model import resolve_engram_mode
 
@@ -155,7 +156,12 @@ def test_qwen4_fused_hc_and_swiglu_kernels() -> None:
     assert np.isfinite(np.asarray(injected.astype(mx.float32))).all()
 
 
-def test_qwen4_megakernel_moe_9slot_80tg_parity() -> None:
+@pytest.mark.parametrize(
+    "moe_fn",
+    [megakernel_moe_9slot_80tg, moe_9slot_split],
+    ids=["persistent", "split"],
+)
+def test_qwen4_megakernel_moe_9slot_80tg_parity(moe_fn) -> None:
     rng = np.random.default_rng(42)
     H, I, E, C = 2048, 512, 16, 2
     x = mx.array(rng.standard_normal((1, 1, H)).astype(np.float32)).astype(mx.bfloat16)
@@ -196,7 +202,7 @@ def test_qwen4_megakernel_moe_9slot_80tg_parity() -> None:
     mu = _mk_moe(I, H, 2.0)
     md = _mk_moe(H, I, 3.0)
 
-    got, _bar = megakernel_moe_9slot_80tg(
+    got, _bar = moe_fn(
         x, hyper_in, inj_w,
         router_256, sh_gate_w,
         bh_r.signs, bh_l.signs, bi_l.signs, bi_r.signs,
@@ -221,7 +227,7 @@ def test_qwen4_megakernel_moe_9slot_80tg_parity() -> None:
     ref = fused_inv_basis2048_hc_inject(comb_rot.reshape(1, 1, H), bh_l.signs, hyper_in, inj_w)
     mx.eval(got, ref)
     diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
-    assert diff < 0.05, f"megakernel_moe_9slot_80tg max diff {diff}"
+    assert diff < 0.05, f"{moe_fn.__name__} max diff {diff}"
 
 
 def test_arch_detection_and_engram_mode_auto(tmp_path: Path) -> None:
