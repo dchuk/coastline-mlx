@@ -102,7 +102,7 @@ def _find_inkling2_speculator_path(
     if override is not None:
         p = Path(override).expanduser()
         if p.exists():
-            return p.resolve()
+            return p
         return resolve_model_dir(override)
     cands = [
         f for f in sorted(model_dir.glob("*.safetensors"))

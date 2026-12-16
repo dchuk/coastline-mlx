@@ -8,13 +8,14 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from coastline_mlx.hub import detect_model_arch
+from coastline_mlx.hub import _find_inkling2_speculator_path, detect_model_arch
 from coastline_mlx.inkling2 import (
     BYTES_PER_BLOCK,
     CANONICAL_RATES,
     aosoa_moe_gate_up_b1,
     aosoa_moe_gate_up_dedup_smallb,
     aosoa_u4_dense_gemv,
+    load_coastline_inkling2_drafter,
     repack_dense_300_u4,
     repack_moe_arena_aosoa32,
     var_tg8k_dense_gemv,
@@ -618,3 +619,37 @@ def test_g13_snapshot_limit_negative_cooldown_and_strict_flag_parser(monkeypatch
     monkeypatch.setenv("COASTLINE_INKLING_TEST_FLAG", "maybe")
     with pytest.raises(ValueError, match="Invalid"):
         resolve_g13_bool_flag("COASTLINE_INKLING_TEST_FLAG")
+
+
+def test_load_drafter_hf_symlink_to_extensionless_blob(tmp_path: Path):
+    """Verify 4-bit drafter loads cleanly from HF cache symlinks pointing to extensionless blobs."""
+    wq, sc, bi = mx.quantize(mx.zeros((768, 5120), dtype=mx.bfloat16), group_size=64, bits=4, mode="affine")
+    weights = {
+        "fuse_weight": mx.zeros((4, 4), dtype=mx.float32),
+        "mask_embed": mx.zeros((2304,), dtype=mx.bfloat16),
+        "norm.weight": mx.ones((2304,), dtype=mx.bfloat16),
+        "markov_head.rnn_proj.weight.weight_q": wq,
+        "markov_head.rnn_proj.weight.scales": sc,
+        "markov_head.rnn_proj.weight.biases": bi,
+        "markov_head.rnn_proj.bias": mx.zeros((5120,), dtype=mx.float32),
+    }
+    blobs = tmp_path / "blobs"
+    snap = tmp_path / "snapshots" / "rev1"
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+
+    blob_file = blobs / "bc3a34a4087d065db434bd1394bf113bcf661762e42e992eb519c1b14bd066f1"
+    tmp_st = blobs / "tmp_spec.safetensors"
+    mx.save_safetensors(str(tmp_st), weights)
+    tmp_st.rename(blob_file)
+
+    symlink_file = snap / "coastline_inkling2_mini_speculator_4bit.safetensors"
+    symlink_file.symlink_to(blob_file)
+
+    found = _find_inkling2_speculator_path(snap)
+    assert found == symlink_file
+    drafter = load_coastline_inkling2_drafter(found, verbose=False)
+    assert drafter.fuse_alpha.shape == (4, 4)
+    # Resolved extensionless blob path directly must also succeed via explicit format="safetensors"
+    drafter_blob = load_coastline_inkling2_drafter(blob_file, verbose=False)
+    assert drafter_blob.fuse_alpha.shape == (4, 4)
