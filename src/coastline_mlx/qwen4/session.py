@@ -836,13 +836,21 @@ class HotSessionPool:
             if self._disk_cache is not None and acquired.cache is not None:
                 self._disk_cache.save_async(slot.tokens, acquired.cache)
                 if extra_checkpoints:
+                    # Persist extra checkpoints to SSD in ascending offset order so the earliest
+                    # (system+tools) checkpoint always gets write-queue priority even when
+                    # `max_checkpoints` prunes intermediate periodic checkpoints from RAM.
+                    disk_snaps: Dict[int, Qwen4CacheSnapshot] = {}
                     for cp_snap, _cp_ring in extra_checkpoints:
-                        if cp_snap is not None and 0 < int(cp_snap.offset) < len(slot.tokens):
-                            self._disk_cache.save_async(
-                                slot.tokens[: int(cp_snap.offset)],
-                                acquired.cache,
-                                snapshot=cp_snap,
-                            )
+                        if cp_snap is not None:
+                            off = int(cp_snap.offset)
+                            if 0 < off < len(slot.tokens):
+                                disk_snaps[off] = cp_snap
+                    for off in sorted(disk_snaps):
+                        self._disk_cache.save_async(
+                            slot.tokens[:off],
+                            acquired.cache,
+                            snapshot=disk_snaps[off],
+                        )
             slot.in_use = False
             self._touch_slot_locked(slot)
 

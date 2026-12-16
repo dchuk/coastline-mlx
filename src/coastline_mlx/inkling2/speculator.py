@@ -15,6 +15,7 @@ Features:
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -114,8 +115,20 @@ class Inkling2SpecStats:
 
 
 # ---------------------------------------------------------------------------
-# Draft KV Cache (Layers 0, 2 sliding-1024; Layer 1 full)
+# Draft KV Cache (Layers 0, 2 sliding-1024; Layer 1 bounded sliding-4096)
 # ---------------------------------------------------------------------------
+
+
+def _resolve_dspark_global_window(default: int = 4096) -> Optional[int]:
+    """Resolve DSpark Layer-1 sliding window from `COASTLINE_DSPARK_GLOBAL_WINDOW` (default 4096)."""
+    raw = os.environ.get("COASTLINE_DSPARK_GLOBAL_WINDOW")
+    if raw is None or not raw.strip():
+        return int(default)
+    val = raw.strip().lower()
+    if val in ("none", "inf", "unbounded", "0"):
+        return None
+    parsed = int(val)
+    return None if parsed <= 0 else parsed
 
 
 class _DraftKVCache:
@@ -127,6 +140,7 @@ class _DraftKVCache:
         self.head_dim = head_dim
         self.offset = 0
         self.buf_len = 0
+        self._epoch = 0
         self.k: Optional[mx.array] = None
         self.v: Optional[mx.array] = None
 
@@ -143,12 +157,15 @@ class _DraftKVCache:
                 self.v = mx.zeros((1, self.n_kv, cap, self.head_dim), dtype=v_new.dtype)
                 self.buf_len = 0
             if t >= w:
+                if self.buf_len > 0:
+                    self._epoch += 1
                 self.k[:, :, :w, :] = k_new[:, :, -w:, :]
                 self.v[:, :, :w, :] = v_new[:, :, -w:, :]
                 self.buf_len = w
                 self.offset += t
                 return self.k[:, :, :w, :], self.v[:, :, :w, :]
             if self.buf_len + t > cap:
+                self._epoch += 1
                 keep = min(self.buf_len, w)
                 self.k[:, :, :keep, :] = self.k[:, :, self.buf_len - keep : self.buf_len, :]
                 self.v[:, :, :keep, :] = self.v[:, :, self.buf_len - keep : self.buf_len, :]
@@ -199,13 +216,20 @@ class _DraftKVCache:
         self.v = None
         self.buf_len = 0
         self.offset += skip
+        self._epoch += 1
 
 
 @dataclass
 class Inkling2DraftCacheSnapshot:
-    """Zero-COW O(1) snapshot of `Inkling2DraftCacheHandle` for HotSessionPool."""
+    """True zero-COW O(1) snapshot of `Inkling2DraftCacheHandle` for HotSessionPool.
 
-    layers: List[Tuple[int, int, Optional[mx.array], Optional[mx.array]]]
+    Stores ONLY per-layer `(offset, buf_len, epoch)` integers and `last_tap` (`[4, 1, 2304]`,
+    ~18.4 KB). NEVER retains references to mutable `_DraftKVCache.k`/`.v` buffers so subsequent
+    draft appends trigger 0 B Copy-on-Write duplication (max live draft KV across all 3 bounded
+    sliding-window layers 1024/4096/1024 is fixed at <= 50.3 MB regardless of context length).
+    """
+
+    layers: List[Tuple[int, int, int]]
     last_tap: Optional[mx.array]
 
 
@@ -229,17 +253,62 @@ class Inkling2DraftCacheHandle:
         self.last_tap = None
 
     def snapshot(self) -> Inkling2DraftCacheSnapshot:
+        """Capture an O(1) zero-COW snapshot without cloning or pinning K/V buffers."""
+        last_tap_copy = mx.contiguous(self.last_tap) if self.last_tap is not None else None
         return Inkling2DraftCacheSnapshot(
-            layers=[(int(c.offset), int(c.buf_len), c.k, c.v) for c in self.layers],
-            last_tap=self.last_tap,
+            layers=[
+                (int(c.offset), int(getattr(c, "buf_len", 0)), int(getattr(c, "_epoch", 0)))
+                for c in self.layers
+            ],
+            last_tap=last_tap_copy,
         )
 
     def rewind(self, snap: Inkling2DraftCacheSnapshot) -> None:
-        for c, (off, blen, k, v) in zip(self.layers, snap.layers):
-            c.offset = int(off)
-            c.buf_len = int(blen)
-            c.k = k
-            c.v = v
+        """Rewind in O(1): restores exact K/V prefix if uncompacted, or safely resets with exact RoPE offset."""
+        for c, (off, blen, epoch) in zip(self.layers, snap.layers):
+            snap_off = int(off)
+            snap_blen = int(blen)
+            snap_epoch = int(epoch)
+            cur_epoch = int(getattr(c, "_epoch", 0))
+            win = getattr(c, "window", None)
+            if win is None:
+                if (
+                    cur_epoch == snap_epoch
+                    and c.k is not None
+                    and c.v is not None
+                    and 0 <= snap_off <= int(c.offset)
+                    and snap_off <= int(c.k.shape[2])
+                ):
+                    c.offset = snap_off
+                    if hasattr(c, "buf_len"):
+                        c.buf_len = snap_blen
+                else:
+                    c.k = None
+                    c.v = None
+                    if hasattr(c, "buf_len"):
+                        c.buf_len = 0
+                    c.offset = snap_off
+                    if hasattr(c, "_epoch"):
+                        c._epoch = cur_epoch + 1
+            else:
+                cur_blen = int(getattr(c, "buf_len", 0))
+                if (
+                    cur_epoch == snap_epoch
+                    and c.k is not None
+                    and c.v is not None
+                    and 0 <= snap_blen <= cur_blen
+                    and snap_blen <= int(c.k.shape[2])
+                    and 0 <= snap_off <= int(c.offset)
+                ):
+                    c.offset = snap_off
+                    c.buf_len = snap_blen
+                else:
+                    c.k = None
+                    c.v = None
+                    c.buf_len = 0
+                    c.offset = snap_off
+                    if hasattr(c, "_epoch"):
+                        c._epoch = cur_epoch + 1
         self.last_tap = snap.last_tap
 
     def materialize(self) -> None:
@@ -267,6 +336,7 @@ class CoastlineInkling2Drafter:
     N_LAYERS = 3
     LOCAL_LAYERS = (0, 2)
     WINDOW = 1024
+    GLOBAL_WINDOW = 4096
     HEADS = 24
     KV_HEADS = 8
     HEAD_DIM = 128
@@ -335,8 +405,9 @@ class CoastlineInkling2Drafter:
         return self
 
     def make_cache(self) -> List[_DraftKVCache]:
+        global_window = _resolve_dspark_global_window(self.GLOBAL_WINDOW)
         return [
-            _DraftKVCache(self.WINDOW if i in self.LOCAL_LAYERS else None)
+            _DraftKVCache(self.WINDOW if i in self.LOCAL_LAYERS else global_window)
             for i in range(self.N_LAYERS)
         ]
 
@@ -402,7 +473,7 @@ class CoastlineInkling2Drafter:
             )
             kc = mx.fast.rms_norm(kc, self.w[f"{p}.self_attn.k_norm_ctx.weight"], 1e-6)
             c_i.update_and_fetch(self.rope(kc, offset=off), vc)
-        return context_taps[:, -1:, :]
+        return mx.contiguous(context_taps[:, -1:, :])
 
     def draft_round(
         self,
@@ -871,6 +942,7 @@ def speculative_stream_generate_inkling2(
     cur_pos = eff_prefix
     logits = None
     taps = None
+    streamed_last = False
     for idx_seg, seg_end in enumerate(seg_ends):
         is_last = idx_seg == len(seg_ends) - 1
         seg_base = cur_pos - eff_prefix
@@ -879,20 +951,39 @@ def speculative_stream_generate_inkling2(
             if prefill_progress_cb is not None
             else None
         )
+        seg_streamed = False
+
+        def _on_chunk_taps(chunk_taps: mx.array) -> None:
+            nonlocal seg_streamed
+            seg_streamed = True
+            _flush_pending_taps(chunk_taps)
+
         chunk = pids[cur_pos:seg_end].reshape(1, -1)
         if is_last:
             logits, seg_taps = model(
-                chunk, cache=cache, last_only=True, capture_taps=True, prefill_progress_cb=seg_cb
+                chunk,
+                cache=cache,
+                last_only=True,
+                capture_taps=True,
+                prefill_progress_cb=seg_cb,
+                tap_cb=_on_chunk_taps,
             )
             taps = seg_taps
+            streamed_last = seg_streamed
         else:
             h_seg, seg_taps = model.forward_hidden(
-                chunk, cache=cache, capture_taps=True, last_only=True, prefill_progress_cb=seg_cb
+                chunk,
+                cache=cache,
+                capture_taps=True,
+                last_only=True,
+                prefill_progress_cb=seg_cb,
+                tap_cb=_on_chunk_taps,
             )
             from coastline_mlx.qwen4.session import snapshot_qwen4_cache
 
             mx.eval(h_seg, seg_taps, *cache.state)
-            _flush_pending_taps(seg_taps)
+            if not seg_streamed:
+                _flush_pending_taps(seg_taps)
             cp_snap = snapshot_qwen4_cache(cache)
             cp_ring = draft_handle.snapshot()
             extra_checkpoints.append((cp_snap, cp_ring))
@@ -905,12 +996,14 @@ def speculative_stream_generate_inkling2(
     mx.synchronize()
     _report_progress(total_uncached)
 
-    pending_taps: Optional[mx.array] = taps  # [4, T_ctx, 2304]
-    draft_handle.last_tap = taps[:, -1:, :]
+    pending_taps: Optional[mx.array] = None if streamed_last else taps  # [4, T_ctx, 2304]
+    if not streamed_last or draft_handle.last_tap is None:
+        draft_handle.last_tap = mx.contiguous(taps[:, -1:, :])
     if cache_state_out is not None:
         from coastline_mlx.qwen4.session import snapshot_qwen4_cache
 
-        pending_taps = _flush_pending_taps(pending_taps)
+        if pending_taps is not None:
+            pending_taps = _flush_pending_taps(pending_taps)
         post_prefill_snap = snapshot_qwen4_cache(cache)
         post_prefill_ring_snap = draft_handle.snapshot()
 
@@ -947,7 +1040,7 @@ def speculative_stream_generate_inkling2(
 
     def _append_taps(new_taps: mx.array) -> None:
         nonlocal pending_taps
-        draft_handle.last_tap = new_taps[:, -1:, :]
+        draft_handle.last_tap = mx.contiguous(new_taps[:, -1:, :])
         if pending_taps is None:
             pending_taps = new_taps
         else:

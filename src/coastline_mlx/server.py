@@ -104,6 +104,38 @@ def _get_peak_memory_gb() -> float:
     return float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
 
 
+def _resolve_max_cache_gb(
+    max_cache_gb: Optional[float],
+    *,
+    is_inkling2: bool = False,
+) -> Optional[float]:
+    """Resolve MLX Metal buffer cache limit (GB) from explicit arg, env, or Inkling default (2.0 GB)."""
+    if max_cache_gb is not None:
+        val = float(max_cache_gb)
+        return val if val > 0.0 else None
+    raw = os.environ.get("COASTLINE_MAX_CACHE_GB")
+    if raw is not None and raw.strip():
+        norm = raw.strip().lower()
+        if norm in ("none", "off", "0", "unlimited"):
+            return None
+        val = float(norm)
+        return val if val > 0.0 else None
+    if is_inkling2:
+        return 2.0
+    return None
+
+
+def _apply_mlx_cache_limit(max_cache_gb: Optional[float]) -> Optional[int]:
+    """Apply `mx.set_cache_limit` when supported and requested; returns bytes or None."""
+    if max_cache_gb is None or float(max_cache_gb) <= 0.0:
+        return None
+    if not hasattr(mx, "set_cache_limit"):
+        return None
+    limit_bytes = int(float(max_cache_gb) * (1024**3))
+    mx.set_cache_limit(limit_bytes)
+    return limit_bytes
+
+
 def _materialize_all_arrays(root: Any) -> None:
     """Recursively evaluate every `mx.array` attached to `root` on the current thread.
 
@@ -294,6 +326,7 @@ class CoastlineEngine:
     is_dflash: bool = False
     is_dspark: bool = False
     enable_rad1: bool = True
+    max_cache_gb: Optional[float] = None
     _session_index: Optional[CrossRequestSessionIndex] = None
     _disk_cache: Optional[WarmDiskCache] = None
     _session_pool: Optional[HotSessionPool] = None
@@ -316,9 +349,10 @@ class CoastlineEngine:
         default_max_tokens: int = 512,
         session_cache: bool = True,
         session_max_slots: int = 2,
-        session_max_checkpoints: int = 6,
+        session_max_checkpoints: Optional[int] = None,
         disk_cache_dir: Optional[str] = None,
         max_disk_gb: float = 4.0,
+        max_cache_gb: Optional[float] = None,
         enable_rad1: bool = True,
         _executor: Optional[ThreadPoolExecutor] = None,
     ) -> None:
@@ -364,6 +398,10 @@ class CoastlineEngine:
         else:
             self._executor = _executor
 
+        eff_max_cache_gb = _resolve_max_cache_gb(max_cache_gb, is_inkling2=self.is_inkling2)
+        self.max_cache_gb = eff_max_cache_gb
+        _apply_mlx_cache_limit(eff_max_cache_gb)
+
         self._session_index: Optional[CrossRequestSessionIndex] = (
             CrossRequestSessionIndex() if self.enable_rad1 else None
         )
@@ -376,10 +414,17 @@ class CoastlineEngine:
                 fingerprint=fp,
                 max_disk_bytes=int(max(0.1, float(max_disk_gb)) * (1024**3)),
             )
+        # Inkling-2-Mini local-ring checkpoints hold ~168 MB via COW; default to 2 in RAM
+        # (earliest system+tools root + latest post-prefill) while SSD holds older checkpoints.
+        eff_max_checkpoints = (
+            (2 if self.is_inkling2 else 6)
+            if session_max_checkpoints is None
+            else max(0, int(session_max_checkpoints))
+        )
         self._session_pool: Optional[HotSessionPool] = (
             HotSessionPool(
                 max_slots=max(1, int(session_max_slots)),
-                max_checkpoints=max(2, int(session_max_checkpoints)),
+                max_checkpoints=eff_max_checkpoints,
                 disk_cache=self._disk_cache,
             )
             if (session_cache and supports_session)

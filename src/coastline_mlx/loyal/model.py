@@ -696,6 +696,7 @@ class LoyalQwen38Model(nn.Module):
         self._ssm_idx = next(
             (i for i, lyr in enumerate(self.layers) if lyr.is_linear), 0
         )
+        self._eval_stride = 4 if _host_memory_gib() >= 24.0 else 2
 
     def make_cache(self, *, kv_quant: Optional[str] = None) -> List[Any]:
         """Build 64-layer hybrid cache (`48 x CoastlineGDNCache + 16 x KVCache/TQ4KVCache`)."""
@@ -757,9 +758,10 @@ class LoyalQwen38Model(nn.Module):
                         eps=self.config.rms_norm_eps, return_norm=False, pack_b=pack_b,
                     )
                     precomputed = (n_rot, n_xs, None)
-                # Evaluate every 2 layers only during long prefill (L > 72 uses transient FP16
-                # dequant buffers; L <= 72 uses zero-DRAM-bloat fused MMA so zero mid-trunk syncs needed!)
-                if seq_len > 72 and ((idx + 1) & 1) == 0:
+                # Evaluate every `_eval_stride` layers (4 on >=24 GiB Macs, 2 on <=18 GiB Macs) only
+                # during long prefill (L > 72 uses transient FP16 dequant buffers; L <= 72 uses
+                # zero-DRAM-bloat fused MMA so zero mid-trunk syncs needed!)
+                if seq_len > 72 and ((idx + 1) % self._eval_stride) == 0:
                     mx.eval(h, precomputed[0], precomputed[1])
             else:
                 h = layer(

@@ -97,6 +97,41 @@ def _phys_mem_gib() -> float:
         return 16.0
 
 
+def resolve_inkling_kv_quant(kv_quant: str = "auto") -> str:
+    """Resolve Inkling-2-Mini global KV format: `'fp16'` or `'tq4'` (3.765x compression on 8 global visits)."""
+    mode = str(kv_quant or "auto").strip().lower()
+    if mode == "auto":
+        env_raw = os.environ.get("COASTLINE_INKLING_KV_QUANT", "").strip().lower()
+        if env_raw in ("tq4", "fp16", "bf16"):
+            mode = env_raw
+        else:
+            return "tq4" if _phys_mem_gib() < 20.0 else "fp16"
+    if mode == "tq4":
+        return "tq4"
+    if mode in ("fp16", "bf16"):
+        return "fp16"
+    raise ValueError(
+        f"Unsupported Inkling kv_quant={kv_quant!r}; expected 'auto', 'fp16', 'bf16', or 'tq4'"
+    )
+
+
+def _active_mem_gb() -> float:
+    return float(mx.get_active_memory()) / 1e9 if hasattr(mx, "get_active_memory") else 0.0
+
+
+def _resolve_inkling_max_ram_gb(max_ram_gb: Optional[float] = None) -> float:
+    """Resolve Inkling-2-Mini active RAM ceiling (GB) from explicit arg, env, or physical RAM."""
+    if max_ram_gb is not None:
+        return max(4.0, float(max_ram_gb))
+    raw = os.environ.get("COASTLINE_INKLING_MAX_RAM_GB")
+    if raw is not None and raw.strip():
+        return max(4.0, float(raw.strip()))
+    phys = _phys_mem_gib()
+    if phys >= 20.0:
+        return min(phys * 0.45, 14.0)
+    return 10.0
+
+
 @dataclass
 class CoastlineInkling2Config:
     hidden_size: int = 2304
@@ -200,7 +235,7 @@ class CoastlineInkling2Config:
 class VisitKVCache:
     """Per-visit KV cache: fixed `[1024, 8, 128]` FP16 ring (local) or dynamic `[cap, 8, 128]` FP16 (global)."""
 
-    STEP = 256
+    STEP = 512
 
     def __init__(self, is_ring: bool, window: int = 1024, n_kv: int = 8, head_dim: int = 128):
         self.is_ring = bool(is_ring)
@@ -254,9 +289,13 @@ class VisitKVCache:
         cap = int(self.k.shape[0])
         if need > cap:
             new_cap = ((need + self.STEP - 1) // self.STEP) * self.STEP
-            pad = new_cap - cap
-            self.k = mx.concatenate([self.k, mx.zeros((pad, self.n_kv, self.head_dim), dtype=mx.float16)], axis=0)
-            self.v = mx.concatenate([self.v, mx.zeros((pad, self.n_kv, self.head_dim), dtype=mx.float16)], axis=0)
+            if self.offset == 0:
+                self.k = mx.zeros((new_cap, self.n_kv, self.head_dim), dtype=mx.float16)
+                self.v = mx.zeros((new_cap, self.n_kv, self.head_dim), dtype=mx.float16)
+            else:
+                pad = new_cap - cap
+                self.k = mx.concatenate([self.k, mx.zeros((pad, self.n_kv, self.head_dim), dtype=mx.float16)], axis=0)
+                self.v = mx.concatenate([self.v, mx.zeros((pad, self.n_kv, self.head_dim), dtype=mx.float16)], axis=0)
         self.k[self.offset : need] = k16
         self.v[self.offset : need] = v16
         self.offset = need
@@ -279,18 +318,42 @@ class VisitKVCache:
 
 
 class CoastlineInkling2Cache:
-    """Complete 48-visit state container (40 local ring KV + 8 global KV + 48x4 short-conv states)."""
+    """Complete 48-visit state container (40 local ring KV + 8 global KV [FP16 or TQ4] + 48x4 short-conv states)."""
 
-    def __init__(self, cfg: CoastlineInkling2Config):
+    def __init__(self, cfg: CoastlineInkling2Config, *, kv_quant: str = "fp16"):
         self.cfg = cfg
+        self.kv_quant = resolve_inkling_kv_quant(kv_quant)
         self.schedule = cfg.visit_schedule()
-        self.kv: List[VisitKVCache] = []
+        self.kv: List[Any] = []
         self.k_conv: List[mx.array] = []
         self.v_conv: List[mx.array] = []
         self.attn_conv: List[mx.array] = []
         self.mlp_conv: List[mx.array] = []
+        tq4_cls = None
+        if self.kv_quant == "tq4":
+            from coastline_mlx.inkling2.kv_tq4 import TQ4VisitKVCache
+
+            tq4_cls = TQ4VisitKVCache
         for _, lid, _ in self.schedule:
-            self.kv.append(VisitKVCache(is_ring=cfg.is_sliding(lid), window=cfg.sliding_window_size))
+            is_ring = cfg.is_sliding(lid)
+            if (not is_ring) and tq4_cls is not None:
+                self.kv.append(
+                    tq4_cls(
+                        is_ring=False,
+                        window=0,
+                        n_kv=cfg.num_key_value_heads,
+                        head_dim=cfg.head_dim,
+                    )
+                )
+            else:
+                self.kv.append(
+                    VisitKVCache(
+                        is_ring=is_ring,
+                        window=cfg.sliding_window_size,
+                        n_kv=cfg.num_key_value_heads,
+                        head_dim=cfg.head_dim,
+                    )
+                )
             self.k_conv.append(mx.zeros((3, cfg.num_key_value_heads * cfg.head_dim), dtype=mx.float32))
             self.v_conv.append(mx.zeros((3, cfg.num_key_value_heads * cfg.head_dim), dtype=mx.float32))
             self.attn_conv.append(mx.zeros((3, cfg.hidden_size), dtype=mx.float32))
@@ -305,8 +368,11 @@ class CoastlineInkling2Cache:
     def state(self) -> List[mx.array]:
         arrs: List[mx.array] = []
         for kv in self.kv:
-            arrs.append(kv.k)
-            arrs.append(kv.v)
+            if hasattr(kv, "state"):
+                arrs.extend(kv.state)
+            else:
+                arrs.append(kv.k)
+                arrs.append(kv.v)
         arrs.extend(self.k_conv)
         arrs.extend(self.v_conv)
         arrs.extend(self.attn_conv)
@@ -737,9 +803,11 @@ class CoastlineInkling2Layer:
         pass_id: int,
         *,
         persistent_80tg: bool = False,
+        low_mem: Optional[bool] = None,
     ) -> Tuple[mx.array, mx.array]:
         """Run MoE up to `(dn_rot [T, 8, 2304], rw [T, 8])`."""
         t = int(m_raw.shape[0])
+        use_low_mem = self._low_mem_prefill if low_mem is None else bool(low_mem)
 
         if t == 1:
             idx, rw = fused_router_32tg_topk8_dedup(m_raw, self.router_w, self.router_b, build_dedup=False)
@@ -792,7 +860,7 @@ class CoastlineInkling2Layer:
                 xs, wg.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
             )[:, 0, :].astype(mx.float32)
             del wg
-            if self._low_mem_prefill:
+            if use_low_mem:
                 mx.eval(gc)
             wu = self.moe_up.unpack_selected(all_e, pass_id)
             uc = mx.gather_mm(
@@ -801,7 +869,7 @@ class CoastlineInkling2Layer:
             del wu
             mid = fused_inv1152_swiglu_fwd1152(gc, uc, self.moe_mid_signs).astype(mx.float16)[:, None, :]
             del gc, uc
-            if self._low_mem_prefill:
+            if use_low_mem:
                 mx.eval(mid)
             wd = self.moe_down.unpack_selected(all_e, pass_id)
             dc = mx.gather_mm(
@@ -855,9 +923,9 @@ class CoastlineInkling2Layer:
         tok_mx = order_mx // 8
         xs = m_mix.astype(mx.float16)[tok_mx][:, None, :]  # [T*8, 1, 2304]
 
-        # Chunk active experts: <=12 (~64 MB) on G13 avoids >170 MB Metal heap stalls on T=512
+        # Chunk active experts: <=12 (~64 MB) on G13 / low-mem avoids >170 MB Metal heap stalls on T=512
         # and keeps unpacked tiles closer to SLC; stock uses 32.
-        chunk_u = 12 if g13_prefill else 32
+        chunk_u = 12 if (g13_prefill or use_low_mem) else 32
         dn_parts: List[mx.array] = []
 
         for u0 in range(0, n_u, chunk_u):
@@ -878,6 +946,8 @@ class CoastlineInkling2Layer:
             wd = self.moe_down.unpack_selected(e_chunk, pass_id)
             dc = mx.gather_mm(mid_c, wd.swapaxes(-1, -2), rhs_indices=local_rhs, sorted_indices=True)[:, 0, :].astype(mx.float32)
             del wd, mid_c
+            if use_low_mem:
+                mx.eval(dc)
             dn_parts.append(dc)
 
         dn_sorted = mx.concatenate(dn_parts, axis=0) if len(dn_parts) > 1 else dn_parts[0]
@@ -898,6 +968,7 @@ class CoastlineInkling2Layer:
         meta_global: Optional[mx.array] = None,
         u12_t: Optional[mx.array] = None,
         u36_t: Optional[mx.array] = None,
+        low_mem: Optional[bool] = None,
     ) -> mx.array:
         cfg = self.cfg
         t = int(hidden.shape[0])
@@ -1060,11 +1131,17 @@ class CoastlineInkling2Layer:
                 attn_gated = mx.concatenate(attn_rows, axis=0)
             else:
                 n_valid, oldest, q_abs, k_abs = kv_cache.append(k_h, v_h)
-                attn_gated = gqa_online_decode_rel(
-                    q_h, kv_cache.k, kv_cache.v, r_raw, self.rel_scale, self.rel_proj_t, sinks, g_lin,
-                    is_ring=kv_cache.is_ring, n_valid=n_valid, oldest=oldest,
-                    q_start_abs=q_abs, k_start_abs=k_abs, meta_mx=_meta_use,
-                )
+                if hasattr(kv_cache, "decode_attention"):
+                    attn_gated = kv_cache.decode_attention(
+                        q_h, r_raw, self.rel_scale, self.rel_proj_t, sinks, g_lin,
+                        q_start_abs=q_abs, meta_mx=_meta_use,
+                    )
+                else:
+                    attn_gated = gqa_online_decode_rel(
+                        q_h, kv_cache.k, kv_cache.v, r_raw, self.rel_scale, self.rel_proj_t, sinks, g_lin,
+                        is_ring=kv_cache.is_ring, n_valid=n_valid, oldest=oldest,
+                        q_start_abs=q_abs, k_start_abs=k_abs, meta_mx=_meta_use,
+                    )
             o_in = orthogonal_mix_3072(attn_gated, self.o_in_signs, inverse=False, out_dtype=mx.float32)
             o_rot = self.o_proj(o_in)
             local_blocks = [*blocks, block_residual] if self.is_block_boundary else blocks
@@ -1122,24 +1199,48 @@ class CoastlineInkling2Layer:
                 r_h = _log_scale(r_h, pos, cfg.log_scaling_alpha, cfg.log_scaling_n_floor)
             rel_logits = (r_h.astype(mx.float32) @ self.rel_proj_t.T)
 
-            if kv_cache.offset > 0:
-                k_prev, v_prev = kv_cache.fetch_chronological()
-                k_all = mx.concatenate([k_prev, k_h], axis=0)
-                v_all = mx.concatenate([v_prev, v_h], axis=0)
-                k_abs = q_start_abs - int(k_prev.shape[0])
+            if not kv_cache.is_ring:
+                # Global visit: append first so FP16 uses zero-copy slices `kv_cache.k[:offset]`
+                # and TQ4 runs tiled Hadamard FlashAttention directly on packed 4-bit buffers.
+                kv_cache.append(k_h, v_h)
+                if hasattr(kv_cache, "prefill_attention"):
+                    attn_raw = kv_cache.prefill_attention(
+                        q_h, rel_logits, sinks, q_start_abs=q_start_abs, rel_extent=cfg.rel_extent,
+                    )
+                else:
+                    k_all, v_all = kv_cache.fetch_chronological()
+                    k_abs = 0
+                    if resolve_inkling_opt_flag("COASTLINE_INKLING_G13_PREFILL"):
+                        attn_raw = flash_prefill_gqa_rel_sink(
+                            q_h, k_all, v_all, rel_logits, sinks,
+                            q_start_abs, k_abs, self.is_sliding, cfg.sliding_window_size, cfg.rel_extent,
+                        )
+                    else:
+                        attn_raw = _prefill_sdpa_with_rel_and_sink(
+                            q_h, k_all, v_all, rel_logits, sinks,
+                            q_start_abs, k_abs, self.is_sliding, cfg.sliding_window_size, cfg.rel_extent,
+                        )
             else:
-                k_all, v_all, k_abs = k_h, v_h, q_start_abs
-            if resolve_inkling_opt_flag("COASTLINE_INKLING_G13_PREFILL"):
-                attn_raw = flash_prefill_gqa_rel_sink(
-                    q_h, k_all, v_all, rel_logits, sinks,
-                    q_start_abs, k_abs, self.is_sliding, cfg.sliding_window_size, cfg.rel_extent,
-                )
-            else:
-                attn_raw = _prefill_sdpa_with_rel_and_sink(
-                    q_h, k_all, v_all, rel_logits, sinks,
-                    q_start_abs, k_abs, self.is_sliding, cfg.sliding_window_size, cfg.rel_extent,
-                )
-            kv_cache.append(k_h, v_h)
+                # Local sliding-window ring: read pre-eviction keys BEFORE append so early tokens
+                # in the chunk can still attend to ring slots later tokens will overwrite.
+                if kv_cache.offset > 0:
+                    k_prev, v_prev = kv_cache.fetch_chronological()
+                    k_all = mx.concatenate([k_prev, k_h.astype(mx.float16)], axis=0)
+                    v_all = mx.concatenate([v_prev, v_h.astype(mx.float16)], axis=0)
+                    k_abs = q_start_abs - int(k_prev.shape[0])
+                else:
+                    k_all, v_all, k_abs = k_h.astype(mx.float16), v_h.astype(mx.float16), q_start_abs
+                if resolve_inkling_opt_flag("COASTLINE_INKLING_G13_PREFILL"):
+                    attn_raw = flash_prefill_gqa_rel_sink(
+                        q_h, k_all, v_all, rel_logits, sinks,
+                        q_start_abs, k_abs, self.is_sliding, cfg.sliding_window_size, cfg.rel_extent,
+                    )
+                else:
+                    attn_raw = _prefill_sdpa_with_rel_and_sink(
+                        q_h, k_all, v_all, rel_logits, sinks,
+                        q_start_abs, k_abs, self.is_sliding, cfg.sliding_window_size, cfg.rel_extent,
+                    )
+                kv_cache.append(k_h, v_h)
             gate_s = mx.sigmoid(g_lin.astype(mx.float32))
             attn_gated = (attn_raw.astype(mx.float32) * gate_s).astype(mx.bfloat16)
 
@@ -1200,7 +1301,9 @@ class CoastlineInkling2Layer:
                     )
 
         # 4) MoE + post-MLP 4-tap short-conv + residual
-        dn_rot, rw = self._run_moe_down_rot(m_raw, m_mix, pass_id, persistent_80tg=persistent_80tg)
+        dn_rot, rw = self._run_moe_down_rot(
+            m_raw, m_mix, pass_id, persistent_80tg=persistent_80tg, low_mem=low_mem
+        )
         if t <= 7:
             out_x, cache.mlp_conv[visit_idx], mh = fused_top8_inv2304_sconv_res(
                 dn_rot, rw, self.moe_out_signs, cache.mlp_conv[visit_idx],
@@ -1227,9 +1330,13 @@ class CoastlineInkling2Model:
         raw_rates: Dict[int, Dict[str, np.ndarray]],
         *,
         persistent_80tg: bool = False,
+        kv_quant: str = "auto",
+        max_ram_gb: Optional[float] = None,
     ):
         self.config = cfg
         self.persistent_80tg = bool(persistent_80tg)
+        self.kv_quant = resolve_inkling_kv_quant(kv_quant)
+        self.max_ram_gb = max_ram_gb
         self.schedule = cfg.visit_schedule()
 
         # Embedding (2.25 bpw 16-block or 1.75 bpw 8-block)
@@ -1278,8 +1385,9 @@ class CoastlineInkling2Model:
             arrs.extend(lyr.arrays())
         return arrs
 
-    def make_cache(self) -> CoastlineInkling2Cache:
-        return CoastlineInkling2Cache(self.config)
+    def make_cache(self, *, kv_quant: Optional[str] = None) -> CoastlineInkling2Cache:
+        eff_kv = kv_quant if kv_quant is not None else getattr(self, "kv_quant", "fp16")
+        return CoastlineInkling2Cache(self.config, kv_quant=eff_kv)
 
     def embed(self, input_ids: mx.array) -> mx.array:
         return var_embed_lookup(
@@ -1324,37 +1432,82 @@ class CoastlineInkling2Model:
         capture_taps: bool = False,
         last_only: bool = False,
         prefill_progress_cb: Optional[Callable[[int, int, float], None]] = None,
+        tap_cb: Optional[Callable[[mx.array], None]] = None,
+        max_ram_gb: Optional[float] = None,
     ) -> Tuple[mx.array, Optional[mx.array]]:
-        """Run all 48 visits, returning `(final_normed [T, 2304] bf16, taps [4, T, 2304] bf16 or None)`."""
+        """Run all 48 visits, returning `(final_normed [T, 2304] bf16, taps [4, T, 2304] bf16 or None)`.
+
+        When `capture_taps=True` and `tap_cb` is provided on a chunked prefill pass, `tap_cb(tc)` is
+        invoked right after each chunk's `mx.eval` and only `last_tap` (`[4, 1, 2304]`) is returned,
+        bounding tap memory to O(chunk) (~19 MB) instead of O(T).
+        """
         if cache is None:
             cache = self.make_cache()
         ids = input_ids.reshape(-1)
         t_cur = int(ids.shape[0])
+
+        if t_cur <= 7:
+            return self._forward_hidden_chunk(
+                ids,
+                cache,
+                capture_taps=capture_taps,
+                last_only=last_only,
+                pressure_low_mem=False,
+                g13_prefill=False,
+            )
+
         g13_prefill = resolve_inkling_opt_flag("COASTLINE_INKLING_G13_PREFILL")
         # On >=20 GiB Macs use 1024-token chunks (amortizes 128-expert unpack 2x -> ~124 tok/s);
-        # on <=18 GiB Macs keep 512-token chunks + inter-chunk cache clear to stay <=7.3 GB peak RAM.
-        low_mem = _phys_mem_gib() < 20.0
-        chunk_target = 512 if low_mem else 1024
-        if t_cur > chunk_target + 64 and g13_prefill:
-            n_chunks = (t_cur + chunk_target - 1) // chunk_target
-            base_sz, rem_sz = divmod(t_cur, n_chunks)
+        # on <=18 GiB Macs, under active RAM pressure (> max_ram_gb - 2.5 GB), or at long
+        # context (>= 16K), step down to 512-token chunks + mid-MoE eval + inter-chunk cache clear.
+        base_low_mem = _phys_mem_gib() < 20.0
+        eff_max_ram_gb = _resolve_inkling_max_ram_gb(
+            max_ram_gb if max_ram_gb is not None else getattr(self, "max_ram_gb", None)
+        )
+
+        def _is_pressure_low_mem() -> bool:
+            if base_low_mem or cache.offset >= 16384:
+                return True
+            return _active_mem_gb() > (eff_max_ram_gb - 2.5)
+
+        pressure_low_mem = _is_pressure_low_mem()
+        chunk_target = 512 if pressure_low_mem else 1024
+        if t_cur > chunk_target + 64:
             h_chunks: List[mx.array] = []
             h_last: Optional[mx.array] = None
             tap_chunks: List[mx.array] = []
+            last_tap: Optional[mx.array] = None
             pos0 = 0
             t_loop0 = time.perf_counter()
-            for ci in range(n_chunks):
-                pos1 = pos0 + base_sz + (1 if ci < rem_sz else 0)
-                is_last_chunk = (ci + 1 == n_chunks)
-                hc, tc = self.forward_hidden(
+            while pos0 < t_cur:
+                cur_low_mem = _is_pressure_low_mem()
+                cur_target = 512 if cur_low_mem else 1024
+                rem = t_cur - pos0
+                if rem <= cur_target + 64:
+                    step = rem
+                elif rem < 2 * cur_target:
+                    step = (rem + 1) // 2
+                else:
+                    step = cur_target
+                pos1 = pos0 + step
+                is_last_chunk = pos1 >= t_cur
+                hc, tc = self._forward_hidden_chunk(
                     ids[pos0:pos1],
-                    cache=cache,
+                    cache,
                     capture_taps=capture_taps,
-                    last_only=(last_only and is_last_chunk),
+                    last_only=last_only,
+                    pressure_low_mem=cur_low_mem,
+                    g13_prefill=g13_prefill,
                 )
                 if capture_taps and tc is not None:
                     mx.eval(hc, tc, *cache.state)
-                    tap_chunks.append(tc)
+                    if tap_cb is not None:
+                        tap_cb(tc)
+                        last_tap = mx.contiguous(tc[:, -1:, :])
+                        mx.eval(last_tap)
+                        del tc
+                    else:
+                        tap_chunks.append(tc)
                 else:
                     mx.eval(hc, *cache.state)
                 if last_only:
@@ -1365,12 +1518,41 @@ class CoastlineInkling2Model:
                 pos0 = pos1
                 if prefill_progress_cb is not None:
                     prefill_progress_cb(pos0, t_cur, time.perf_counter() - t_loop0)
-                if low_mem and not is_last_chunk:
-                    mx.clear_cache()
+                if not is_last_chunk:
+                    if cur_low_mem:
+                        if hasattr(mx, "clear_cache"):
+                            mx.clear_cache()
+                    elif hasattr(mx, "get_cache_memory") and float(mx.get_cache_memory()) > 1.8e9:
+                        if hasattr(mx, "clear_cache"):
+                            mx.clear_cache()
             h_all = h_last if (last_only and h_last is not None) else mx.concatenate(h_chunks, axis=0)
             if capture_taps:
+                if tap_cb is not None:
+                    return h_all, last_tap
                 return h_all, mx.concatenate(tap_chunks, axis=1)
             return h_all, None
+
+        return self._forward_hidden_chunk(
+            ids,
+            cache,
+            capture_taps=capture_taps,
+            last_only=last_only,
+            pressure_low_mem=pressure_low_mem,
+            g13_prefill=g13_prefill,
+        )
+
+    def _forward_hidden_chunk(
+        self,
+        ids: mx.array,
+        cache: CoastlineInkling2Cache,
+        *,
+        capture_taps: bool,
+        last_only: bool,
+        pressure_low_mem: bool,
+        g13_prefill: bool,
+    ) -> Tuple[mx.array, Optional[mx.array]]:
+        """Execute a single unchunked 48-visit pass over 1-D `ids`."""
+        t_cur = int(ids.shape[0])
         x = self.embed(ids)  # [T, 2304] bf16
         cfg = self.config
         start, end = cfg.core_start, cfg.core_end
@@ -1396,7 +1578,7 @@ class CoastlineInkling2Model:
         u36_t = self._u36_t
 
         use_mid_async = (t_cur <= 7) and resolve_inkling_opt_flag("COASTLINE_INKLING_G13_ASYNC")
-        eval_per_visit = (t_cur >= 384) and g13_prefill
+        eval_per_visit = (t_cur >= 384) and (g13_prefill or pressure_low_mem)
 
         def _run_visit(lid: int, pass_id: int, cur_x: mx.array, cur_blocks: List[mx.array], msgs: Optional[mx.array] = None):
             nonlocal visit
@@ -1410,6 +1592,7 @@ class CoastlineInkling2Model:
                 messages=msgs, persistent_80tg=self.persistent_80tg,
                 meta_local=meta_local, meta_global=meta_global,
                 u12_t=u12_t, u36_t=u36_t,
+                low_mem=pressure_low_mem if t_cur > 7 else None,
             )
             if lyr.is_block_boundary:
                 cur_blocks.append(cur_x)
@@ -1473,6 +1656,7 @@ class CoastlineInkling2Model:
         capture_taps: bool = False,
         apply_softcap: bool = True,
         prefill_progress_cb: Optional[Callable[[int, int, float], None]] = None,
+        tap_cb: Optional[Callable[[mx.array], None]] = None,
     ):
         """Standard forward: returns `[1, T_out, 200058]` logits (or `(logits, taps)` if `capture_taps`)."""
         h_fin, taps = self.forward_hidden(
@@ -1481,6 +1665,7 @@ class CoastlineInkling2Model:
             capture_taps=capture_taps,
             last_only=last_only,
             prefill_progress_cb=prefill_progress_cb,
+            tap_cb=tap_cb,
         )
         h_eval = h_fin[-1:] if last_only else h_fin
         logits = self.compute_logits(h_eval, apply_softcap=apply_softcap)[None, :, :]
@@ -1507,6 +1692,8 @@ def load_coastline_inkling2(
     *,
     safetensors_path: Optional[str | Path] = None,
     persistent_80tg: bool = False,
+    kv_quant: str = "auto",
+    max_ram_gb: Optional[float] = None,
     verbose: bool = True,
 ) -> Tuple[CoastlineInkling2Model, Dict[str, Any]]:
     """Load Coastline Inkling-2-Mini zero-padding variable-rate weights into Metal RAM."""
@@ -1532,8 +1719,16 @@ def load_coastline_inkling2(
             }
 
     cfg = CoastlineInkling2Config.from_dict(cfg_raw, embed_bpw=embed_bpw)
+    eff_kv_quant = resolve_inkling_kv_quant(kv_quant)
     tensors = mx.load(str(wpath), format="safetensors")
-    model = CoastlineInkling2Model(cfg, tensors, raw_rates, persistent_80tg=persistent_80tg)
+    model = CoastlineInkling2Model(
+        cfg,
+        tensors,
+        raw_rates,
+        persistent_80tg=persistent_80tg,
+        kv_quant=eff_kv_quant,
+        max_ram_gb=max_ram_gb,
+    )
     mx.eval(model.state)
     mx.synchronize()
 
@@ -1542,11 +1737,12 @@ def load_coastline_inkling2(
     if verbose:
         print(
             f"[Coastline Inkling-2-Mini] Loaded {wpath.name} ({wpath.stat().st_size / 1e9:.3f} GB, "
-            f"embed={embed_bpw:.2f} bpw) in {load_sec:.2f}s | Active Metal RAM: {active_gb:.2f} GB"
+            f"embed={embed_bpw:.2f} bpw, kv={model.kv_quant}) in {load_sec:.2f}s | Active Metal RAM: {active_gb:.2f} GB"
         )
     manifest = {
         "format": cl_meta.get("format", "coastline_v2_var"),
         "embed_bpw": embed_bpw,
+        "kv_quant": model.kv_quant,
         "weights_path": str(wpath),
         "weights_bytes": wpath.stat().st_size,
         "load_sec": round(load_sec, 3),
@@ -1566,4 +1762,5 @@ __all__ = [
     "VisitKVCache",
     "load_coastline_inkling2",
     "resolve_inkling2_weight_path",
+    "resolve_inkling_kv_quant",
 ]

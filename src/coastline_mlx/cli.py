@@ -35,8 +35,10 @@ from coastline_mlx.qwen4 import (
 )
 from coastline_mlx.server import (
     CoastlineEngine,
+    _apply_mlx_cache_limit,
     _decode_inkling2_display,
     _normalize_reasoning_effort,
+    _resolve_max_cache_gb,
     run_server,
 )
 
@@ -151,6 +153,12 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
         default=5,
         help="Maximum draft steps for dynamic schedules (default: 5)",
     )
+    p.add_argument(
+        "--max-cache-gb",
+        type=float,
+        default=None,
+        help="MLX Metal allocator buffer cache limit in GB (overrides $COASTLINE_MAX_CACHE_GB; default: 2.0 for Inkling-2-Mini)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -193,6 +201,12 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable multi-turn HotSession prefix KV/GDN/PLE caching across all models (default: enabled)",
+    )
+    p_serve.add_argument(
+        "--session-slots",
+        type=int,
+        default=2,
+        help="Max concurrent resident HotSessionPool slots in RAM (default: 2; use 1 on <=18GB Macs)",
     )
     p_serve.add_argument(
         "--cache-dir",
@@ -473,8 +487,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         mtp_k_max=args.mtp_k_max,
         default_max_tokens=args.default_max_tokens,
         session_cache=args.session_cache,
+        session_max_slots=args.session_slots,
         disk_cache_dir=disk_cache_dir,
         max_disk_gb=args.max_disk_gb,
+        max_cache_gb=args.max_cache_gb,
         enable_rad1=args.rad1,
     )
     spec_label = (
@@ -508,6 +524,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         verbose=True,
     )
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
+    _apply_mlx_cache_limit(_resolve_max_cache_gb(args.max_cache_gb, is_inkling2=is_inkling2))
 
     def _encode_messages(msgs: List[Dict[str, str]]) -> List[int]:
         if (not args.no_chat_template) and hasattr(tokenizer, "apply_chat_template"):
@@ -633,6 +650,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
     is_loyal = isinstance(model, LoyalQwen38Model)
     is_dflash = isinstance(drafter, CoastlineQwen4DFlashDrafter)
+    _apply_mlx_cache_limit(_resolve_max_cache_gb(args.max_cache_gb, is_inkling2=is_inkling2))
     eff_mtp_steps = int(args.mtp_steps) if args.mtp_steps is not None else (3 if is_loyal else 5)
     k_ink = min(max(eff_mtp_steps, 1), 6)
 

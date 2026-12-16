@@ -249,6 +249,7 @@ def load_model_and_tokenizer(
         model, manifest = load_coastline_inkling2(
             model_dir,
             safetensors_path=safetensors_path,
+            kv_quant=kv_quant,
             verbose=verbose,
         )
         if spec_mode != "off":

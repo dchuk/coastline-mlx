@@ -118,10 +118,22 @@ def serialize_cache_to_tensors(
             w = int(kv.window)
             is_ring = bool(kv.is_ring)
             ptr = int(kv.ring_ptr)
-            visits_meta.append(
-                {"is_ring": is_ring, "window": w, "offset": off, "ring_ptr": ptr}
-            )
-            if is_ring:
+            is_tq4 = hasattr(kv, "to_disk_arrays")
+            vm: Dict[str, Any] = {
+                "is_ring": is_ring,
+                "window": w,
+                "offset": off,
+                "ring_ptr": ptr,
+                "kv_fmt": "tq4" if is_tq4 else "fp16",
+            }
+            if is_tq4:
+                vm["use_qjl"] = bool(getattr(kv, "use_qjl", False))
+            visits_meta.append(vm)
+            if is_tq4:
+                if off > 0:
+                    for k_name, arr in kv.to_disk_arrays(offset=off).items():
+                        tensors[f"kv.{i}.{k_name}"] = mx.contiguous(arr)
+            elif is_ring:
                 keep = w if off >= w else off
                 if keep > 0:
                     tensors[f"kv.{i}.k"] = mx.contiguous(kv.k[:keep])
@@ -233,10 +245,22 @@ def serialize_snapshot_to_tensors(
             kv = cache.kv[i]
             w = int(kv.window)
             is_ring = bool(kv.is_ring)
-            visits_meta.append(
-                {"is_ring": is_ring, "window": w, "offset": int(s_off), "ring_ptr": int(s_ptr)}
-            )
-            if is_ring:
+            is_tq4 = hasattr(kv, "to_disk_arrays")
+            vm = {
+                "is_ring": is_ring,
+                "window": w,
+                "offset": int(s_off),
+                "ring_ptr": int(s_ptr),
+                "kv_fmt": "tq4" if is_tq4 else "fp16",
+            }
+            if is_tq4:
+                vm["use_qjl"] = bool(getattr(kv, "use_qjl", False))
+            visits_meta.append(vm)
+            if is_tq4:
+                if s_off > 0:
+                    for k_name, arr in kv.to_disk_arrays(offset=int(s_off)).items():
+                        tensors[f"kv.{i}.{k_name}"] = mx.contiguous(arr)
+            elif is_ring:
                 k_src = s_k if s_k is not None else kv.k
                 v_src = s_v if s_v is not None else kv.v
                 keep = w if s_off >= w else int(s_off)
@@ -339,11 +363,22 @@ def deserialize_tensors_into_cache(
             w = int(vm["window"])
             is_ring = bool(vm["is_ring"])
             ptr = int(vm["ring_ptr"])
-            if bool(kv.is_ring) != is_ring or int(kv.window) != w:
+            kv_fmt = str(vm.get("kv_fmt", "fp16"))
+            is_tq4 = hasattr(kv, "from_disk_arrays")
+            if (kv_fmt == "tq4") != is_tq4:
+                raise ValueError(f"Visit {i} KV format mismatch: disk={kv_fmt}, cache={'tq4' if is_tq4 else 'fp16'}")
+            if bool(kv.is_ring) != is_ring or (is_ring and int(kv.window) != w):
                 raise ValueError(f"Visit {i} ring/window mismatch")
             kv.offset = off
             kv.ring_ptr = ptr
-            if is_ring:
+            if is_tq4:
+                if off > 0:
+                    prefix = f"kv.{i}."
+                    sub = {k[len(prefix) :]: v for k, v in tensors.items() if k.startswith(prefix)}
+                    kv.from_disk_arrays(sub, off)
+                else:
+                    kv.offset = 0
+            elif is_ring:
                 keep = w if off >= w else off
                 if keep > 0:
                     k_t = tensors[f"kv.{i}.k"]

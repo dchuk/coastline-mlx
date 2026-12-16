@@ -38,6 +38,7 @@ from coastline_mlx.mtp import (
     StreamStep,
     _compute_filtered_probs,
     _eval_prefill_cache,
+    _maybe_clear_prefill_cache,
 )
 from coastline_mlx.rad1 import (
     CrossRequestSessionIndex,
@@ -1719,6 +1720,21 @@ def _verify_stochastic_logits(
 # ==============================================================================
 
 
+def _resolve_qwen4_prefill_step_size(prefill_step_size: Optional[int]) -> Tuple[int, bool]:
+    """Return `(step_size, low_mem)` for Qwen4 chunked prefill.
+
+    On >= 20 GiB Macs with GPU MoE prefill enabled, defaults to 1024-token chunks
+    (amortizes 256-expert unpack 2x); on < 20 GiB Macs or when disabled, uses 512.
+    """
+    from coastline_mlx.qwen4.model import _qwen4_gpu_moe_prefill_enabled, get_host_memory_gib
+
+    low_mem = get_host_memory_gib() < 20.0
+    if prefill_step_size is not None:
+        return max(int(prefill_step_size), 1), low_mem
+    step = 1024 if (not low_mem and _qwen4_gpu_moe_prefill_enabled()) else 512
+    return step, low_mem
+
+
 def speculative_stream_generate_qwen4_dflash(
     model: Any,
     drafter: CoastlineQwen4DFlashDrafter,
@@ -1729,7 +1745,7 @@ def speculative_stream_generate_qwen4_dflash(
     top_p: float = 0.95,
     top_k: int = 20,
     eos_token_ids: Optional[Set[int]] = None,
-    prefill_step_size: int = 512,
+    prefill_step_size: Optional[int] = None,
     adaptive_l1: bool = True,
     enable_rad1: bool = True,
     session_index: Optional[CrossRequestSessionIndex] = None,
@@ -1831,7 +1847,7 @@ def speculative_stream_generate_qwen4_dflash(
         # 1. Chunked suffix prefill capturing target taps ONLY for trailing <= max_ctx_tokens,
         # honoring any Warm Start `checkpoint_offsets` (e.g. system+tools boundary or periodic marks).
         t_prefill_start = time.perf_counter()
-        step_size = max(int(prefill_step_size), 1)
+        step_size, low_mem = _resolve_qwen4_prefill_step_size(prefill_step_size)
         tap_start_global = max(eff_prefix, total_prompt - dflash_ring.max_ctx_tokens)
         cp_set = {
             int(off)
@@ -1883,7 +1899,7 @@ def speculative_stream_generate_qwen4_dflash(
                     extra_checkpoints.append(
                         (snapshot_qwen4_cache(target_cache), dflash_ring.snapshot())
                     )
-                mx.clear_cache()
+                _maybe_clear_prefill_cache(low_mem)
                 if prefill_progress_cb is not None:
                     prefill_progress_cb(
                         end - eff_prefix,

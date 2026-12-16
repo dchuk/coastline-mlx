@@ -18,6 +18,7 @@ Verified `qwen3_5_mtp` forward contract (audited empirically against `Coastline-
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -973,6 +974,30 @@ def _get_active_gb() -> float:
     return float(mx.get_active_memory()) / 1e9 if hasattr(mx, "get_active_memory") else 0.0
 
 
+def _phys_mem_gib() -> float:
+    try:
+        return float(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
+    except Exception:
+        return 16.0
+
+
+def _resolve_prefill_step_size(prefill_step_size: Optional[int]) -> Tuple[int, bool]:
+    """Return `(eff_prefill_step, low_mem)` for chunked prefill (1024 on >=20 GiB, 512 on <20 GiB)."""
+    low_mem = _phys_mem_gib() < 20.0
+    if prefill_step_size is not None:
+        return max(int(prefill_step_size), 1), low_mem
+    return (512 if low_mem else 1024), low_mem
+
+
+def _maybe_clear_prefill_cache(low_mem: bool, max_cache_bytes: float = 2.5e9) -> None:
+    """Clear Metal cache unconditionally on <20 GiB Macs, or only above `max_cache_bytes` on >=20 GiB."""
+    if low_mem:
+        mx.clear_cache()
+        return
+    if hasattr(mx, "get_cache_memory") and float(mx.get_cache_memory()) > max_cache_bytes:
+        mx.clear_cache()
+
+
 def speculative_stream_generate(
     target_model: CoastlineQwen38Model,
     drafter: CoastlineMTPDrafter,
@@ -1034,21 +1059,7 @@ def speculative_stream_generate(
     eff_presence = float(presence_penalty or 0.0)
     seen_generated: Set[int] = set()
 
-    if prefill_step_size is None:
-        # Loyal 6GB caps transient FP16 weight buffers via 2-layer evals, so 1024-token chunks
-        # on >=20 GiB Macs amortize dequant overhead 2x on long prompts (512 on <=18 GiB Macs).
-        is_loyal_tgt = type(target_model).__name__ == "LoyalQwen38Model"
-        if is_loyal_tgt:
-            try:
-                import os as _os
-                mem_gib = float(_os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
-            except Exception:
-                mem_gib = 16.0
-            eff_prefill_step = 1024 if mem_gib >= 20.0 else 512
-        else:
-            eff_prefill_step = 512
-    else:
-        eff_prefill_step = max(int(prefill_step_size), 1)
+    eff_prefill_step, low_mem = _resolve_prefill_step_size(prefill_step_size)
 
     prefix_len = int(prefix_len)
     if cache is None:
@@ -1184,7 +1195,7 @@ def speculative_stream_generate(
                 cp_snap = snapshot_qwen4_cache(target_cache)
                 cp_ring = mtp_state.snapshot() if mtp_state is not None else None
                 extra_checkpoints.append((cp_snap, cp_ring))
-            mx.clear_cache()
+            _maybe_clear_prefill_cache(low_mem)
         if prefill_progress_cb is not None:
             prefill_progress_cb(
                 end - prefix_len,
@@ -1784,7 +1795,7 @@ def stream_generate_tokens(
     top_k: int = 20,
     presence_penalty: float = 0.0,
     eos_token_ids: Optional[Set[int]] = None,
-    prefill_step_size: int = 512,
+    prefill_step_size: Optional[int] = None,
     tail_absorb: Optional[int] = None,
     variant: str = "auto",
     cache: Optional[Any] = None,
@@ -1839,6 +1850,7 @@ def stream_generate_tokens(
         )
 
     t_prefill_start = time.perf_counter()
+    eff_prefill_step, low_mem = _resolve_prefill_step_size(prefill_step_size)
     cp_rel_set = {
         int(off) - prefix_len
         for off in (checkpoint_offsets or ())
@@ -1852,13 +1864,13 @@ def stream_generate_tokens(
             chunks = []
             seg_start = 0
             for cp_r in cp_rel_sorted:
-                for cs, ce in plan_prefill_chunks(cp_r - seg_start, prefill_step_size=prefill_step_size, tail_absorb=0):
+                for cs, ce in plan_prefill_chunks(cp_r - seg_start, prefill_step_size=eff_prefill_step, tail_absorb=0):
                     chunks.append((seg_start + cs, seg_start + ce))
                 seg_start = cp_r
-            for cs, ce in plan_prefill_chunks(suffix_len - seg_start, prefill_step_size=prefill_step_size, tail_absorb=tail_absorb):
+            for cs, ce in plan_prefill_chunks(suffix_len - seg_start, prefill_step_size=eff_prefill_step, tail_absorb=tail_absorb):
                 chunks.append((seg_start + cs, seg_start + ce))
         else:
-            chunks = plan_prefill_chunks(suffix_len, prefill_step_size=prefill_step_size, tail_absorb=tail_absorb)
+            chunks = plan_prefill_chunks(suffix_len, prefill_step_size=eff_prefill_step, tail_absorb=tail_absorb)
         for c_start, c_end in chunks[:-1]:
             chunk = suffix_arr[c_start:c_end]
             model.forward_hidden(chunk[None, :], cache=cache, variant=variant)
@@ -1867,7 +1879,7 @@ def stream_generate_tokens(
                 from coastline_mlx.qwen4.session import snapshot_qwen4_cache
 
                 extra_checkpoints.append((snapshot_qwen4_cache(cache), None))
-            mx.clear_cache()
+            _maybe_clear_prefill_cache(low_mem)
             if prefill_progress_cb is not None:
                 prefill_progress_cb(c_end, suffix_len, time.perf_counter() - t_prefill_start)
         last_start, last_end = chunks[-1]
@@ -1876,7 +1888,7 @@ def stream_generate_tokens(
         prompt_prefix = suffix_arr[:-1]
         pos = 0
         while pos < int(prompt_prefix.shape[0]):
-            end = min(pos + prefill_step_size, int(prompt_prefix.shape[0]))
+            end = min(pos + eff_prefill_step, int(prompt_prefix.shape[0]))
             for cp_r in cp_rel_sorted:
                 if pos < cp_r < end:
                     end = cp_r
@@ -1888,7 +1900,7 @@ def stream_generate_tokens(
                 from coastline_mlx.qwen4.session import snapshot_qwen4_cache
 
                 extra_checkpoints.append((snapshot_qwen4_cache(cache), None))
-            mx.clear_cache()
+            _maybe_clear_prefill_cache(low_mem)
             if prefill_progress_cb is not None:
                 prefill_progress_cb(end, suffix_len, time.perf_counter() - t_prefill_start)
             pos = end

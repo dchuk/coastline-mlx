@@ -1560,6 +1560,22 @@ class Qwen4Attention(nn.Module):
 # ==============================================================================
 
 
+def _qwen4_gpu_moe_prefill_enabled() -> bool:
+    """Return True unless explicitly disabled via `COASTLINE_QWEN4_GPU_MOE_PREFILL=0`."""
+    raw = os.environ.get("COASTLINE_QWEN4_GPU_MOE_PREFILL")
+    if raw is None:
+        return True
+    norm = raw.strip().lower()
+    if norm in ("", "auto", "1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"Invalid COASTLINE_QWEN4_GPU_MOE_PREFILL={raw!r}; "
+        "expected auto, 1/0, true/false, yes/no, or on/off."
+    )
+
+
 class Qwen4SparseMoeBlock(nn.Module):
     """256-expert top-8 Coastline MoE (2.00 bpw gate/up + 3.00 bpw down, 8 LUT clusters) + 3.00 bpw shared expert."""
 
@@ -1617,6 +1633,8 @@ class Qwen4SparseMoeBlock(nn.Module):
         self.moe_down_variant = "reduce"  # "reduce" (Variant A) or "2d" (Variant B)
         self.use_prefill_moe_fp16 = False
         self.use_prefill_moe_hybrid = False
+        self._all_experts = mx.arange(self.num_experts, dtype=mx.uint16)
+        self._low_mem_prefill = get_host_memory_gib() < 20.0
 
     def _shared_expert_forward_rot(self, x_raw: mx.array, x_rot: mx.array) -> Tuple[mx.array, mx.array]:
         """Compute shared expert in H_2048-rotated output space + scalar gate (avoids 2nd inv_Basis_2048!)."""
@@ -1723,10 +1741,7 @@ class Qwen4SparseMoeBlock(nn.Module):
             comb_rot = final_rot + sh_down_rot * s_gate
             return self.basis_h_left.apply_last_inv(comb_rot, out_dtype=hidden_states.dtype).reshape(B, T, H)
 
-        # Shared expert (prefill / unindexed fallback)
-        shared_out = self._shared_expert_forward(x_flat, x_rot)
-
-        # General path (Rung 0/1 decode & active-expert-only prefill):
+        # General path (prefill & unindexed fallback):
         router_logits = mx.matmul(x_flat, self.router_weight.T)
         router_probs = mx.softmax(router_logits.astype(mx.float32), axis=-1)
         # Exact top-k
@@ -1734,6 +1749,64 @@ class Qwen4SparseMoeBlock(nn.Module):
         top_val = mx.take_along_axis(router_probs, top_idx, axis=-1)
         if self.norm_topk_prob:
             top_val = top_val / mx.sum(top_val, axis=-1, keepdims=True)
+
+        # Long prefill (N_tok >= 512): 100% GPU-side zero-sync 256-expert MoE + single inv_Basis_2048!
+        # Eliminates per-layer GPU->CPU `mx.eval(top_idx, top_val)` stalls, NumPy sorting/bucketing,
+        # chunk_c=32 dispatch loops, and the 2nd inv_Basis_2048 launch per layer.
+        if (
+            N_tok >= 512
+            and self.gate_soa is not None
+            and self.up_soa is not None
+            and self.down_soa is not None
+            and _qwen4_gpu_moe_prefill_enabled()
+        ):
+            mm_dtype = mx.float16 if self.use_prefill_moe_fp16 else mx.bfloat16
+            x_rot_mm = x_rot.astype(mm_dtype)
+            flat_e = top_idx.reshape(-1)
+            order = mx.argsort(flat_e)
+            sorted_e = flat_e[order].astype(mx.uint32)
+            inv_order = mx.argsort(order)
+            xs = x_rot_mm[order // self.top_k][:, None, :]
+            all_e = self._all_experts
+            wg = unpack_soa_experts_batch_to_dense_mlx(
+                self.gate_soa, self.gate_luts, self.gate_alpha, self.gate_cid,
+                all_e, self.inter_size, H, 2.0, mm_dtype,
+            )
+            g_rot = mx.gather_mm(
+                xs, wg.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
+            )[:, 0, :].astype(mx.float32)
+            del wg
+            if self._low_mem_prefill:
+                mx.eval(g_rot)
+            wu = unpack_soa_experts_batch_to_dense_mlx(
+                self.up_soa, self.up_luts, self.up_alpha, self.up_cid,
+                all_e, self.inter_size, H, 2.0, mm_dtype,
+            )
+            u_rot = mx.gather_mm(
+                xs, wu.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
+            )[:, 0, :].astype(mx.float32)
+            del wu, xs
+            mid_rot = fused_moe_rht512_swiglu_rht512(
+                g_rot, u_rot, self.basis_i_left.signs, self.basis_i_right.signs, out_dtype=mm_dtype
+            )[:, None, :]
+            del g_rot, u_rot
+            if self._low_mem_prefill:
+                mx.eval(mid_rot)
+            wd = unpack_soa_experts_batch_to_dense_mlx(
+                self.down_soa, self.down_luts, self.down_alpha, self.down_cid,
+                all_e, H, self.inter_size, 3.0, mm_dtype,
+            )
+            d_rot = mx.gather_mm(
+                mid_rot, wd.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
+            )[:, 0, :].astype(mx.float32)
+            del wd, mid_rot
+            final_rot = mx.sum(
+                d_rot[inv_order].reshape(N_tok, self.top_k, H) * top_val[:, :, None],
+                axis=1,
+            )
+            sh_down_rot, s_gate = self._shared_expert_forward_rot(x_flat, x_rot)
+            comb_rot = final_rot + sh_down_rot * s_gate
+            return self.basis_h_left.apply_last_inv(comb_rot, out_dtype=hidden_states.dtype).reshape(B, T, H)
 
         # Fast active-expert-only chunked gather_mm prefill (Rung 4: < 64 MB temp BF16 buffer!)
         if N_tok >= 2 and self.gate_soa is not None:
@@ -1877,8 +1950,12 @@ class Qwen4SparseMoeBlock(nn.Module):
 
                 final_rot = final_rot.at[t_idx_mx].add(d_rot * w_mx)
 
-            routed_out = self.basis_h_left.apply_last_inv(final_rot, out_dtype=hidden_states.dtype)
-            return (routed_out + shared_out).reshape(B, T, H)
+            sh_down_rot, s_gate = self._shared_expert_forward_rot(x_flat, x_rot)
+            comb_rot = final_rot + sh_down_rot * s_gate
+            return self.basis_h_left.apply_last_inv(comb_rot, out_dtype=hidden_states.dtype).reshape(B, T, H)
+
+        # Shared expert (fallback for non-SoA Rung 0)
+        shared_out = self._shared_expert_forward(x_flat, x_rot)
 
         # Group strictly active experts on CPU index arrays (fallback for non-SoA Rung 0)
         mx.eval(top_idx, top_val)
@@ -2519,6 +2596,7 @@ class CoastlineQwen4Model(nn.Module):
 
         n_layers = len(self.layers)
         pre_pro: Optional[Tuple[mx.array, mx.array]] = None
+        eval_per_layer = (B * T >= 512) and _qwen4_gpu_moe_prefill_enabled()
         for i, layer in enumerate(self.layers):
             next_hc = None
             if B == 1 and T == 1 and not capture_snapshots and layer.supports_hc_fuse_decode(self.use_fused):
@@ -2565,6 +2643,32 @@ class CoastlineQwen4Model(nn.Module):
                 captured_taps[i - 1] = tap_box[0]
             if tap_order and tap_mode == "layer_output_mean" and i in tap_set:
                 captured_taps[i] = mx.mean(h.reshape(B, T, self.config.hc_count, self.config.hidden_size), axis=2)
+            if eval_per_layer:
+                # Recycle unpacked 256-expert FP16/BF16 buffers & per-layer cache graphs immediately.
+                to_eval: List[Any] = [h]
+                if cache is not None:
+                    lc = cache.layer_caches[i]
+                    if lc is not None and hasattr(lc, "state"):
+                        st = lc.state
+                        if isinstance(st, (list, tuple)):
+                            to_eval.extend(x for x in st if x is not None)
+                        elif st is not None:
+                            to_eval.append(st)
+                    idx_d = cache.idx_caches.get(i)
+                    if idx_d:
+                        for key in ("pooled_keys", "partial_keys"):
+                            arr = idx_d.get(key)
+                            if arr is not None:
+                                to_eval.append(arr)
+                    if layer.ple is not None:
+                        conv_st = cache.ple_cache.get("conv_state")
+                        if conv_st is not None:
+                            to_eval.append(conv_st)
+                if tap_box:
+                    to_eval.append(tap_box[0])
+                elif tap_order and tap_mode == "layer_output_mean" and i in tap_set:
+                    to_eval.append(captured_taps[i])
+                mx.eval(to_eval)
 
         if pre_pro is not None:
             h_out = self.hyper_connection_mixer.forward_from_prologue(h, pre_pro[0], pre_pro[1])
@@ -2884,7 +2988,7 @@ def load_coastline_qwen4(
             moe.gate_soa = repack_lane_soa_mlx(g_pk, cfg.moe_intermediate_size, cfg.hidden_size, 2.0)
             moe.up_soa = repack_lane_soa_mlx(u_pk, cfg.moe_intermediate_size, cfg.hidden_size, 2.0)
             moe.down_soa = repack_lane_soa_mlx(d_pk, cfg.hidden_size, cfg.moe_intermediate_size, 3.0)
-            mx.eval(moe.gate_soa, moe.up_soa, moe.down_soa)
+            mx.eval(moe.gate_soa, moe.up_soa, moe.down_soa, moe._all_experts)
             del g_pk, u_pk, d_pk
             if eff_moe_lm == "paired":
                 moe.gate_paired_luts = build_paired_lut_200(moe.gate_luts)
