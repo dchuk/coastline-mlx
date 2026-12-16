@@ -134,15 +134,35 @@ def exact_shortlist_rejection_step(
 # ==============================================================================
 
 
+def _apply_presence_penalty(
+    logits_1d: mx.array,
+    seen_tokens: Optional[Set[int]],
+    presence_penalty: float,
+) -> mx.array:
+    """Apply OpenAI presence_penalty (`logits[t] -= presence_penalty` for generated tokens `t`)."""
+    if presence_penalty == 0.0 or not seen_tokens:
+        return logits_1d
+    v = int(logits_1d.shape[-1])
+    valid = [int(t) for t in seen_tokens if 0 <= int(t) < v]
+    if not valid:
+        return logits_1d
+    out = logits_1d.astype(mx.float32)
+    idx = mx.array(valid, dtype=mx.int32)
+    return out.at[idx].add(-float(presence_penalty))
+
+
 def _compute_filtered_probs(
     logits_1d: mx.array,
     *,
     temp: float,
     top_p: float = 0.95,
     top_k: int = 20,
+    presence_penalty: float = 0.0,
+    seen_tokens: Optional[Set[int]] = None,
 ) -> mx.array:
-    """Compute exact FP32 probability vector after temperature, top-k, and top-p filtering."""
-    scaled = logits_1d.astype(mx.float32) / float(temp)
+    """Compute exact FP32 probability vector after presence_penalty, temperature, top-k, and top-p filtering."""
+    penalized = _apply_presence_penalty(logits_1d, seen_tokens, presence_penalty)
+    scaled = penalized.astype(mx.float32) / float(temp)
     vocab_size = int(scaled.shape[-1])
 
     if top_k > 0 and top_k < vocab_size:
@@ -724,6 +744,54 @@ class DraftResult:
     sync_ms: float = 0.0
 
 
+class MTPStateHandle:
+    """Zero-COW `HotSessionPool` companion state handle for `CoastlineMTPDrafter`.
+
+    Maintains the exact speculative invariant alongside a live target hybrid cache:
+      - `mtp_cache[i].offset == target_cache_offset - 1`
+      - `last_hidden` is the exact target post-norm hidden `[1, 1, H]` at `target_cache_offset - 1`
+
+    Snapshots store ONLY integer KV offsets and the 10 KB `last_hidden` tensor (never KV buffers),
+    preventing MLX Copy-on-Write duplication during multi-turn decode and O(1) checkpoint rewind.
+    """
+
+    def __init__(self, drafter: CoastlineMTPDrafter) -> None:
+        self.mtp_cache: List[KVCache] = drafter.make_cache()
+        self.last_hidden: Optional[mx.array] = None
+
+    @property
+    def offset(self) -> int:
+        return int(self.mtp_cache[0].offset) if self.mtp_cache else 0
+
+    def snapshot(self) -> Tuple[List[int], Optional[mx.array]]:
+        if self.last_hidden is not None:
+            mx.eval(self.last_hidden)
+        return ([int(c.offset) for c in self.mtp_cache], self.last_hidden)
+
+    def rewind(self, snap: Tuple[List[int], Optional[mx.array]]) -> None:
+        offsets, saved_h = snap
+        if len(offsets) != len(self.mtp_cache):
+            raise ValueError(
+                f"MTPStateHandle snapshot layer mismatch: {len(offsets)} != {len(self.mtp_cache)}"
+            )
+        for c, target_off in zip(self.mtp_cache, offsets):
+            delta = int(c.offset) - int(target_off)
+            if delta < 0:
+                raise ValueError(
+                    f"Cannot rewind MTP KVCache from offset {c.offset} to {target_off}"
+                )
+            if delta > 0:
+                c.trim(delta)
+        self.last_hidden = saved_h
+
+    def materialize(self) -> None:
+        arrs: List[Any] = [c.state for c in self.mtp_cache]
+        if self.last_hidden is not None:
+            arrs.append(self.last_hidden)
+        if arrs:
+            mx.eval(arrs)
+
+
 def load_coastline_mtp(
     mtp_path_or_repo: str | Path,
     *,
@@ -906,8 +974,9 @@ def speculative_stream_generate(
     temp: float = 0.0,
     top_p: float = 0.95,
     top_k: int = 20,
+    presence_penalty: float = 0.0,
     eos_token_ids: Optional[Set[int]] = None,
-    prefill_step_size: int = 512,
+    prefill_step_size: Optional[int] = None,
     variant: str = "auto",
     profile_steps: bool = False,
     shortlist_size: int = 32768,
@@ -915,6 +984,10 @@ def speculative_stream_generate(
     conf_threshold: float = 0.45,
     k_min: int = 3,
     k_max: Optional[int] = None,
+    cache: Optional[Any] = None,
+    mtp_state: Optional[MTPStateHandle] = None,
+    prefix_len: int = 0,
+    cache_state_out: Optional[Dict[str, Any]] = None,
     stats_out: Optional[SpeculativeStats] = None,
 ) -> Generator[SpeculativeStep, None, None]:
     """Exact lossless speculative decoding using `CoastlineMTPDrafter` + `CoastlineQwen38Model`.
@@ -945,8 +1018,51 @@ def speculative_stream_generate(
         raise ValueError(f"num_draft_tokens K must be in [1, 8] (verify L=K+1 <= 9), got {K}")
 
     eos_set = eos_token_ids or set()
-    target_cache = target_model.make_cache()
-    mtp_cache = drafter.make_cache()
+    eff_presence = float(presence_penalty or 0.0)
+    seen_generated: Set[int] = set()
+
+    if prefill_step_size is None:
+        # Loyal 6GB caps transient FP16 weight buffers via 2-layer evals, so 1024-token chunks
+        # on >=20 GiB Macs amortize dequant overhead 2x on long prompts (512 on <=18 GiB Macs).
+        is_loyal_tgt = type(target_model).__name__ == "LoyalQwen38Model"
+        if is_loyal_tgt:
+            try:
+                import os as _os
+                mem_gib = float(_os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
+            except Exception:
+                mem_gib = 16.0
+            eff_prefill_step = 1024 if mem_gib >= 20.0 else 512
+        else:
+            eff_prefill_step = 512
+    else:
+        eff_prefill_step = max(int(prefill_step_size), 1)
+
+    prefix_len = int(prefix_len)
+    if cache is None:
+        target_cache = target_model.make_cache()
+        mtp_cache = mtp_state.mtp_cache if mtp_state is not None else drafter.make_cache()
+        prefix_len = 0
+    else:
+        target_cache = cache
+        if prefix_len < 0 or prefix_len >= total_prompt:
+            raise ValueError(
+                f"Invalid prefix_len={prefix_len} for total_prompt={total_prompt}; "
+                "must satisfy 0 <= prefix_len < total_prompt."
+            )
+        if prefix_len > 0:
+            if (
+                mtp_state is None
+                or mtp_state.last_hidden is None
+                or mtp_state.offset != prefix_len - 1
+            ):
+                raise ValueError(
+                    f"Warm MTP state mismatch for prefix_len={prefix_len}: "
+                    f"mtp_offset={mtp_state.offset if mtp_state is not None else None}, "
+                    f"has_hidden={mtp_state.last_hidden is not None if mtp_state is not None else False}"
+                )
+            mtp_cache = mtp_state.mtp_cache
+        else:
+            mtp_cache = mtp_state.mtp_cache if mtp_state is not None else drafter.make_cache()
 
     vocab_size = int(target_model.config.vocab_size)
     max_tiles = vocab_size // 16
@@ -993,12 +1109,15 @@ def speculative_stream_generate(
     stats.accepted_hist = [0] * (K + 1)
     stats.k_hist = [0] * (K + 1)
 
-    # 1. Chunked prompt prefill (simultaneously prefills MTP KV cache with exact post-norm hiddens!)
+    # 1. Chunked prompt prefill (simultaneously prefills MTP KV cache with exact post-norm hiddens,
+    #    seamlessly resuming from warm `prefix_len` + `mtp_state.last_hidden` when prefix-cached!)
     t_prefill_start = time.perf_counter()
-    pos = 0
-    prev_last_hidden: Optional[mx.array] = None
+    pos = prefix_len
+    prev_last_hidden: Optional[mx.array] = (
+        mtp_state.last_hidden if (prefix_len > 0 and mtp_state is not None) else None
+    )
     while pos < total_prompt:
-        step = min(int(prefill_step_size), total_prompt - pos)
+        step = min(eff_prefill_step, total_prompt - pos)
         chunk = prompt_arr[pos : pos + step]
         is_last = (pos + step) == total_prompt
 
@@ -1029,257 +1148,339 @@ def speculative_stream_generate(
             mx.clear_cache()
         pos += step
 
+    if mtp_state is not None:
+        mtp_state.last_hidden = last_hidden
+
+    post_prefill_snap: Optional[Any] = None
+    post_prefill_ring_snap: Optional[Any] = None
+    if cache_state_out is not None:
+        from coastline_mlx.qwen4.session import snapshot_qwen4_cache
+
+        post_prefill_snap = snapshot_qwen4_cache(target_cache)
+        if mtp_state is not None:
+            post_prefill_ring_snap = mtp_state.snapshot()
+
     t_prefill_end = time.perf_counter()
     stats.prompt_sec = max(t_prefill_end - t_prefill_start, 1e-9)
     t_gen_start = t_prefill_end
 
-    # Yield first token emitted from prefill
-    gen_count = 1
-    stats.generation_tokens = 1
-    yield SpeculativeStep(
-        token=first_tok,
-        prompt_tokens=total_prompt,
-        generation_tokens=gen_count,
-        prompt_tps=stats.prompt_tps,
-        generation_tps=0.0,
-        peak_memory_gb=_get_peak_gb(),
-        cycle_index=0,
-        was_draft_accepted=False,
-    )
-    if first_tok in eos_set or gen_count >= int(max_tokens):
-        stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
-        stats.peak_memory_gb = _get_peak_gb()
-        stats.active_memory_gb = _get_active_gb()
-        return
-
-    cur_tok = first_tok
+    ingested_gen_tokens: List[int] = []
     cur_hidden = last_hidden
-    _maybe_extend_shortlist([first_tok])
-    cycle = 0
 
-    while gen_count < int(max_tokens):
-        cycle += 1
-        remaining = int(max_tokens) - gen_count
-        # Cap K to remaining tokens - 1 (verify always emits at least 1 token, up to K+1)
-        eff_k = min(K, max(1, remaining - 1)) if remaining > 1 else 0
+    try:
+        # Yield first token emitted from prefill
+        gen_count = 1
+        stats.generation_tokens = 1
+        yield SpeculativeStep(
+            token=first_tok,
+            prompt_tokens=total_prompt,
+            generation_tokens=gen_count,
+            prompt_tps=stats.prompt_tps,
+            generation_tps=0.0,
+            peak_memory_gb=_get_peak_gb(),
+            cycle_index=0,
+            was_draft_accepted=False,
+        )
+        if first_tok in eos_set or gen_count >= int(max_tokens):
+            stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+            stats.peak_memory_gb = _get_peak_gb()
+            stats.active_memory_gb = _get_active_gb()
+            return
 
-        if eff_k == 0:
-            # Final 1 token: plain B=1 decode step (no draft overhead needed!)
+        cur_tok = first_tok
+        seen_generated.add(int(first_tok))
+        _maybe_extend_shortlist([first_tok])
+        cycle = 0
+
+        while gen_count < int(max_tokens):
+            cycle += 1
+            remaining = int(max_tokens) - gen_count
+            # Cap K to remaining tokens - 1 (verify always emits at least 1 token, up to K+1)
+            eff_k = min(K, max(1, remaining - 1)) if remaining > 1 else 0
+
+            if eff_k == 0:
+                # Final 1 token: plain B=1 decode step (keep MTP state aligned for HotSessionPool!)
+                t_v0 = time.perf_counter()
+                inp_1 = mx.array([[cur_tok]], dtype=mx.int32)
+                lg_1, h_1 = target_model(inp_1, cache=target_cache, last_only=True, return_hidden=True, variant=variant)
+                if mtp_state is not None:
+                    _ = drafter.step_hidden(target_model.embed_tokens(inp_1), cur_hidden, mtp_cache)
+                lg_1_pen = _apply_presence_penalty(lg_1[0, 0], seen_generated, eff_presence)
+                if temp <= 0.0:
+                    nt_arr = mx.argmax(lg_1_pen, axis=-1)
+                    mx.eval(nt_arr, h_1, [c.state for c in mtp_cache])
+                    nt = int(nt_arr.item())
+                else:
+                    p_last = _compute_filtered_probs(lg_1_pen, temp=temp, top_p=top_p, top_k=top_k)
+                    mx.eval(p_last, h_1, [c.state for c in mtp_cache])
+                    nt = _sample_from_probs(p_last)
+                ingested_gen_tokens.append(int(cur_tok))
+                cur_hidden = h_1
+                if mtp_state is not None:
+                    mtp_state.last_hidden = cur_hidden
+                stats.total_verify_ms += (time.perf_counter() - t_v0) * 1000.0
+                gen_count += 1
+                stats.generation_tokens = gen_count
+                stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+                yield SpeculativeStep(
+                    token=nt,
+                    prompt_tokens=total_prompt,
+                    generation_tokens=gen_count,
+                    prompt_tps=stats.prompt_tps,
+                    generation_tps=stats.generation_tps,
+                    peak_memory_gb=_get_peak_gb(),
+                    cycle_index=cycle,
+                    was_draft_accepted=False,
+                )
+                break
+
+            # 2. Draft up to `eff_k` tokens via MTP-4bit (with optional zero-RAM shortlist & dynamic K)
+            draft_res = drafter.draft(
+                target_model,
+                cur_hidden,
+                cur_tok,
+                mtp_cache,
+                num_draft_tokens=eff_k,
+                temp=temp,
+                top_p=top_p,
+                top_k=top_k,
+                variant=variant,
+                profile_steps=profile_steps,
+                shortlist_tiles=shortlist_tiles,
+                shortlist_tiles_list=shortlist_tiles_list,
+                dynamic_mode=dynamic_mode,
+                conf_threshold=conf_threshold,
+                k_min=k_min,
+            )
+            actual_k = draft_res.actual_k
+            stats.total_draft_ms += draft_res.draft_ms
+            stats.total_mtp_layer_ms += draft_res.mtp_layer_ms
+            stats.total_draft_lm_head_ms += draft_res.lm_head_ms
+            stats.total_sync_ms += draft_res.sync_ms
+
+            # 3. Single batched Target Verification pass on `L = actual_k + 1` tokens with GDN snapshots
             t_v0 = time.perf_counter()
-            inp_1 = mx.array([[cur_tok]], dtype=mx.int32)
-            lg_1, h_1 = target_model(inp_1, cache=target_cache, last_only=True, return_hidden=True, variant=variant)
-            if temp <= 0.0:
-                nt_arr = mx.argmax(lg_1[0, 0], axis=-1)
-                mx.eval(nt_arr, h_1)
-                nt = int(nt_arr.item())
-            else:
-                p_last = _compute_filtered_probs(lg_1[0, 0], temp=temp, top_p=top_p, top_k=top_k)
-                mx.eval(p_last, h_1)
-                nt = _sample_from_probs(p_last)
-            stats.total_verify_ms += (time.perf_counter() - t_v0) * 1000.0
-            gen_count += 1
-            stats.generation_tokens = gen_count
-            stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
-            yield SpeculativeStep(
-                token=nt,
-                prompt_tokens=total_prompt,
-                generation_tokens=gen_count,
-                prompt_tps=stats.prompt_tps,
-                generation_tps=stats.generation_tps,
-                peak_memory_gb=_get_peak_gb(),
-                cycle_index=cycle,
-                was_draft_accepted=False,
-            )
-            break
-
-        # 2. Draft up to `eff_k` tokens via MTP-4bit (with optional zero-RAM shortlist & dynamic K)
-        draft_res = drafter.draft(
-            target_model,
-            cur_hidden,
-            cur_tok,
-            mtp_cache,
-            num_draft_tokens=eff_k,
-            temp=temp,
-            top_p=top_p,
-            top_k=top_k,
-            variant=variant,
-            profile_steps=profile_steps,
-            shortlist_tiles=shortlist_tiles,
-            shortlist_tiles_list=shortlist_tiles_list,
-            dynamic_mode=dynamic_mode,
-            conf_threshold=conf_threshold,
-            k_min=k_min,
-        )
-        actual_k = draft_res.actual_k
-        stats.total_draft_ms += draft_res.draft_ms
-        stats.total_mtp_layer_ms += draft_res.mtp_layer_ms
-        stats.total_draft_lm_head_ms += draft_res.lm_head_ms
-        stats.total_sync_ms += draft_res.sync_ms
-
-        # 3. Single batched Target Verification pass on `L = actual_k + 1` tokens with GDN snapshots
-        t_v0 = time.perf_counter()
-        if draft_res.tokens_arr is not None:
-            verify_ids = mx.concatenate(
-                [mx.array([[cur_tok]], dtype=mx.int32), draft_res.tokens_arr], axis=1
-            )  # [1, actual_k + 1] — zero mid-cycle sync!
-        else:
-            verify_ids = mx.array([[cur_tok] + draft_res.tokens], dtype=mx.int32)
-        verify_logits, verify_hiddens = target_model(
-            verify_ids,
-            cache=target_cache,
-            last_only=False,
-            return_hidden=True,
-            capture_snapshots=True,
-            variant=variant,
-        )
-
-        if temp <= 0.0:
-            target_preds = mx.argmax(verify_logits[0], axis=-1)  # [actual_k + 1]
             if draft_res.tokens_arr is not None:
-                mx.eval(draft_res.tokens_arr, target_preds, verify_hiddens)
-                t_v1 = time.perf_counter()
-                draft_tok_list = [int(x) for x in draft_res.tokens_arr[0].tolist()]
+                verify_ids = mx.concatenate(
+                    [mx.array([[cur_tok]], dtype=mx.int32), draft_res.tokens_arr], axis=1
+                )  # [1, actual_k + 1] — zero mid-cycle sync!
             else:
-                mx.eval(target_preds, verify_hiddens)
-                t_v1 = time.perf_counter()
-                draft_tok_list = draft_res.tokens
-            pred_list = [int(x) for x in target_preds.tolist()]
-
-            n_accepted = 0
-            for i in range(actual_k):
-                if pred_list[i] == draft_tok_list[i]:
-                    n_accepted += 1
-                else:
-                    break
-            bonus_tok = pred_list[n_accepted]
-        else:
-            mx.eval(verify_logits, verify_hiddens)
-            t_v1 = time.perf_counter()
-            assert draft_res.probs is not None
-            draft_tok_list = draft_res.tokens
-            n_accepted = 0
-            bonus_tok = -1
-            for i in range(actual_k):
-                p_tgt = _compute_filtered_probs(
-                    verify_logits[0, i], temp=temp, top_p=top_p, top_k=top_k
-                )
-                p_dft = draft_res.probs[i]
-                d_tok = draft_tok_list[i]
-                u = float(mx.random.uniform().item())
-                if shortlist_row_ids is not None and draft_res.slot_indices is not None:
-                    accepted, res_probs = exact_shortlist_rejection_step(
-                        p_tgt,
-                        p_dft,
-                        shortlist_row_ids,
-                        draft_token=d_tok,
-                        draft_slot_idx=draft_res.slot_indices[i],
-                        u=u,
-                    )
-                    if accepted:
-                        n_accepted += 1
-                    else:
-                        assert res_probs is not None
-                        bonus_tok = _sample_from_probs(res_probs)
-                        break
-                else:
-                    pt_d = float(p_tgt[d_tok].item())
-                    pd_d = float(p_dft[d_tok].item())
-                    accept_prob = min(1.0, pt_d / max(pd_d, 1e-30))
-                    if u < accept_prob:
-                        n_accepted += 1
-                    else:
-                        residual = mx.maximum(p_tgt - p_dft, 0.0)
-                        res_sum = float(mx.sum(residual).item())
-                        if res_sum > 1e-12:
-                            bonus_tok = _sample_from_probs(residual / res_sum)
-                        else:
-                            bonus_tok = _sample_from_probs(p_tgt)
-                        break
-            if bonus_tok < 0:
-                p_bonus = _compute_filtered_probs(
-                    verify_logits[0, actual_k], temp=temp, top_p=top_p, top_k=top_k
-                )
-                bonus_tok = _sample_from_probs(p_bonus)
-
-        stats.total_verify_ms += (t_v1 - t_v0) * 1000.0
-
-        # 4. Exact O(1) rollback of all 48 GDN + 16 Full Attention caches to `n_accepted`
-        t_rb0 = time.perf_counter()
-        rollback_hybrid_cache(target_cache, n_accepted=n_accepted, num_draft_tokens=actual_k)
-        next_hidden = mx.contiguous(verify_hiddens[:, n_accepted : n_accepted + 1, :])
-        accepted_hiddens_for_mtp = (
-            mx.contiguous(verify_hiddens[:, :n_accepted, :]) if n_accepted > 0 else None
-        )
-        if profile_steps:
-            mx.eval(next_hidden, [c.state for c in target_cache])
-            mx.synchronize()
-            t_rb1 = time.perf_counter()
-            stats.total_rollback_ms += (t_rb1 - t_rb0) * 1000.0
-            t_ms0 = time.perf_counter()
-            if n_accepted > 0 and accepted_hiddens_for_mtp is not None:
-                drafter.sync_accepted(
-                    target_model,
-                    draft_tok_list[:n_accepted],
-                    accepted_hiddens_for_mtp,
-                    mtp_cache,
-                )
-                mx.eval([c.state for c in mtp_cache])
-                mx.synchronize()
-            stats.total_mtp_sync_ms += (time.perf_counter() - t_ms0) * 1000.0
-        else:
-            # Combined rollback + MTP sync pipelined asynchronously via mx.async_eval!
-            # Starts immediately on GPU (freeing snapshots before next verify) while CPU yields
-            # tokens and queues the next draft + verify graph with zero inter-cycle stall!
-            if n_accepted > 0 and accepted_hiddens_for_mtp is not None:
-                drafter.sync_accepted(
-                    target_model,
-                    draft_tok_list[:n_accepted],
-                    accepted_hiddens_for_mtp,
-                    mtp_cache,
-                )
-            mx.async_eval(next_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
-            t_rb1 = time.perf_counter()
-            stats.total_rollback_ms += (t_rb1 - t_rb0) * 1000.0
-
-        stats.cycles += 1
-        stats.total_drafted += actual_k
-        stats.total_accepted_draft += n_accepted
-        if n_accepted < len(stats.accepted_hist):
-            stats.accepted_hist[n_accepted] += 1
-        if actual_k < len(stats.k_hist):
-            stats.k_hist[actual_k] += 1
-
-        # 6. Yield accepted draft tokens + bonus/corrected token
-        emitted = draft_tok_list[:n_accepted] + [bonus_tok]
-        _maybe_extend_shortlist(emitted)
-        hit_eos = False
-        for idx_e, tok_id in enumerate(emitted):
-            if gen_count >= int(max_tokens):
-                break
-            gen_count += 1
-            stats.generation_tokens = gen_count
-            stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
-            yield SpeculativeStep(
-                token=tok_id,
-                prompt_tokens=total_prompt,
-                generation_tokens=gen_count,
-                prompt_tps=stats.prompt_tps,
-                generation_tps=stats.generation_tps,
-                peak_memory_gb=_get_peak_gb(),
-                cycle_index=cycle,
-                was_draft_accepted=(idx_e < n_accepted),
+                verify_ids = mx.array([[cur_tok] + draft_res.tokens], dtype=mx.int32)
+            verify_logits, verify_hiddens = target_model(
+                verify_ids,
+                cache=target_cache,
+                last_only=False,
+                return_hidden=True,
+                capture_snapshots=True,
+                variant=variant,
             )
-            if tok_id in eos_set:
-                hit_eos = True
+
+            if temp <= 0.0:
+                if eff_presence != 0.0:
+                    if draft_res.tokens_arr is not None:
+                        mx.eval(draft_res.tokens_arr, verify_logits, verify_hiddens)
+                        t_v1 = time.perf_counter()
+                        draft_tok_list = [int(x) for x in draft_res.tokens_arr[0].tolist()]
+                    else:
+                        mx.eval(verify_logits, verify_hiddens)
+                        t_v1 = time.perf_counter()
+                        draft_tok_list = draft_res.tokens
+                    step_seen = set(seen_generated)
+                    n_accepted = 0
+                    bonus_tok = -1
+                    for i in range(actual_k):
+                        lg_i = _apply_presence_penalty(verify_logits[0, i], step_seen, eff_presence)
+                        pred_i = int(mx.argmax(lg_i, axis=-1).item())
+                        if pred_i == draft_tok_list[i]:
+                            n_accepted += 1
+                            step_seen.add(pred_i)
+                        else:
+                            bonus_tok = pred_i
+                            break
+                    if bonus_tok < 0:
+                        lg_b = _apply_presence_penalty(verify_logits[0, actual_k], step_seen, eff_presence)
+                        bonus_tok = int(mx.argmax(lg_b, axis=-1).item())
+                else:
+                    target_preds = mx.argmax(verify_logits[0], axis=-1)  # [actual_k + 1]
+                    if draft_res.tokens_arr is not None:
+                        mx.eval(draft_res.tokens_arr, target_preds, verify_hiddens)
+                        t_v1 = time.perf_counter()
+                        draft_tok_list = [int(x) for x in draft_res.tokens_arr[0].tolist()]
+                    else:
+                        mx.eval(target_preds, verify_hiddens)
+                        t_v1 = time.perf_counter()
+                        draft_tok_list = draft_res.tokens
+                    pred_list = [int(x) for x in target_preds.tolist()]
+
+                    n_accepted = 0
+                    for i in range(actual_k):
+                        if pred_list[i] == draft_tok_list[i]:
+                            n_accepted += 1
+                        else:
+                            break
+                    bonus_tok = pred_list[n_accepted]
+            else:
+                mx.eval(verify_logits, verify_hiddens)
+                t_v1 = time.perf_counter()
+                assert draft_res.probs is not None
+                draft_tok_list = draft_res.tokens
+                step_seen = set(seen_generated) if eff_presence != 0.0 else None
+                n_accepted = 0
+                bonus_tok = -1
+                for i in range(actual_k):
+                    p_tgt = _compute_filtered_probs(
+                        verify_logits[0, i],
+                        temp=temp,
+                        top_p=top_p,
+                        top_k=top_k,
+                        presence_penalty=eff_presence,
+                        seen_tokens=step_seen,
+                    )
+                    p_dft = draft_res.probs[i]
+                    d_tok = draft_tok_list[i]
+                    u = float(mx.random.uniform().item())
+                    if shortlist_row_ids is not None and draft_res.slot_indices is not None:
+                        accepted, res_probs = exact_shortlist_rejection_step(
+                            p_tgt,
+                            p_dft,
+                            shortlist_row_ids,
+                            draft_token=d_tok,
+                            draft_slot_idx=draft_res.slot_indices[i],
+                            u=u,
+                        )
+                        if accepted:
+                            n_accepted += 1
+                            if step_seen is not None:
+                                step_seen.add(int(d_tok))
+                        else:
+                            assert res_probs is not None
+                            bonus_tok = _sample_from_probs(res_probs)
+                            break
+                    else:
+                        pt_d = float(p_tgt[d_tok].item())
+                        pd_d = float(p_dft[d_tok].item())
+                        accept_prob = min(1.0, pt_d / max(pd_d, 1e-30))
+                        if u < accept_prob:
+                            n_accepted += 1
+                            if step_seen is not None:
+                                step_seen.add(int(d_tok))
+                        else:
+                            residual = mx.maximum(p_tgt - p_dft, 0.0)
+                            res_sum = float(mx.sum(residual).item())
+                            if res_sum > 1e-12:
+                                bonus_tok = _sample_from_probs(residual / res_sum)
+                            else:
+                                bonus_tok = _sample_from_probs(p_tgt)
+                            break
+                if bonus_tok < 0:
+                    p_bonus = _compute_filtered_probs(
+                        verify_logits[0, actual_k],
+                        temp=temp,
+                        top_p=top_p,
+                        top_k=top_k,
+                        presence_penalty=eff_presence,
+                        seen_tokens=step_seen,
+                    )
+                    bonus_tok = _sample_from_probs(p_bonus)
+
+            stats.total_verify_ms += (t_v1 - t_v0) * 1000.0
+
+            # 4. Exact O(1) rollback of all 48 GDN + 16 Full Attention caches to `n_accepted`
+            t_rb0 = time.perf_counter()
+            rollback_hybrid_cache(target_cache, n_accepted=n_accepted, num_draft_tokens=actual_k)
+            next_hidden = mx.contiguous(verify_hiddens[:, n_accepted : n_accepted + 1, :])
+            accepted_hiddens_for_mtp = (
+                mx.contiguous(verify_hiddens[:, :n_accepted, :]) if n_accepted > 0 else None
+            )
+            if profile_steps:
+                mx.eval(next_hidden, [c.state for c in target_cache])
+                mx.synchronize()
+                t_rb1 = time.perf_counter()
+                stats.total_rollback_ms += (t_rb1 - t_rb0) * 1000.0
+                t_ms0 = time.perf_counter()
+                if n_accepted > 0 and accepted_hiddens_for_mtp is not None:
+                    drafter.sync_accepted(
+                        target_model,
+                        draft_tok_list[:n_accepted],
+                        accepted_hiddens_for_mtp,
+                        mtp_cache,
+                    )
+                    mx.eval([c.state for c in mtp_cache])
+                    mx.synchronize()
+                stats.total_mtp_sync_ms += (time.perf_counter() - t_ms0) * 1000.0
+            else:
+                if n_accepted > 0 and accepted_hiddens_for_mtp is not None:
+                    drafter.sync_accepted(
+                        target_model,
+                        draft_tok_list[:n_accepted],
+                        accepted_hiddens_for_mtp,
+                        mtp_cache,
+                    )
+                mx.async_eval(next_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
+                t_rb1 = time.perf_counter()
+                stats.total_rollback_ms += (t_rb1 - t_rb0) * 1000.0
+
+            # Exact tokens now permanently ingested in `target_cache` (and synced in `mtp_cache`!)
+            ingested_gen_tokens.append(int(cur_tok))
+            if n_accepted > 0:
+                ingested_gen_tokens.extend(int(t) for t in draft_tok_list[:n_accepted])
+            cur_hidden = next_hidden
+            if mtp_state is not None:
+                mtp_state.last_hidden = cur_hidden
+
+            stats.cycles += 1
+            stats.total_drafted += actual_k
+            stats.total_accepted_draft += n_accepted
+            if n_accepted < len(stats.accepted_hist):
+                stats.accepted_hist[n_accepted] += 1
+            if actual_k < len(stats.k_hist):
+                stats.k_hist[actual_k] += 1
+
+            # 6. Yield accepted draft tokens + bonus/corrected token
+            emitted = draft_tok_list[:n_accepted] + [bonus_tok]
+            for tok_id in emitted:
+                seen_generated.add(int(tok_id))
+            _maybe_extend_shortlist(emitted)
+            hit_eos = False
+            for idx_e, tok_id in enumerate(emitted):
+                if gen_count >= int(max_tokens):
+                    break
+                gen_count += 1
+                stats.generation_tokens = gen_count
+                stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+                yield SpeculativeStep(
+                    token=tok_id,
+                    prompt_tokens=total_prompt,
+                    generation_tokens=gen_count,
+                    prompt_tps=stats.prompt_tps,
+                    generation_tps=stats.generation_tps,
+                    peak_memory_gb=_get_peak_gb(),
+                    cycle_index=cycle,
+                    was_draft_accepted=(idx_e < n_accepted),
+                )
+                if tok_id in eos_set:
+                    hit_eos = True
+                    break
+
+            if hit_eos:
                 break
 
-        if hit_eos:
-            break
-
-        cur_tok = bonus_tok
-        cur_hidden = next_hidden
-        if cycle % 32 == 0:
-            mx.clear_cache()
+            cur_tok = bonus_tok
+            if cycle % 32 == 0:
+                mx.clear_cache()
+    finally:
+        if mtp_state is not None:
+            mtp_state.last_hidden = cur_hidden
+        if cache_state_out is not None:
+            mx.eval(cur_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
+            cache_state_out["cache"] = target_cache
+            cache_state_out["prefix_len"] = prefix_len
+            cache_state_out["prompt_tokens"] = total_prompt
+            cache_state_out["ingested_gen_tokens"] = list(ingested_gen_tokens)
+            if post_prefill_snap is not None:
+                cache_state_out["post_prefill_snap"] = post_prefill_snap
+            if post_prefill_ring_snap is not None:
+                cache_state_out["post_prefill_ring_snap"] = post_prefill_ring_snap
 
     stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
     stats.peak_memory_gb = _get_peak_gb()
@@ -1298,9 +1499,11 @@ def sample_next_token(
     temp: float = 0.0,
     top_p: float = 0.95,
     top_k: int = 20,
+    presence_penalty: float = 0.0,
+    seen_tokens: Optional[Set[int]] = None,
 ) -> mx.array:
     """Sample a single token ID (shape `(1,)`) from `(1, V)` logits."""
-    logits_1d = logits.reshape(-1)
+    logits_1d = _apply_presence_penalty(logits.reshape(-1), seen_tokens, float(presence_penalty or 0.0))
     if temp <= 0.0:
         return mx.argmax(logits_1d, axis=-1).reshape(1)
 
@@ -1381,6 +1584,7 @@ def stream_generate_tokens(
     temp: float = 0.0,
     top_p: float = 0.95,
     top_k: int = 20,
+    presence_penalty: float = 0.0,
     eos_token_ids: Optional[Set[int]] = None,
     prefill_step_size: int = 512,
     tail_absorb: Optional[int] = None,
@@ -1419,11 +1623,20 @@ def stream_generate_tokens(
     suffix_arr = prompt_arr[prefix_len:]
     suffix_len = int(suffix_arr.shape[0])
     eos_set = eos_token_ids or set()
+    eff_presence = float(presence_penalty or 0.0)
+    seen_generated: Set[int] = set()
     ingested_gen_tokens: List[int] = []
 
     def _decode_step(tok_1d: mx.array) -> mx.array:
         logits = model(tok_1d[None, :], cache=cache, last_only=True, variant=variant)
-        return sample_next_token(logits[:, -1, :], temp=temp, top_p=top_p, top_k=top_k)
+        return sample_next_token(
+            logits[:, -1, :],
+            temp=temp,
+            top_p=top_p,
+            top_k=top_k,
+            presence_penalty=eff_presence,
+            seen_tokens=seen_generated if eff_presence != 0.0 else None,
+        )
 
     t_prefill_start = time.perf_counter()
     if getattr(model, "_supports_tail_absorb_last_only", False):
@@ -1447,7 +1660,7 @@ def stream_generate_tokens(
             pos += prefill_step_size
         y = _decode_step(suffix_arr[-1:])
     post_prefill_snap: Optional[Any] = None
-    if cache_state_out is not None and hasattr(cache, "layer_caches") and hasattr(cache, "ple_cache"):
+    if cache_state_out is not None:
         from coastline_mlx.qwen4.session import snapshot_qwen4_cache
 
         mx.eval(y)
@@ -1469,7 +1682,7 @@ def stream_generate_tokens(
         for n in range(int(max_tokens)):
             next_y = None
             in_flight_tok = None
-            if n + 1 < int(max_tokens):
+            if eff_presence == 0.0 and n + 1 < int(max_tokens):
                 next_y = _decode_step(y)
                 mx.async_eval(next_y)
 
@@ -1481,6 +1694,11 @@ def stream_generate_tokens(
                 t_gen_start = t_prefill_end
 
             tok_id = int(y.item())
+            if eff_presence != 0.0:
+                seen_generated.add(tok_id)
+                if n + 1 < int(max_tokens) and tok_id not in eos_set:
+                    next_y = _decode_step(y)
+                    mx.async_eval(next_y)
             if next_y is not None:
                 in_flight_tok = tok_id
             gen_count = n + 1
@@ -1537,6 +1755,7 @@ __all__ = [
     "exact_shortlist_rejection_step",
     "CoastlineMTPDrafter",
     "DraftResult",
+    "MTPStateHandle",
     "SpeculativeStep",
     "SpeculativeStats",
     "load_coastline_mtp",

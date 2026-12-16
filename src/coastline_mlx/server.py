@@ -24,9 +24,11 @@ from coastline_mlx.inkling2 import (
     speculative_stream_generate_inkling2,
     stream_generate_inkling2,
 )
+from coastline_mlx.loyal import LoyalQwen38Model
 from coastline_mlx.model import CoastlineQwen38Model
 from coastline_mlx.mtp import (
     CoastlineMTPDrafter,
+    MTPStateHandle,
     SpeculativeStats,
     speculative_stream_generate,
     stream_generate_tokens,
@@ -158,6 +160,7 @@ class ChatCompletionRequest(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     top_p: float = Field(default=0.95, gt=0.0, le=1.0)
     top_k: int = Field(default=20, ge=0)
+    presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, ge=1)
     max_completion_tokens: Optional[int] = Field(default=None, ge=1)
     stop: Optional[Union[str, List[str]]] = None
@@ -176,6 +179,7 @@ class CompletionRequest(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     top_p: float = Field(default=0.95, gt=0.0, le=1.0)
     top_k: int = Field(default=20, ge=0)
+    presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
     max_tokens: int = Field(default=512, ge=1)
     stop: Optional[Union[str, List[str]]] = None
     stream: bool = False
@@ -272,7 +276,7 @@ class CoastlineEngine:
         model_id: str,
         drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter, CoastlineQwen4DFlashDrafter]] = None,
         speculative_mode: str = "auto",
-        mtp_steps: int = 5,
+        mtp_steps: Optional[int] = None,
         mtp_shortlist: int = 32768,
         mtp_dynamic: str = "fixed",
         mtp_conf_thresh: float = 0.45,
@@ -287,13 +291,17 @@ class CoastlineEngine:
         self.speculative_mode = str(speculative_mode).lower()
         self.is_inkling2 = isinstance(model, CoastlineInkling2Model)
         self.is_qwen4 = isinstance(model, CoastlineQwen4Model)
+        self.is_loyal = isinstance(model, LoyalQwen38Model)
         self.is_dflash = isinstance(drafter, CoastlineQwen4DFlashDrafter)
         self.tokenizer = tokenizer
         self.eos_token_ids = set(eos_token_ids)
         self.model_id = str(model_id)
         self.created_ts = int(time.time())
 
-        self.mtp_steps = int(mtp_steps)
+        # Empirically optimal default K=3 fixed on Loyal 6GB (+52% Tool / +34% Code / +27% Math, 0 regressions),
+        # K=5 fixed on Coastline-Qwen3.8-27B-1.77bit.
+        default_k = 3 if self.is_loyal else 5
+        self.mtp_steps = int(default_k if mtp_steps is None else mtp_steps)
         self.mtp_shortlist = int(mtp_shortlist)
         self.mtp_dynamic = str(mtp_dynamic)
         self.mtp_conf_thresh = float(mtp_conf_thresh)
@@ -316,12 +324,52 @@ class CoastlineEngine:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
         self._session_pool: Optional[HotSessionPool] = (
             HotSessionPool(max_slots=max(1, int(session_max_slots)), max_checkpoints=3)
-            if (session_cache and self.is_qwen4)
+            if (session_cache and (self.is_qwen4 or self.is_loyal))
             else None
         )
 
     def warmup(self, *, prefill_len: int = 512, decode_steps: int = 2) -> Dict[str, float]:
         """Pre-warm Metal shaders on the owning worker thread before accepting requests."""
+        if self.is_loyal:
+            def _run_loyal_warmup() -> Dict[str, float]:
+                t0 = time.perf_counter()
+                # Compile all 3 prefill buckets (L=16 MMA_64x16, L=32 MMA_64x32, L=80 dequant+matmul)
+                # so Turn 1 AND HotSessionPool Turn 2 suffixes have zero Metal JIT stalls.
+                for w_len in (16, 32, 80):
+                    wc = self.model.make_cache()
+                    h_w = self.model.forward_hidden(mx.arange(1, 1 + w_len, dtype=mx.int32)[None, :], cache=wc)
+                    mx.eval(h_w)
+                    del wc, h_w
+                w_ids = mx.arange(1, 17, dtype=mx.int32)
+                for _ in stream_generate_tokens(self.model, w_ids, max_tokens=2, temp=0.0):
+                    pass
+                t1 = time.perf_counter()
+                if self.drafter is not None:
+                    for _ in speculative_stream_generate(
+                        self.model,
+                        self.drafter,
+                        w_ids,
+                        max_tokens=self.mtp_steps + 2,
+                        num_draft_tokens=self.mtp_steps,
+                        temp=0.0,
+                        shortlist_size=self.mtp_shortlist,
+                        dynamic_mode=self.mtp_dynamic,
+                    ):
+                        pass
+                mx.synchronize()
+                mx.clear_cache()
+                if hasattr(mx, "reset_peak_memory"):
+                    mx.reset_peak_memory()
+                t2 = time.perf_counter()
+                return {
+                    "prefill_ms": (t1 - t0) * 1000.0,
+                    "decode_ms": (t2 - t1) * 1000.0,
+                    "dflash_ms": 0.0,
+                    "total_ms": (t2 - t0) * 1000.0,
+                }
+
+            return self._executor.submit(_run_loyal_warmup).result()
+
         if not self.is_qwen4:
             return {"total_ms": 0.0}
 
@@ -419,6 +467,7 @@ class CoastlineEngine:
         top_k: int,
         stop_strings: List[str],
         seed: Optional[int],
+        presence_penalty: float = 0.0,
         cancel_event: Optional[threading.Event] = None,
         structured_chat: bool = False,
         starts_in_thinking: bool = False,
@@ -431,12 +480,13 @@ class CoastlineEngine:
         prompt_len = len(prompt_ids)
         acquired = None
         state_out: Optional[Dict[str, Any]] = None
-        if self._session_pool is not None and self.is_qwen4:
-            make_ring = (
-                (lambda: self.drafter.make_ring())
-                if isinstance(self.drafter, CoastlineQwen4DFlashDrafter)
-                else None
-            )
+        if self._session_pool is not None and (self.is_qwen4 or self.is_loyal):
+            if isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
+                make_ring = lambda: self.drafter.make_ring()
+            elif isinstance(self.drafter, CoastlineMTPDrafter):
+                make_ring = lambda: MTPStateHandle(self.drafter)
+            else:
+                make_ring = None
             acquired = self._session_pool.acquire(
                 prompt_ids,
                 make_cache_fn=self.model.make_cache,
@@ -501,12 +551,17 @@ class CoastlineEngine:
                 temp=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                presence_penalty=presence_penalty,
                 eos_token_ids=self.eos_token_ids,
                 shortlist_size=self.mtp_shortlist,
                 dynamic_mode=self.mtp_dynamic,
                 conf_threshold=self.mtp_conf_thresh,
                 k_min=self.mtp_k_min,
                 k_max=self.mtp_k_max,
+                cache=acquired.cache if acquired is not None else None,
+                mtp_state=acquired.ring if (acquired is not None and isinstance(acquired.ring, MTPStateHandle)) else None,
+                prefix_len=acquired.prefix_len if acquired is not None else 0,
+                cache_state_out=state_out,
                 stats_out=stats,
             )
         else:
@@ -517,6 +572,7 @@ class CoastlineEngine:
                 temp=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                presence_penalty=presence_penalty,
                 eos_token_ids=self.eos_token_ids,
                 cache=acquired.cache if acquired is not None else None,
                 prefix_len=acquired.prefix_len if acquired is not None else 0,
@@ -709,6 +765,7 @@ class CoastlineEngine:
         top_k: int,
         stop_strings: List[str],
         seed: Optional[int],
+        presence_penalty: float = 0.0,
     ) -> Tuple[str, str, int, int, float]:
         """Run a full non-streaming generation under the single-GPU lock."""
         def _run() -> Tuple[str, str, int, int, float]:
@@ -723,6 +780,7 @@ class CoastlineEngine:
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                presence_penalty=presence_penalty,
                 stop_strings=stop_strings,
                 seed=seed,
             ):
@@ -749,6 +807,7 @@ class CoastlineEngine:
         top_k: int,
         stop_strings: List[str],
         seed: Optional[int],
+        presence_penalty: float = 0.0,
         starts_in_thinking: bool = False,
         parse_tools: bool = False,
         param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
@@ -770,6 +829,7 @@ class CoastlineEngine:
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                presence_penalty=presence_penalty,
                 stop_strings=stop_strings,
                 seed=seed,
                 structured_chat=True,
@@ -814,6 +874,7 @@ class CoastlineEngine:
         top_k: int,
         stop_strings: List[str],
         seed: Optional[int],
+        presence_penalty: float = 0.0,
         structured_chat: bool = False,
         starts_in_thinking: bool = False,
         parse_tools: bool = False,
@@ -833,6 +894,7 @@ class CoastlineEngine:
                         temperature=temperature,
                         top_p=top_p,
                         top_k=top_k,
+                        presence_penalty=presence_penalty,
                         stop_strings=stop_strings,
                         seed=seed,
                         cancel_event=cancel_event,
@@ -929,7 +991,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             preserve_thinking=req.preserve_thinking,
             chat_template_kwargs=req.chat_template_kwargs,
         )
-        starts_in_thinking = prompt_text.endswith("<think>")
+        starts_in_thinking = prompt_text.rstrip(" \t\r\n").endswith("<think>")
         prompt_ids = engine.encode_prompt(prompt_text)
         max_tokens = (
             req.max_completion_tokens
@@ -948,6 +1010,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
+                presence_penalty=req.presence_penalty,
                 stop_strings=stop_strings,
                 seed=req.seed,
                 starts_in_thinking=starts_in_thinking,
@@ -999,6 +1062,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
+                presence_penalty=req.presence_penalty,
                 stop_strings=stop_strings,
                 seed=req.seed,
                 structured_chat=True,
@@ -1142,6 +1206,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
+                presence_penalty=req.presence_penalty,
                 stop_strings=stop_strings,
                 seed=req.seed,
             )
@@ -1179,6 +1244,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
+                presence_penalty=req.presence_penalty,
                 stop_strings=stop_strings,
                 seed=req.seed,
             ):

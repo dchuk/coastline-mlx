@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from coastline_mlx.hub import (
     DEFAULT_INKLING2_MODEL_ID,
+    DEFAULT_LOYAL_MODEL_ID,
     DEFAULT_MODEL_ID,
     DEFAULT_MTP_MODEL_ID,
     DEFAULT_QWEN4_MODEL_ID,
@@ -32,6 +33,14 @@ from coastline_mlx.layers import (
     CoastlineQuantEmbedding,
     CoastlineQuantLinear,
     CoastlineQuantLMHead,
+)
+from coastline_mlx.loyal import (
+    LoyalQ2KEmbedding,
+    LoyalQ3KLMHead,
+    LoyalQwen38Model,
+    LoyalTernaryLinear,
+    is_loyal_gguf_source,
+    load_loyal_gguf,
 )
 from coastline_mlx.model import (
     CoastlineDecoderLayer,
@@ -78,6 +87,7 @@ __all__ = [
     "DEFAULT_MODEL_ID",
     "DEFAULT_QWEN4_MODEL_ID",
     "DEFAULT_INKLING2_MODEL_ID",
+    "DEFAULT_LOYAL_MODEL_ID",
     "DEFAULT_MTP_MODEL_ID",
     "detect_model_arch",
     "resolve_model_dir",
@@ -119,6 +129,12 @@ __all__ = [
     "load_coastline_inkling2_drafter",
     "stream_generate_inkling2",
     "speculative_stream_generate_inkling2",
+    "LoyalTernaryLinear",
+    "LoyalQ2KEmbedding",
+    "LoyalQ3KLMHead",
+    "LoyalQwen38Model",
+    "is_loyal_gguf_source",
+    "load_loyal_gguf",
     "CoastlineMTPDrafter",
     "DraftResult",
     "SpeculativeStep",

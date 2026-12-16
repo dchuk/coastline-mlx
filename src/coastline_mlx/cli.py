@@ -20,6 +20,7 @@ from coastline_mlx.inkling2 import (
     speculative_stream_generate_inkling2,
     stream_generate_inkling2,
 )
+from coastline_mlx.loyal import LoyalQwen38Model
 from coastline_mlx.mtp import (
     SpeculativeStats,
     sample_next_token,
@@ -115,8 +116,8 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--mtp-steps",
         type=int,
-        default=5,
-        help="Speculative draft tokens per verification cycle (default: 5)",
+        default=None,
+        help="Speculative draft tokens per verification cycle (default: 3 for Loyal 6GB, 5 for Coastline Qwen3.8)",
     )
     p.add_argument(
         "--mtp-shortlist",
@@ -205,6 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (default: 0.0 greedy)")
     p_chat.add_argument("--top-p", type=float, default=0.95, help="Nucleus sampling top-p (default: 0.95)")
     p_chat.add_argument("--top-k", type=int, default=20, help="Top-k sampling cutoff (default: 20)")
+    p_chat.add_argument("--presence-penalty", type=float, default=0.0, help="OpenAI presence penalty (default: 0.0; 1.5 recommended for Loyal 6GB)")
     p_chat.add_argument("--seed", type=int, default=42, help="PRNG seed (default: 42)")
     p_chat.add_argument(
         "--no-chat-template",
@@ -244,6 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (default: 0.0 greedy)")
     p_gen.add_argument("--top-p", type=float, default=0.95, help="Nucleus sampling top-p (default: 0.95)")
     p_gen.add_argument("--top-k", type=int, default=20, help="Top-k sampling cutoff (default: 20)")
+    p_gen.add_argument("--presence-penalty", type=float, default=0.0, help="OpenAI presence penalty (default: 0.0; 1.5 recommended for Loyal 6GB)")
     p_gen.add_argument("--seed", type=int, default=42, help="PRNG seed (default: 42)")
     p_gen.add_argument(
         "--no-chat-template",
@@ -298,11 +301,14 @@ def _stream_single_turn(
     last_step: Any = None
     spec_stats: Any = None
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
+    is_loyal = isinstance(model, LoyalQwen38Model)
+    eff_mtp_steps = int(args.mtp_steps) if args.mtp_steps is not None else (3 if is_loyal else 5)
+    eff_presence = float(getattr(args, "presence_penalty", 0.0) or 0.0)
 
     if is_inkling2:
         if isinstance(drafter, CoastlineInkling2Drafter):
             spec_stats = Inkling2SpecStats()
-            k_d = min(max(int(args.mtp_steps), 1), 7)
+            k_d = min(max(eff_mtp_steps, 1), 7)
             gen_iter: Any = speculative_stream_generate_inkling2(
                 model,
                 drafter,
@@ -347,10 +353,11 @@ def _stream_single_turn(
             drafter,
             prompt_ids,
             max_tokens=args.max_tokens,
-            num_draft_tokens=args.mtp_steps,
+            num_draft_tokens=eff_mtp_steps,
             temp=args.temp,
             top_p=args.top_p,
             top_k=args.top_k,
+            presence_penalty=eff_presence,
             eos_token_ids=eos_ids,
             shortlist_size=args.mtp_shortlist,
             dynamic_mode=args.mtp_dynamic,
@@ -367,6 +374,7 @@ def _stream_single_turn(
             temp=args.temp,
             top_p=args.top_p,
             top_k=args.top_k,
+            presence_penalty=eff_presence,
             eos_token_ids=eos_ids,
         )
 
@@ -428,7 +436,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         default_max_tokens=args.default_max_tokens,
         session_cache=args.session_cache,
     )
-    if args.warmup and engine.is_qwen4:
+    if args.warmup and (engine.is_qwen4 or engine.is_loyal):
         w = engine.warmup()
         print(
             f"[Coastline Server] Boot Metal shader warmup complete in {w['total_ms']:.0f} ms "
@@ -582,8 +590,10 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         verbose=True,
     )
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
+    is_loyal = isinstance(model, LoyalQwen38Model)
     is_dflash = isinstance(drafter, CoastlineQwen4DFlashDrafter)
-    k_ink = min(max(int(args.mtp_steps), 1), 6)
+    eff_mtp_steps = int(args.mtp_steps) if args.mtp_steps is not None else (3 if is_loyal else 5)
+    k_ink = min(max(eff_mtp_steps, 1), 6)
 
     # Warmup compile all Metal pipelines
     print("[Bench] Warming up Apple Silicon Metal pipelines...")
@@ -620,8 +630,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 model,
                 drafter,
                 warm_ids,
-                max_tokens=args.mtp_steps + 2,
-                num_draft_tokens=args.mtp_steps,
+                max_tokens=eff_mtp_steps + 2,
+                num_draft_tokens=eff_mtp_steps,
                 temp=0.0,
                 shortlist_size=args.mtp_shortlist,
                 dynamic_mode=args.mtp_dynamic,
@@ -741,7 +751,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 drafter,
                 pids,
                 max_tokens=tg_len,
-                num_draft_tokens=args.mtp_steps,
+                num_draft_tokens=eff_mtp_steps,
                 temp=0.0,
                 eos_token_ids=eos_ids,
                 shortlist_size=args.mtp_shortlist,
@@ -790,7 +800,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     summary = {
         "model": str(args.model),
         "mtp_enabled": drafter is not None,
-        "mtp_steps": args.mtp_steps if drafter is not None else 0,
+        "mtp_steps": eff_mtp_steps if drafter is not None else 0,
         "mtp_shortlist": args.mtp_shortlist if drafter is not None else 0,
         "mtp_dynamic": args.mtp_dynamic if drafter is not None else "none",
         "pp_len": pp_len,

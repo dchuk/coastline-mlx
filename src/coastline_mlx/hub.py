@@ -13,6 +13,12 @@ from coastline_mlx.inkling2 import (
     load_coastline_inkling2_drafter,
     resolve_inkling2_weight_path,
 )
+from coastline_mlx.loyal import (
+    DEFAULT_LOYAL_MODEL_ID,
+    LoyalQwen38Model,
+    is_loyal_gguf_source,
+    load_loyal_gguf,
+)
 from coastline_mlx.model import (
     CoastlineQwen38Model,
     _resolve_safetensors_path,
@@ -144,7 +150,7 @@ def _find_qwen4_dflash_source(
 def load_eos_token_ids(
     model_dir: Path,
     tokenizer: Any,
-    model: Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model],
+    model: Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model, LoyalQwen38Model],
 ) -> Set[int]:
     """Collect all EOS / stop token IDs from generation_config, config, and tokenizer."""
     eos: Set[int] = set()
@@ -191,7 +197,7 @@ def load_model_and_tokenizer(
     use_megakernel: bool = True,
     verbose: bool = True,
 ) -> Tuple[
-    Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model],
+    Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model, LoyalQwen38Model],
     Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter, CoastlineQwen4DFlashDrafter]],
     Any,
     Set[int],
@@ -201,9 +207,42 @@ def load_model_and_tokenizer(
     """Auto-detect architecture and load model, optional speculator/MTP/DFlash2 drafter, and tokenizer."""
     from transformers import AutoTokenizer
 
+    spec_mode = "off" if (not use_mtp or str(speculative).lower() == "off") else str(speculative).lower()
+
+    if is_loyal_gguf_source(model_path_or_id):
+        model, tokenizer = load_loyal_gguf(
+            model_path_or_id,
+            weight_mode="auto",
+            kv_quant=kv_quant,
+            verbose=verbose,
+        )
+        gguf_dir = Path(getattr(model, "gguf_path", Path("."))).parent
+        drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter, CoastlineQwen4DFlashDrafter]] = None
+        if spec_mode != "off":
+            mtp_src = mtp_model if mtp_model is not None else DEFAULT_MTP_MODEL_ID
+            is_implicit_auto = (mtp_model is None) and (spec_mode == "auto")
+            try:
+                drafter = load_coastline_mtp(mtp_src, verbose=verbose)
+            except Exception as exc:
+                if not is_implicit_auto:
+                    raise
+                if verbose:
+                    print(
+                        f"[Coastline MTP] Auto-load skipped for Loyal GGUF ({exc}); "
+                        "falling back to standalone decode."
+                    )
+        eos_ids = load_eos_token_ids(gguf_dir, tokenizer, model)
+        manifest = {
+            "arch": "loyal_qwen35_tq1",
+            "weight_mode": model.weight_mode,
+            "kv_quant": model.kv_quant,
+            "weights_bytes": int(getattr(model, "weights_bytes", 6_152_700_000)),
+            "gguf_path": str(getattr(model, "gguf_path", "")),
+        }
+        return model, drafter, tokenizer, eos_ids, manifest, gguf_dir
+
     model_dir = resolve_model_dir(model_path_or_id)
     arch = detect_model_arch(model_dir)
-    spec_mode = "off" if (not use_mtp or str(speculative).lower() == "off") else str(speculative).lower()
 
     drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter, CoastlineQwen4DFlashDrafter]] = None
     if arch == "inkling2_loop":
@@ -280,7 +319,7 @@ def load(
     dflash_dir: Optional[str | Path] = None,
     dflash_q8: bool = True,
     verbose: bool = True,
-) -> Tuple[Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model], Any]:
+) -> Tuple[Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model, LoyalQwen38Model], Any]:
     """Convenience API: `model, tokenizer = coastline_mlx.load(repo_or_path)`."""
     model, _, tokenizer, _, _, _ = load_model_and_tokenizer(
         model_path_or_id,
@@ -300,6 +339,7 @@ __all__ = [
     "DEFAULT_MODEL_ID",
     "DEFAULT_QWEN4_MODEL_ID",
     "DEFAULT_INKLING2_MODEL_ID",
+    "DEFAULT_LOYAL_MODEL_ID",
     "DEFAULT_MTP_MODEL_ID",
     "detect_model_arch",
     "resolve_model_dir",
