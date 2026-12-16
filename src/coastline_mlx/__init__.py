@@ -80,7 +80,7 @@ from coastline_mlx.qwen4 import (
     resolve_engram_mode,
 )
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 
 __all__ = [
     "__version__",

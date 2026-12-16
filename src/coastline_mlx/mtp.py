@@ -831,7 +831,7 @@ def load_coastline_mtp(
         raise FileNotFoundError(f"No .safetensors files found in MTP directory {p}")
     weights: Dict[str, mx.array] = {}
     for sf in sf_files:
-        weights.update(mx.load(str(sf)))
+        weights.update(mx.load(str(sf), format="safetensors"))
 
     # Handle optional `mtp.` prefix from raw HF exports (split mlx-community repo has no prefix)
     cleaned: Dict[str, mx.array] = {}

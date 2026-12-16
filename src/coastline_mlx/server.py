@@ -10,7 +10,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Dict, Generator, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, AsyncGenerator, Callable, Dict, Generator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import mlx.core as mx
 from fastapi import FastAPI, HTTPException
@@ -320,6 +320,7 @@ class CoastlineEngine:
         disk_cache_dir: Optional[str] = None,
         max_disk_gb: float = 4.0,
         enable_rad1: bool = True,
+        _executor: Optional[ThreadPoolExecutor] = None,
     ) -> None:
         self.model = model
         self.drafter = drafter
@@ -347,19 +348,22 @@ class CoastlineEngine:
         self.mtp_k_max = int(mtp_k_max)
         self.default_max_tokens = int(default_max_tokens)
 
-        # Materialize all model/drafter weights AND non-parameter helper arrays on the owning
-        # thread before worker dispatch so no lazy graph crosses MLX thread-local streams.
-        if hasattr(self.model, "state"):
-            mx.eval(self.model.state)
-        _materialize_all_arrays(self.model)
-        if self.drafter is not None:
-            if hasattr(self.drafter, "state"):
-                mx.eval(self.drafter.state)
-            _materialize_all_arrays(self.drafter)
-        mx.synchronize()
-
         self._gpu_lock = asyncio.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
+        if _executor is None:
+            # Materialize all model/drafter weights AND non-parameter helper arrays on the owning
+            # thread before worker dispatch so no lazy graph crosses MLX thread-local streams.
+            if hasattr(self.model, "state"):
+                mx.eval(self.model.state)
+            _materialize_all_arrays(self.model)
+            if self.drafter is not None:
+                if hasattr(self.drafter, "state"):
+                    mx.eval(self.drafter.state)
+                _materialize_all_arrays(self.drafter)
+            mx.synchronize()
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
+        else:
+            self._executor = _executor
+
         self._session_index: Optional[CrossRequestSessionIndex] = (
             CrossRequestSessionIndex() if self.enable_rad1 else None
         )
@@ -391,91 +395,47 @@ class CoastlineEngine:
             return lambda: MTPStateHandle(self.drafter)
         return None
 
-    def warmup(self, *, prefill_len: int = 512, decode_steps: int = 2) -> Dict[str, float]:
-        """Pre-warm Metal shaders on the owning worker thread before accepting requests."""
-        if self.is_inkling2:
-            def _run_inkling_warmup() -> Dict[str, float]:
-                t0 = time.perf_counter()
-                w_ids = [10 + (i % 128) for i in range(16)]
-                for _ in stream_generate_inkling2(
+    def _warmup_on_worker(self, *, prefill_len: int = 512, decode_steps: int = 2) -> Dict[str, float]:
+        """Warm up MLX GPU stream and compiled Metal kernels on the dedicated worker thread."""
+        t0 = time.perf_counter()
+        if self.is_loyal:
+            # Compile all 4 prefill/verify buckets (L=8 MMA_64x8, L=16 MMA_64x16, L=32 MMA_64x32,
+            # L=80 dequant+matmul) so Turn 1, Turn 2 suffixes, and K=7 RAD-1 verify have 0 JIT stalls.
+            for w_len in (8, 16, 32, 80):
+                wc = self.model.make_cache()
+                h_w = self.model.forward_hidden(mx.arange(1, 1 + w_len, dtype=mx.int32)[None, :], cache=wc)
+                mx.eval(h_w)
+                del wc, h_w
+            w_ids = mx.arange(1, 17, dtype=mx.int32)
+            for _ in stream_generate_tokens(self.model, w_ids, max_tokens=2, temp=0.0):
+                pass
+            t1 = time.perf_counter()
+            if self.drafter is not None:
+                for _ in speculative_stream_generate(
                     self.model,
+                    self.drafter,
                     w_ids,
-                    max_tokens=max(2, int(decode_steps)),
+                    max_tokens=self.mtp_steps + 2,
+                    num_draft_tokens=self.mtp_steps,
                     temp=0.0,
+                    shortlist_size=self.mtp_shortlist,
+                    dynamic_mode=self.mtp_dynamic,
+                    enable_rad1=False,
                 ):
                     pass
-                t1 = time.perf_counter()
-                if isinstance(self.drafter, CoastlineInkling2Drafter):
-                    for _ in speculative_stream_generate_inkling2(
-                        self.model,
-                        self.drafter,
-                        w_ids,
-                        max_tokens=6,
-                        k_draft=min(max(int(self.mtp_steps), 1), 6),
-                        temp=0.0,
-                        adaptive_gate=False,
-                        enable_rad1=False,
-                    ):
-                        pass
-                mx.synchronize()
-                mx.clear_cache()
-                if hasattr(mx, "reset_peak_memory"):
-                    mx.reset_peak_memory()
-                t2 = time.perf_counter()
-                return {
-                    "prefill_ms": (t1 - t0) * 1000.0,
-                    "decode_ms": (t2 - t1) * 1000.0,
-                    "dflash_ms": 0.0,
-                    "total_ms": (t2 - t0) * 1000.0,
-                }
+            mx.synchronize()
+            mx.clear_cache()
+            if hasattr(mx, "reset_peak_memory"):
+                mx.reset_peak_memory()
+            t2 = time.perf_counter()
+            return {
+                "prefill_ms": (t1 - t0) * 1000.0,
+                "decode_ms": (t2 - t1) * 1000.0,
+                "dflash_ms": 0.0,
+                "total_ms": (t2 - t0) * 1000.0,
+            }
 
-            return self._executor.submit(_run_inkling_warmup).result()
-
-        if self.is_loyal:
-            def _run_loyal_warmup() -> Dict[str, float]:
-                t0 = time.perf_counter()
-                # Compile all 4 prefill/verify buckets (L=8 MMA_64x8, L=16 MMA_64x16, L=32 MMA_64x32,
-                # L=80 dequant+matmul) so Turn 1, Turn 2 suffixes, and K=7 RAD-1 verify have 0 JIT stalls.
-                for w_len in (8, 16, 32, 80):
-                    wc = self.model.make_cache()
-                    h_w = self.model.forward_hidden(mx.arange(1, 1 + w_len, dtype=mx.int32)[None, :], cache=wc)
-                    mx.eval(h_w)
-                    del wc, h_w
-                w_ids = mx.arange(1, 17, dtype=mx.int32)
-                for _ in stream_generate_tokens(self.model, w_ids, max_tokens=2, temp=0.0):
-                    pass
-                t1 = time.perf_counter()
-                if self.drafter is not None:
-                    for _ in speculative_stream_generate(
-                        self.model,
-                        self.drafter,
-                        w_ids,
-                        max_tokens=self.mtp_steps + 2,
-                        num_draft_tokens=self.mtp_steps,
-                        temp=0.0,
-                        shortlist_size=self.mtp_shortlist,
-                        dynamic_mode=self.mtp_dynamic,
-                        enable_rad1=False,
-                    ):
-                        pass
-                mx.synchronize()
-                mx.clear_cache()
-                if hasattr(mx, "reset_peak_memory"):
-                    mx.reset_peak_memory()
-                t2 = time.perf_counter()
-                return {
-                    "prefill_ms": (t1 - t0) * 1000.0,
-                    "decode_ms": (t2 - t1) * 1000.0,
-                    "dflash_ms": 0.0,
-                    "total_ms": (t2 - t0) * 1000.0,
-                }
-
-            return self._executor.submit(_run_loyal_warmup).result()
-
-        if not self.is_qwen4:
-            return {"total_ms": 0.0}
-
-        def _run_warmup() -> Dict[str, float]:
+        if self.is_qwen4:
             return warmup_qwen4_engine(
                 self.model,
                 drafter=self.drafter if self.is_dflash else None,
@@ -483,7 +443,116 @@ class CoastlineEngine:
                 decode_steps=decode_steps,
             )
 
-        return self._executor.submit(_run_warmup).result()
+        if self.is_inkling2:
+            # Exercise both T > 7 prefill (gather_mm) and B = 1..K decode + DSpark paths
+            w_ids = [10 + (i % 128) for i in range(16)]
+            for _ in stream_generate_inkling2(
+                self.model,
+                w_ids,
+                max_tokens=max(2, int(decode_steps)),
+                temp=0.0,
+                eos_token_ids=self.eos_token_ids,
+            ):
+                pass
+            t1 = time.perf_counter()
+            if isinstance(self.drafter, CoastlineInkling2Drafter):
+                k_d = min(max(int(self.mtp_steps), 1), 6)
+                for _ in speculative_stream_generate_inkling2(
+                    self.model,
+                    self.drafter,
+                    w_ids,
+                    max_tokens=6,
+                    k_draft=k_d,
+                    temp=0.0,
+                    eos_token_ids=self.eos_token_ids,
+                    adaptive_gate=False,
+                    enable_rad1=False,
+                ):
+                    pass
+            mx.synchronize()
+            mx.clear_cache()
+            if hasattr(mx, "reset_peak_memory"):
+                mx.reset_peak_memory()
+            t2 = time.perf_counter()
+            return {
+                "prefill_ms": (t1 - t0) * 1000.0,
+                "decode_ms": (t2 - t1) * 1000.0,
+                "dflash_ms": 0.0,
+                "total_ms": (t2 - t0) * 1000.0,
+            }
+
+        prompt_ids = [1, 2]
+        if self.drafter is not None:
+            for _ in speculative_stream_generate(
+                self.model,
+                self.drafter,
+                prompt_ids,
+                max_tokens=2,
+                num_draft_tokens=self.mtp_steps,
+                temp=0.0,
+                eos_token_ids=self.eos_token_ids,
+                shortlist_size=self.mtp_shortlist,
+                dynamic_mode=self.mtp_dynamic,
+                conf_threshold=self.mtp_conf_thresh,
+                k_min=self.mtp_k_min,
+                k_max=self.mtp_k_max,
+                enable_rad1=False,
+            ):
+                pass
+        else:
+            for _ in stream_generate_tokens(
+                self.model, prompt_ids, max_tokens=2, temp=0.0, eos_token_ids=self.eos_token_ids
+            ):
+                pass
+        mx.clear_cache()
+        mx.synchronize()
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        return {"prefill_ms": 0.0, "decode_ms": total_ms, "dflash_ms": 0.0, "total_ms": total_ms}
+
+    def warmup(self, *, prefill_len: int = 512, decode_steps: int = 2) -> Dict[str, float]:
+        """Pre-warm Metal shaders on the owning worker thread before accepting requests."""
+        return self._executor.submit(
+            lambda: self._warmup_on_worker(prefill_len=prefill_len, decode_steps=decode_steps)
+        ).result()
+
+    @classmethod
+    def create_from_loader(
+        cls,
+        loader_fn: Callable[[], Tuple[Any, Any, Any, Set[int]]],
+        *,
+        warmup: bool = True,
+        **kwargs: Any,
+    ) -> "CoastlineEngine":
+        """Load, evaluate, and warm up the model on the dedicated GPU worker thread."""
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
+
+        def _init_on_worker() -> "CoastlineEngine":
+            model, drafter, tokenizer, eos_ids = loader_fn()
+            if hasattr(model, "state"):
+                mx.eval(model.state)
+            _materialize_all_arrays(model)
+            if drafter is not None:
+                if hasattr(drafter, "state"):
+                    mx.eval(drafter.state)
+                _materialize_all_arrays(drafter)
+            mx.synchronize()
+            eng = cls(
+                model,
+                tokenizer,
+                eos_ids,
+                drafter=drafter,
+                _executor=executor,
+                **kwargs,
+            )
+            if warmup:
+                eng._warmup_on_worker()
+            return eng
+
+        try:
+            return executor.submit(_init_on_worker).result()
+        except Exception:
+            executor.shutdown(wait=False)
+            raise
 
     def format_chat_prompt(
         self,
@@ -1315,7 +1384,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
     """Create the OpenAI-compatible FastAPI app bound to `engine`."""
     app = FastAPI(
         title="Coastline MLX Server",
-        version="0.3.2",
+        version="0.3.3",
         description="OpenAI-compatible Apple Silicon MLX inference server by inductive.ml",
     )
     app.add_middleware(

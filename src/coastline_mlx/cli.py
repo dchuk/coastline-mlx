@@ -435,17 +435,6 @@ def _stream_single_turn(
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
-        args.model,
-        use_mtp=args.use_mtp,
-        speculative=args.speculative,
-        mtp_model=args.mtp_model,
-        dflash_dir=args.dflash_dir,
-        dflash_q8=args.dflash_q8,
-        engram_mode=args.engram_mode,
-        kv_quant=args.kv_quant,
-        verbose=True,
-    )
     served_name = args.served_model_name or str(args.model)
     disk_cache_dir = (
         (
@@ -456,12 +445,25 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         if (args.session_cache and args.disk_cache)
         else None
     )
-    engine = CoastlineEngine(
-        model,
-        tokenizer,
-        eos_ids,
+
+    def _load() -> tuple[Any, Any, Any, set[int]]:
+        model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
+            args.model,
+            use_mtp=args.use_mtp,
+            speculative=args.speculative,
+            mtp_model=args.mtp_model,
+            dflash_dir=args.dflash_dir,
+            dflash_q8=args.dflash_q8,
+            engram_mode=args.engram_mode,
+            kv_quant=args.kv_quant,
+            verbose=True,
+        )
+        return model, drafter, tokenizer, eos_ids
+
+    engine = CoastlineEngine.create_from_loader(
+        _load,
+        warmup=bool(args.warmup),
         model_id=served_name,
-        drafter=drafter,
         speculative_mode=args.speculative,
         mtp_steps=args.mtp_steps,
         mtp_shortlist=args.mtp_shortlist,
@@ -475,21 +477,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         max_disk_gb=args.max_disk_gb,
         enable_rad1=args.rad1,
     )
-    if args.warmup and (engine.is_inkling2 or engine.is_qwen4 or engine.is_loyal):
-        w = engine.warmup()
-        print(
-            f"[Coastline Server] Boot Metal shader warmup complete in {w['total_ms']:.0f} ms "
-            f"(pp={w['prefill_ms']:.0f}ms, dec={w['decode_ms']:.0f}ms, dflash={w['dflash_ms']:.0f}ms)"
-        )
     spec_label = (
         "dflash"
         if engine.is_dflash
-        else ("dspark" if engine.is_dspark else ("mtp" if drafter is not None else "off"))
+        else ("dspark" if engine.is_dspark else ("mtp" if engine.drafter is not None else "off"))
     )
     print(
         f"[Coastline Server] Serving {served_name} on http://{args.host}:{args.port}/v1 "
         f"(speculative={spec_label}, rad1={'on' if engine.enable_rad1 else 'off'}, "
-        f"kv={getattr(model, 'kv_quant', 'bf16')}, "
+        f"kv={getattr(engine.model, 'kv_quant', 'bf16')}, "
         f"session_cache={'on' if engine._session_pool is not None else 'off'}, "
         f"disk_cache={'on' if engine._disk_cache is not None else 'off'}, "
         f"active RAM={_get_active_gb():.2f} GB)"
