@@ -19,15 +19,17 @@ Safety guarantees:
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
 import queue
+import sys
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import mlx.core as mx
 import numpy as np
@@ -741,10 +743,184 @@ class WarmDiskCache:
             }
 
 
+def find_turn_boundary_checkpoints(
+    prompt_ids: Sequence[int],
+    turn_end_ids: Union[Set[int], Sequence[int]],
+    *,
+    min_offset: int = 32,
+    min_tail: int = 4,
+) -> List[int]:
+    """O(N) zero-probe scan for turn-boundary checkpoint offsets (`<|im_end|>` / `<|end_message|>`).
+
+    Selects the penultimate turn boundary (immediately after the turn preceding the final
+    user turn) so regenerating or editing the last user turn hits instant Warm Start without
+    an extra `apply_chat_template` sentinel probe.
+    """
+    end_set = {int(t) for t in turn_end_ids if t is not None and int(t) >= 0}
+    total = len(prompt_ids)
+    min_off = max(1, int(min_offset))
+    tail = max(1, int(min_tail))
+    if not end_set or total < min_off + tail:
+        return []
+    max_cp = total - tail
+    boundaries: List[int] = []
+    for idx, tid in enumerate(prompt_ids):
+        if int(tid) in end_set:
+            boundaries.append(idx + 1)
+    if not boundaries:
+        return []
+    if len(boundaries) == 1:
+        b0 = boundaries[0]
+        return [b0] if min_off <= b0 <= max_cp else []
+    selected: List[int] = []
+    penultimate = boundaries[-2]
+    if min_off <= penultimate <= max_cp:
+        selected.append(penultimate)
+    return selected
+
+
+class _TaskVMInfoRev1(ctypes.Structure):
+    """Darwin `task_vm_info` up through rev1 (`phys_footprint`)."""
+
+    _fields_ = [
+        ("virtual_size", ctypes.c_uint64),
+        ("region_count", ctypes.c_int32),
+        ("page_size", ctypes.c_int32),
+        ("resident_size", ctypes.c_uint64),
+        ("resident_size_peak", ctypes.c_uint64),
+        ("device", ctypes.c_uint64),
+        ("device_peak", ctypes.c_uint64),
+        ("internal", ctypes.c_uint64),
+        ("internal_peak", ctypes.c_uint64),
+        ("external", ctypes.c_uint64),
+        ("external_peak", ctypes.c_uint64),
+        ("reusable", ctypes.c_uint64),
+        ("reusable_peak", ctypes.c_uint64),
+        ("purgeable_volatile_pmap", ctypes.c_uint64),
+        ("purgeable_volatile_resident", ctypes.c_uint64),
+        ("purgeable_volatile_virtual", ctypes.c_uint64),
+        ("compressed", ctypes.c_uint64),
+        ("compressed_peak", ctypes.c_uint64),
+        ("compressed_lifetime", ctypes.c_uint64),
+        ("phys_footprint", ctypes.c_uint64),
+    ]
+
+
+class _VMStatistics64Rev1(ctypes.Structure):
+    """Darwin `vm_statistics64` up through rev1 (compressor & page counts)."""
+
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint32),
+        ("speculative_count", ctypes.c_uint32),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+    ]
+
+
+_TASK_VM_INFO = 22
+_HOST_VM_INFO64 = 4
+
+
+def get_macos_memory_stats() -> Dict[str, Any]:
+    """Read live macOS process (`phys_footprint`) and host VM stats via Mach ctypes.
+
+    Safely returns `{"supported": False, ...}` on non-macOS systems or if Mach calls fail.
+    """
+    if sys.platform != "darwin":
+        return {"supported": False, "platform": sys.platform}
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.mach_task_self.restype = ctypes.c_uint32
+        libc.mach_host_self.restype = ctypes.c_uint32
+        libc.mach_port_deallocate.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        libc.mach_port_deallocate.restype = ctypes.c_int
+        libc.task_info.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        libc.task_info.restype = ctypes.c_int
+        libc.host_statistics64.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        libc.host_statistics64.restype = ctypes.c_int
+
+        task_port = libc.mach_task_self()
+        t_info = _TaskVMInfoRev1()
+        t_cnt = ctypes.c_uint32(ctypes.sizeof(t_info) // ctypes.sizeof(ctypes.c_uint32))
+        kr_task = libc.task_info(task_port, _TASK_VM_INFO, ctypes.byref(t_info), ctypes.byref(t_cnt))
+
+        host_port = libc.mach_host_self()
+        v_info = _VMStatistics64Rev1()
+        v_cnt = ctypes.c_uint32(ctypes.sizeof(v_info) // ctypes.sizeof(ctypes.c_uint32))
+        try:
+            kr_host = libc.host_statistics64(
+                host_port, _HOST_VM_INFO64, ctypes.byref(v_info), ctypes.byref(v_cnt)
+            )
+        finally:
+            libc.mach_port_deallocate(task_port, host_port)
+
+        if kr_task != 0 and kr_host != 0:
+            return {"supported": False, "platform": sys.platform}
+
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        total_bytes = int(page_size) * int(os.sysconf("SC_PHYS_PAGES"))
+        gib = 1024.0**3
+
+        out: Dict[str, Any] = {
+            "supported": True,
+            "platform": sys.platform,
+            "page_size": page_size,
+            "total_ram_gb": round(float(total_bytes) / gib, 3),
+        }
+        if kr_task == 0:
+            out["phys_footprint"] = int(t_info.phys_footprint)
+            out["phys_footprint_bytes"] = int(t_info.phys_footprint)
+            out["phys_footprint_gb"] = round(float(t_info.phys_footprint) / gib, 3)
+            out["resident_size_gb"] = round(float(t_info.resident_size) / gib, 3)
+            out["process_compressed_gb"] = round(float(t_info.compressed) / gib, 3)
+        if kr_host == 0:
+            out["free_gb"] = round(float(v_info.free_count) * page_size / gib, 3)
+            out["active_gb"] = round(float(v_info.active_count) * page_size / gib, 3)
+            out["inactive_gb"] = round(float(v_info.inactive_count) * page_size / gib, 3)
+            out["wired_gb"] = round(float(v_info.wire_count) * page_size / gib, 3)
+            out["compressed_gb"] = round(float(v_info.compressor_page_count) * page_size / gib, 3)
+            out["purgeable_gb"] = round(float(v_info.purgeable_count) * page_size / gib, 3)
+        return out
+    except Exception:
+        return {"supported": False, "platform": sys.platform}
+
+
 __all__ = [
     "compute_model_fingerprint",
     "serialize_cache_to_tensors",
     "serialize_snapshot_to_tensors",
     "deserialize_tensors_into_cache",
+    "find_turn_boundary_checkpoints",
+    "get_macos_memory_stats",
     "WarmDiskCache",
 ]

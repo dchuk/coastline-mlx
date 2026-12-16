@@ -30,6 +30,7 @@ import mlx.nn as nn
 from mlx_lm.models.cache import KVCache
 
 from coastline_mlx.kernels.gemv import shortlist_argmax_and_confidence
+from coastline_mlx.kernels.parallel_argmax import parallel_argmax
 from coastline_mlx.model import (
     CoastlineQwen38Model,
     rollback_hybrid_cache,
@@ -1244,7 +1245,7 @@ def speculative_stream_generate(
             last_hidden = prev_last_hidden
             first_logits = target_model.lm_head(last_hidden, variant=variant)
             if temp <= 0.0:
-                first_tok_arr = mx.argmax(first_logits[0, 0], axis=-1)
+                first_tok_arr = parallel_argmax(first_logits[0, 0], axis=-1)
                 mx.eval(first_tok_arr, last_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
                 first_tok = int(first_tok_arr.item())
             elif can_use_sparse_topk(top_k, int(first_logits.shape[-1])):
@@ -1402,7 +1403,7 @@ def speculative_stream_generate(
                 _ = drafter.step_hidden(target_model.embed_tokens(inp_1), cur_hidden, mtp_cache)
                 lg_1_pen = _apply_presence_penalty(lg_1[0, 0], seen_generated, eff_presence)
                 if temp <= 0.0:
-                    nt_arr = mx.argmax(lg_1_pen, axis=-1)
+                    nt_arr = parallel_argmax(lg_1_pen, axis=-1)
                     mx.eval(nt_arr, h_1, [c.state for c in mtp_cache])
                     nt = int(nt_arr.item())
                 elif can_use_sparse_topk(top_k, int(lg_1_pen.shape[-1])):
@@ -1566,7 +1567,7 @@ def speculative_stream_generate(
                         lg_b = _apply_presence_penalty(verify_logits[0, actual_k], step_seen, eff_presence)
                         bonus_tok = int(mx.argmax(lg_b, axis=-1).item())
                 else:
-                    target_preds = mx.argmax(verify_logits[0], axis=-1)  # [actual_k + 1]
+                    target_preds = parallel_argmax(verify_logits[0], axis=-1)  # [actual_k + 1]
                     if draft_tok_list is None:
                         assert draft_res is not None and draft_res.tokens_arr is not None
                         mx.eval(draft_res.tokens_arr, target_preds, verify_hiddens)
@@ -1907,7 +1908,7 @@ def sample_next_token(
     """Sample a single token ID (shape `(1,)`) from `(1, V)` logits."""
     logits_1d = _apply_presence_penalty(logits.reshape(-1), seen_tokens, float(presence_penalty or 0.0))
     if temp <= 0.0:
-        return mx.argmax(logits_1d, axis=-1).reshape(1)
+        return parallel_argmax(logits_1d, axis=-1).reshape(1)
 
     vocab_size = int(logits_1d.shape[-1])
     if can_use_sparse_topk(top_k, vocab_size):

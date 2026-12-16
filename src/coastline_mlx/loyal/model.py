@@ -40,6 +40,11 @@ from coastline_mlx.kernels.fused import (
     fused_qknorm_rope_multi,
 )
 from coastline_mlx.kernels.gdn_deferred import fused_gated_delta_deferred_step
+from coastline_mlx.kernels.gdn_wy_prefill import (
+    can_use_gdn_wy_prefill,
+    gated_delta_wy_prefill,
+)
+from coastline_mlx.kernels.parallel_argmax import parallel_argmax
 from coastline_mlx.loyal.gguf_loader import (
     GGUFReader,
     build_tokenizer_from_gguf,
@@ -74,6 +79,12 @@ def _host_memory_gib() -> float:
         return float(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
     except Exception:
         return 16.0
+
+
+def tail_narrow_enabled() -> bool:
+    """Return True when `COASTLINE_TAIL_NARROW=1` (opt-in on Loyal; default `'0'` after M1 Pro A/B showed T=1 MLP kernel switch slows prefill slightly)."""
+    raw = os.environ.get("COASTLINE_TAIL_NARROW", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def _resolve_weight_mode(weight_mode: str = "auto") -> str:
@@ -228,6 +239,10 @@ class LoyalQ3KLMHead(nn.Module):
         return q3k_soa32_lm_head_gemv(
             x, self.hm_u4, self.qs_u4, self.sc_u3, self.d_f16, tile_ids=tile_ids
         )
+
+    def forward_argmax(self, x: mx.array, *, variant: str = "auto") -> mx.array:
+        """Evaluate full logits and return 2-pass parallel argmax token IDs (`uint32`)."""
+        return parallel_argmax(self(x, variant=variant), axis=-1)
 
 
 # ==============================================================================
@@ -615,9 +630,17 @@ class LoyalGatedDeltaNet(nn.Module):
                 k_f * mx.rsqrt(mx.sum(k_f * k_f, axis=-1, keepdims=True) + 1e-6)
             ).astype(out_dtype)
 
-            y, state_out = mlx_lm_gated_delta_update(
-                q_in, k_in, v, a, b, self.A_log, self.dt_bias, state=state, mask=mask, use_kernel=True
-            )
+            if can_use_gdn_wy_prefill(L, self.head_k_dim, self.head_v_dim, mask=mask):
+                g = mx.exp(
+                    -mx.exp(self.A_log.astype(mx.float32))
+                    * nn.softplus(a.astype(mx.float32) + self.dt_bias)
+                )
+                beta = mx.sigmoid(b.astype(mx.float32))
+                y, state_out = gated_delta_wy_prefill(q_in, k_in, v, g, beta, state=state)
+            else:
+                y, state_out = mlx_lm_gated_delta_update(
+                    q_in, k_in, v, a, b, self.A_log, self.dt_bias, state=state, mask=mask, use_kernel=True
+                )
             if cache is not None:
                 if is_gdn_cache:
                     cache.set_ssm_state(state_out, clear_pending=True)
@@ -674,6 +697,8 @@ class LoyalMLP(nn.Module):
 
 
 class LoyalDecoderLayer(nn.Module):
+    _supports_last_only: bool = True
+
     def __init__(
         self,
         config: CoastlineQwen38Config,
@@ -718,6 +743,7 @@ class LoyalDecoderLayer(nn.Module):
         precomputed: Optional[Tuple[mx.array, mx.array, Optional[mx.array]]] = None,
         return_pair: bool = False,
         pack_b: int = 0,
+        last_only: bool = False,
     ):
         x_is_packed = pack_b > 0
         if precomputed is not None:
@@ -737,12 +763,18 @@ class LoyalDecoderLayer(nn.Module):
                 x_rot, x_xs, mask=mask, cache=cache, out_dtype=x.dtype,
                 x_is_packed=x_is_packed,
             )
+        if last_only and x.ndim >= 2 and int(x.shape[1]) > 1:
+            x = mx.contiguous(x[:, -1:, :])
+            r = mx.contiguous(r[:, -1:, :])
+            mlp_pack_b = 0
+        else:
+            mlp_pack_b = pack_b
         # Fused `h = x + r` + post_attn RMSNorm + WHT-1024 + explicit-post signs (eliminates 64 mx.add launches!)
         h, h_rot, h_xs = fused_add_rmsnorm_wht1024_signs(
             x, r, self.post_attn_norm_w, self._signs_5120, eps=self.rms_norm_eps,
-            return_norm=False, pack_b=pack_b,
+            return_norm=False, pack_b=mlp_pack_b,
         )
-        mlp_out = self.mlp(h_rot, h_xs, out_dtype=x.dtype, x_is_packed=x_is_packed)
+        mlp_out = self.mlp(h_rot, h_xs, out_dtype=x.dtype, x_is_packed=(mlp_pack_b > 0))
         if return_pair:
             return h, mlp_out
         return h + mlp_out
@@ -757,6 +789,7 @@ class LoyalQwen38Model(nn.Module):
     """Full 64-layer Qwen3.8-27B ternary Prism Hadamard model (`LoyalAI/loyal-6gb`)."""
 
     _supports_tail_absorb_last_only: bool = True
+    _supports_forward_hidden_last_only: bool = True
 
     def __init__(
         self,
@@ -822,6 +855,7 @@ class LoyalQwen38Model(nn.Module):
         *,
         variant: str = "auto",
         capture_snapshots: bool = False,
+        last_only: bool = False,
     ) -> mx.array:
         h = input_embeddings if input_embeddings is not None else self.embed_tokens(inputs)
         if cache is None:
@@ -836,6 +870,7 @@ class LoyalQwen38Model(nn.Module):
         # Zero-mx.add pipeline: fuse each layer's post-MLP residual add into the NEXT layer's
         # attn RMSNorm + WHT-1024 + explicit-post signs (eliminates all 128 mx.add launches!).
         n_layers = len(self.layers)
+        narrow_last = bool(last_only and seq_len >= 32 and tail_narrow_enabled())
         precomputed: Optional[Tuple[mx.array, mx.array, Optional[mx.array]]] = None
         for idx, (layer, c) in enumerate(zip(self.layers, cache)):
             m = ssm_mask if layer.is_linear else fa_mask
@@ -863,10 +898,17 @@ class LoyalQwen38Model(nn.Module):
                 if seq_len > 72 and ((idx + 1) % self._eval_stride) == 0:
                     mx.eval(h, precomputed[0], precomputed[1])
             else:
-                h = layer(
-                    h, mask=m, cache=c, capture_snapshots=capture_snapshots,
-                    precomputed=precomputed, return_pair=False, pack_b=pack_b,
-                )
+                if narrow_last and getattr(layer, "_supports_last_only", False):
+                    h = layer(
+                        h, mask=m, cache=c, capture_snapshots=capture_snapshots,
+                        precomputed=precomputed, return_pair=False, pack_b=pack_b,
+                        last_only=True,
+                    )
+                else:
+                    h = layer(
+                        h, mask=m, cache=c, capture_snapshots=capture_snapshots,
+                        precomputed=precomputed, return_pair=False, pack_b=pack_b,
+                    )
 
         return mx.fast.rms_norm(
             h.astype(mx.float32), self.output_norm_w, self.config.rms_norm_eps
@@ -884,14 +926,16 @@ class LoyalQwen38Model(nn.Module):
         capture_snapshots: bool = False,
         return_hidden: bool = False,
     ) -> Union[mx.array, Tuple[mx.array, mx.array]]:
+        want_last = bool(last_only or last_token_only)
         h = self.forward_hidden(
             inputs,
             cache=cache,
             input_embeddings=input_embeddings,
             variant=variant,
             capture_snapshots=capture_snapshots,
+            last_only=want_last,
         )
-        if last_only or last_token_only:
+        if want_last and h.shape[1] > 1:
             h = h[:, -1:, :]
         logits = self.lm_head(h, variant=variant)
         if return_hidden:

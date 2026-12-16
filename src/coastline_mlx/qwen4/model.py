@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import functools
 import gc
 import inspect
 import json
@@ -39,6 +40,11 @@ from coastline_mlx.kernels.fused import (
     fused_qknorm_rope_decode,
     fused_qknorm_rope_multi,
 )
+from coastline_mlx.kernels.gdn_wy_prefill import (
+    can_use_gdn_wy_prefill,
+    gated_delta_wy_prefill,
+)
+from coastline_mlx.kernels.parallel_argmax import parallel_argmax
 from coastline_mlx.kernels.transforms import (
     BACKBONE_LEFT_SEED,
     BACKBONE_RIGHT_SEED,
@@ -359,6 +365,293 @@ class Qwen4QuantEmbedding(nn.Module):
         return self.basis.apply_last_inv(y_rot, out_dtype=mx.bfloat16)
 
 
+_LM_HEAD_SHORTLIST_B_PARAM_CACHE: Dict[int, mx.array] = {}
+
+
+def _get_lm_head_shortlist_b_param(b: int) -> mx.array:
+    arr = _LM_HEAD_SHORTLIST_B_PARAM_CACHE.get(b)
+    if arr is None:
+        arr = mx.array([b], dtype=mx.uint32)
+        _LM_HEAD_SHORTLIST_B_PARAM_CACHE[b] = arr
+    return arr
+
+
+@functools.lru_cache(maxsize=None)
+def _get_lm_head_shortlist_gemv_300_soa_kernel(num_sg: int = 4):
+    """Zero-RAM shortlist-indexed 3.00 bpw TG8K SoA GEMV (`B == 1`)."""
+    n_threads = num_sg * 32
+
+    def _tile_fma(u_expr: str, col_expr: str) -> str:
+        return f"""{{
+            uint _u = ({u_expr});
+            uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+            float4 _xv0 = *reinterpret_cast<const device float4*>(x_row + ({col_expr}));
+            float4 _xv1 = *reinterpret_cast<const device float4*>(x_row + ({col_expr}) + 4u);
+            acc0 = metal::fma(float2(float(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]),
+                                     float(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)])), _xv0.xy, acc0);
+            acc1 = metal::fma(float2(float(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]),
+                                     float(tg_lut[(_u >> 12) & 0xFFFu])), _xv0.zw, acc1);
+            acc0 = metal::fma(float2(float(tg_lut[(_u >>  9) & 0xFFFu]),
+                                     float(tg_lut[(_u >>  6) & 0xFFFu])), _xv1.xy, acc0);
+            acc1 = metal::fma(float2(float(tg_lut[(_u >>  3) & 0xFFFu]),
+                                     float(tg_lut[ _u        & 0xFFFu])), _xv1.zw, acc1);
+        }}"""
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint n_active = uint(tile_ids_shape[0]);
+        uint kb_total = uint(soa_shape[1]);
+
+        threadgroup uint4 tg_u4[512];
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) {{
+            tg_u4[idx] = s4[idx];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint out_tile = threadgroup_position_in_grid.x * {num_sg}u + sg;
+        if (out_tile >= n_active) return;
+        uint m_tile = tile_ids[out_tile];
+
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        const device float* x_row = x;
+        float2 acc0 = float2(0.0f);
+        float2 acc1 = float2(0.0f);
+
+        for (uint kb = 0u; kb < kb_total; ++kb) {{
+            ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+            const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 3ul) * 32ul + ulong(lane);
+            uint4 c0 = p4[0];
+            uint4 c1 = p4[32];
+            uint4 c2 = p4[64];
+            uint k0 = kb * 256u + local_c0;
+            {_tile_fma("c0.x >> 8",                              "k0 +   0u")}
+            {_tile_fma("((c0.x & 0xFFu) << 16) | (c0.y >> 16)",  "k0 +  16u")}
+            {_tile_fma("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", "k0 +  32u")}
+            {_tile_fma("c0.z & 0xFFFFFFu",                       "k0 +  48u")}
+            {_tile_fma("c0.w >> 8",                              "k0 +  64u")}
+            {_tile_fma("((c0.w & 0xFFu) << 16) | (c1.x >> 16)",  "k0 +  80u")}
+            {_tile_fma("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", "k0 +  96u")}
+            {_tile_fma("c1.y & 0xFFFFFFu",                       "k0 + 112u")}
+            {_tile_fma("c1.z >> 8",                              "k0 + 128u")}
+            {_tile_fma("((c1.z & 0xFFu) << 16) | (c1.w >> 16)",  "k0 + 144u")}
+            {_tile_fma("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", "k0 + 160u")}
+            {_tile_fma("c2.x & 0xFFFFFFu",                       "k0 + 176u")}
+            {_tile_fma("c2.y >> 8",                              "k0 + 192u")}
+            {_tile_fma("((c2.y & 0xFFu) << 16) | (c2.z >> 16)",  "k0 + 208u")}
+            {_tile_fma("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", "k0 + 224u")}
+            {_tile_fma("c2.w & 0xFFFFFFu",                       "k0 + 240u")}
+        }}
+
+        float2 _as = acc0 + acc1;
+        float acc = _as.x + _as.y;
+        acc += metal::simd_shuffle_xor(acc, ushort(1));
+        if ((lane & 1u) == 0u) {{
+            uint src_row = m_tile * 16u + local_r;
+            uint dst_row = out_tile * 16u + local_r;
+            out[dst_row] = acc * float(row_alpha[src_row]);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_lm_head_shortlist_gemv_300_sg{num_sg}",
+        input_names=["x", "soa", "lut", "row_alpha", "tile_ids"],
+        output_names=["out"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_lm_head_shortlist_smallb_300_soa_kernel(num_sg: int = 4):
+    """Zero-RAM shortlist-indexed 3.00 bpw TG8K + `simdgroup_half8x8` MMA (`2 <= B <= 8`)."""
+    n_threads = num_sg * 32
+
+    def _tile_sgmm(u_expr: str, k_off: int) -> str:
+        return f"""{{
+            uint _u = ({u_expr});
+            uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+            threadgroup half* _wp = w_sg + local_r * 16u + local_c0;
+            _wp[0] = tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)];
+            _wp[1] = tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)];
+            _wp[2] = tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)];
+            _wp[3] = tg_lut[(_u >> 12) & 0xFFFu];
+            _wp[4] = tg_lut[(_u >>  9) & 0xFFFu];
+            _wp[5] = tg_lut[(_u >>  6) & 0xFFFu];
+            _wp[6] = tg_lut[(_u >>  3) & 0xFFFu];
+            _wp[7] = tg_lut[ _u        & 0xFFFu];
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            metal::simdgroup_half8x8 wb00, wb01, wb10, wb11, xa0, xa1;
+            metal::simdgroup_load(wb00, w_sg + 0u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb01, w_sg + 8u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb10, w_sg + 128u, 16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb11, w_sg + 136u, 16ul, ulong2(0, 0), true);
+            const device half* _xbase = x + ulong(kb * 256u + {k_off}u);
+            metal::simdgroup_load(xa0, _xbase, ulong(n_cols));
+            metal::simdgroup_load(xa1, _xbase + 8ul, ulong(n_cols));
+            metal::simdgroup_multiply_accumulate(acc0, xa0, wb00, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa0, wb10, acc1);
+            metal::simdgroup_multiply_accumulate(acc0, xa1, wb01, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa1, wb11, acc1);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }}"""
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint chunk = threadgroup_position_in_grid.x;
+        uint n_active = uint(tile_ids_shape[0]);
+        uint kb_total = uint(soa_shape[1]);
+        uint batch_b = b_param[0];
+
+        threadgroup uint4 tg_u4[512]; // 8 KB LUT
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        threadgroup half w_tg[{num_sg}][256];
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) {{
+            tg_u4[idx] = s4[idx];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint out_tile = chunk * {num_sg}u + sg;
+        if (out_tile >= n_active) return;
+        uint m_tile = tile_ids[out_tile];
+
+        uint n_cols = kb_total * 256u;
+        uint out_rows = n_active * 16u;
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        threadgroup half* w_sg = w_tg[sg];
+        threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(w_sg);
+
+        metal::simdgroup_float8x8 acc0 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        metal::simdgroup_float8x8 acc1 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint kb = 0u; kb < kb_total; ++kb) {{
+            ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+            const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 3ul) * 32ul + ulong(lane);
+            uint4 c0 = p4[0];
+            uint4 c1 = p4[32];
+            uint4 c2 = p4[64];
+            {_tile_sgmm("c0.x >> 8", 0)}
+            {_tile_sgmm("((c0.x & 0xFFu) << 16) | (c0.y >> 16)", 16)}
+            {_tile_sgmm("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", 32)}
+            {_tile_sgmm("c0.z & 0xFFFFFFu", 48)}
+            {_tile_sgmm("c0.w >> 8", 64)}
+            {_tile_sgmm("((c0.w & 0xFFu) << 16) | (c1.x >> 16)", 80)}
+            {_tile_sgmm("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", 96)}
+            {_tile_sgmm("c1.y & 0xFFFFFFu", 112)}
+            {_tile_sgmm("c1.z >> 8", 128)}
+            {_tile_sgmm("((c1.z & 0xFFu) << 16) | (c1.w >> 16)", 144)}
+            {_tile_sgmm("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", 160)}
+            {_tile_sgmm("c2.x & 0xFFFFFFu", 176)}
+            {_tile_sgmm("c2.y >> 8", 192)}
+            {_tile_sgmm("((c2.y & 0xFFu) << 16) | (c2.z >> 16)", 208)}
+            {_tile_sgmm("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", 224)}
+            {_tile_sgmm("c2.w & 0xFFFFFFu", 240)}
+        }}
+
+        metal::simdgroup_store(acc0, c_sg, 8ul);
+        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        for (uint _i = lane; _i < 64u; _i += 32u) {{
+            uint _br = _i >> 3;
+            if (_br < batch_b) {{
+                uint _src_row = m_tile * 16u + (_i & 7u);
+                uint _dst_row = out_tile * 16u + (_i & 7u);
+                out[ulong(_br) * ulong(out_rows) + ulong(_dst_row)] = c_sg[_i] * float(row_alpha[_src_row]);
+            }}
+        }}
+        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        metal::simdgroup_store(acc1, c_sg, 8ul);
+        metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        for (uint _i = lane; _i < 64u; _i += 32u) {{
+            uint _br = _i >> 3;
+            if (_br < batch_b) {{
+                uint _src_row = m_tile * 16u + 8u + (_i & 7u);
+                uint _dst_row = out_tile * 16u + 8u + (_i & 7u);
+                out[ulong(_br) * ulong(out_rows) + ulong(_dst_row)] = c_sg[_i] * float(row_alpha[_src_row]);
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_lm_head_shortlist_smallb_300_sg{num_sg}",
+        input_names=["x", "soa", "lut", "row_alpha", "tile_ids", "b_param"],
+        output_names=["out"],
+        source=source,
+        header="#include <metal_simdgroup_matrix>\n",
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _get_lm_head_shortlist_raw_300_kernel():
+    """Zero-RAM shortlist-indexed raw 3.00 bpw `[mt*kt, 96]` GEMV (`B >= 1`)."""
+    source = r"""
+        uint lane = thread_position_in_threadgroup.x; // 0..31
+        uint out_tile = threadgroup_position_in_grid.x;
+        uint b_idx = threadgroup_position_in_grid.y;
+        uint n_active = uint(tile_ids_shape[0]);
+        if (out_tile >= n_active) return;
+
+        uint m_tile = tile_ids[out_tile];
+        uint n_cols = uint(x_shape[1]);
+        uint kt = n_cols >> 4;
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+
+        const device float* x_row = x + ulong(b_idx) * ulong(n_cols);
+        float acc = 0.0f;
+        uint seq_base = m_tile * kt;
+        for (uint k_t = 0u; k_t < kt; ++k_t) {
+            uint seq_idx = seq_base + k_t;
+            ulong pbase = ulong(seq_idx) * 96ul + ulong(lane) * 3ul;
+            uint u24 = (uint(packed[pbase]) << 16) | (uint(packed[pbase + 1ul]) << 8) | uint(packed[pbase + 2ul]);
+            uint u24_prev = metal::simd_shuffle(u24, ushort((lane + 31u) & 31u));
+            ulong w33 = (ulong(u24_prev & 0x1FFu) << 24) | ulong(u24);
+            float w0 = float(lut[(w33 >> 21) & 0xFFFul]);
+            float w1 = float(lut[(w33 >> 18) & 0xFFFul]);
+            float w2 = float(lut[(w33 >> 15) & 0xFFFul]);
+            float w3 = float(lut[(w33 >> 12) & 0xFFFul]);
+            float w4 = float(lut[(w33 >>  9) & 0xFFFul]);
+            float w5 = float(lut[(w33 >>  6) & 0xFFFul]);
+            float w6 = float(lut[(w33 >>  3) & 0xFFFul]);
+            float w7 = float(lut[ w33        & 0xFFFul]);
+
+            uint col0 = k_t * 16u + local_c0;
+            float4 xv0 = *reinterpret_cast<const device float4*>(x_row + col0);
+            float4 xv1 = *reinterpret_cast<const device float4*>(x_row + col0 + 4u);
+            acc = metal::fma(w0, xv0.x, acc);
+            acc = metal::fma(w1, xv0.y, acc);
+            acc = metal::fma(w2, xv0.z, acc);
+            acc = metal::fma(w3, xv0.w, acc);
+            acc = metal::fma(w4, xv1.x, acc);
+            acc = metal::fma(w5, xv1.y, acc);
+            acc = metal::fma(w6, xv1.z, acc);
+            acc = metal::fma(w7, xv1.w, acc);
+        }
+        acc += metal::simd_shuffle_xor(acc, ushort(1));
+        if ((lane & 1u) == 0u) {
+            uint src_row = m_tile * 16u + local_r;
+            uint dst_row = out_tile * 16u + local_r;
+            uint out_rows = n_active * 16u;
+            out[ulong(b_idx) * ulong(out_rows) + ulong(dst_row)] = acc * float(row_alpha[src_row]);
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_lm_head_shortlist_raw_300",
+        input_names=["x", "packed", "lut", "row_alpha", "tile_ids"],
+        output_names=["out"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
 class Qwen4QuantLMHead(nn.Module):
     """3.00 bpw input-rotated LM head (`248,320 x 2,048`), right-only Basis `seed=9502`."""
 
@@ -424,6 +717,100 @@ class Qwen4QuantLMHead(nn.Module):
             y_blk = mx.matmul(x_rot, q_blk.T).astype(mx.float32) * self.proj.row_alpha[i:v1].astype(mx.float32)
             outs.append(y_blk.astype(mx.bfloat16))
         return mx.concatenate(outs, axis=-1).reshape(*orig_shape[:-1], self.vocab_size)
+
+    def forward_shortlist(self, x: mx.array, tile_ids: mx.array) -> mx.array:
+        """Zero-RAM shortlist LM head evaluating ONLY the 16-row tiles in `tile_ids`."""
+        orig_shape = x.shape
+        eff_dtype = x.dtype
+        tids = tile_ids.reshape(-1).astype(mx.uint32)
+        n_active = int(tids.shape[0])
+        if n_active == 0:
+            return mx.zeros((*orig_shape[:-1], 0), dtype=eff_dtype)
+
+        b_tot = x.size // self.hidden_size
+        out_rows = n_active * 16
+        lut_h = self.proj.lut if self.proj.lut.dtype == mx.float16 else self.proj.lut.astype(mx.float16)
+        ra_h = (
+            self.proj.row_alpha
+            if self.proj.row_alpha.dtype == mx.float16
+            else self.proj.row_alpha.astype(mx.float16)
+        )
+
+        if b_tot <= 8:
+            x_rot = self.basis_right.apply_last(x.reshape(b_tot, self.hidden_size), out_dtype=mx.float32)
+            if self.proj.soa is not None:
+                eff_sg = 4
+                n_tg_x = (n_active + eff_sg - 1) // eff_sg
+                if b_tot == 1:
+                    k = _get_lm_head_shortlist_gemv_300_soa_kernel(eff_sg)
+                    y_f32 = k(
+                        inputs=[x_rot.reshape(self.hidden_size), self.proj.soa, lut_h, ra_h, tids],
+                        grid=(n_tg_x * eff_sg * 32, 1, 1),
+                        threadgroup=(eff_sg * 32, 1, 1),
+                        output_shapes=[(1, out_rows)],
+                        output_dtypes=[mx.float32],
+                    )[0]
+                else:
+                    x_h = x_rot.astype(mx.float16)
+                    if b_tot < 8:
+                        x_h = mx.pad(x_h, [(0, 8 - b_tot), (0, 0)])
+                    k = _get_lm_head_shortlist_smallb_300_soa_kernel(eff_sg)
+                    y_f32 = k(
+                        inputs=[
+                            x_h,
+                            self.proj.soa,
+                            lut_h,
+                            ra_h,
+                            tids,
+                            _get_lm_head_shortlist_b_param(b_tot),
+                        ],
+                        grid=(n_tg_x * eff_sg * 32, 1, 1),
+                        threadgroup=(eff_sg * 32, 1, 1),
+                        output_shapes=[(b_tot, out_rows)],
+                        output_dtypes=[mx.float32],
+                    )[0]
+                return y_f32.astype(eff_dtype).reshape(*orig_shape[:-1], out_rows)
+
+            assert self.proj.packed is not None
+            k_raw = _get_lm_head_shortlist_raw_300_kernel()
+            y_f32 = k_raw(
+                inputs=[x_rot, self.proj.packed, lut_h, ra_h, tids],
+                grid=(n_active * 32, b_tot, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(b_tot, out_rows)],
+                output_dtypes=[mx.float32],
+            )[0]
+            return y_f32.astype(eff_dtype).reshape(*orig_shape[:-1], out_rows)
+
+        # Large-batch fallback (`b_tot > 8`): chunk tiles to keep transient dense buffer small.
+        x_rot = self.basis_right.apply_last(x.reshape(b_tot, self.hidden_size), out_dtype=mx.bfloat16)
+        chunk_tiles = 1940  # 31,040 rows
+        kt = self.hidden_size // 16
+        outs = []
+        for t0 in range(0, n_active, chunk_tiles):
+            t1 = min(t0 + chunk_tiles, n_active)
+            sub_tids = tids[t0:t1]
+            c_tiles = t1 - t0
+            cv = c_tiles * 16
+            if self.proj.soa is not None:
+                q_blk = unpack_soa_to_dense_mlx(
+                    self.proj.soa[sub_tids], lut_h, cv, self.hidden_size, 3.0, out_dtype=mx.bfloat16
+                )
+            else:
+                assert self.proj.packed is not None
+                pk_3d = self.proj.packed.reshape(self.vocab_size // 16, kt, 96)
+                pk_sub = mx.contiguous(pk_3d[sub_tids].reshape(c_tiles * kt, 96))
+                q_blk = unpack_cquant_to_dense_mlx(
+                    pk_sub, lut_h, cv, self.hidden_size, 3.0, out_dtype=mx.bfloat16
+                )
+            row_ids = (sub_tids[:, None] * mx.array(16, dtype=mx.uint32) + mx.arange(16, dtype=mx.uint32)[None, :]).reshape(-1)
+            y_blk = mx.matmul(x_rot, q_blk.T).astype(mx.float32) * ra_h[row_ids].astype(mx.float32)
+            outs.append(y_blk.astype(eff_dtype))
+        return mx.concatenate(outs, axis=-1).reshape(*orig_shape[:-1], out_rows)
+
+    def forward_argmax(self, x: mx.array) -> mx.array:
+        """Evaluate full logits and return 2-pass parallel argmax token IDs (`uint32`)."""
+        return parallel_argmax(self(x), axis=-1)
 
 
 # ==============================================================================
@@ -586,6 +973,7 @@ class Qwen4GatedResidual(nn.Module):
 # ==============================================================================
 
 _POSIX_MADV_RANDOM: int = 1
+_POSIX_MADV_WILLNEED: int = 3
 _MADV_DONTNEED: int = 4
 _DARWIN_F_NOCACHE: int = 48
 _DARWIN_F_RDAHEAD: int = 45
@@ -683,6 +1071,17 @@ def _resolve_engram_madv_cap_mb() -> float:
 def _resolve_engram_async_batch() -> bool:
     """Return True unless explicitly disabled via `COASTLINE_ENGRAM_ASYNC_BATCH=0`."""
     return _resolve_engram_bool_env("COASTLINE_ENGRAM_ASYNC_BATCH", default=True)
+
+
+def _resolve_engram_willneed() -> bool:
+    """Return True unless explicitly disabled via `COASTLINE_ENGRAM_WILLNEED=0`."""
+    return _resolve_engram_bool_env("COASTLINE_ENGRAM_WILLNEED", default=True)
+
+
+def tail_narrow_enabled() -> bool:
+    """Return True when `COASTLINE_TAIL_NARROW=1` (opt-in on Qwen4; default `'0'` after M1 Pro A/B showed T=1 layer-39 MoE path switch slows prefill)."""
+    raw = os.environ.get("COASTLINE_TAIL_NARROW", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def _madv_worker_loop(
@@ -880,6 +1279,7 @@ class Qwen4Q4_0EngramTable:
         self._madv_lock = threading.Lock()
         self._madv_worker: Optional[_MadvWorker] = None
         self._madv_evicted_final: int = 0
+        self._madv_willneed_calls: int = 0
         self._qp_base_addr: int = 0
         self._sc_base_addr: int = 0
 
@@ -1038,17 +1438,14 @@ class Qwen4Q4_0EngramTable:
         if worker is not None:
             worker.wait_idle()
 
-    def _record_mmap_pages(self, flat_idx: np.ndarray) -> None:
-        """Record touched `cpu_mmap` pages in the bounded ring and evict overflow via `MADV_DONTNEED`."""
-        if self._madv_worker is None or self._madv_ring is None or flat_idx.size == 0:
-            return
+    def _unique_pages_for_rows(self, uniq_u64: np.ndarray) -> np.ndarray:
+        """Compute sorted unique virtual page addresses touched by unique row IDs."""
         ps = self._page_size
         page_mask = np.uint64(~(ps - 1) & 0xFFFFFFFFFFFFFFFF)
-        idx_u64 = np.unique(flat_idx.astype(np.uint64))
-        qp_addr0 = np.uint64(self._qp_base_addr) + idx_u64 * np.uint64(self._qp_row_bytes)
+        qp_addr0 = np.uint64(self._qp_base_addr) + uniq_u64 * np.uint64(self._qp_row_bytes)
         qp_p0 = qp_addr0 & page_mask
         qp_p1 = (qp_addr0 + np.uint64(self._qp_row_bytes - 1)) & page_mask
-        sc_addr0 = np.uint64(self._sc_base_addr) + idx_u64 * np.uint64(self._sc_row_bytes)
+        sc_addr0 = np.uint64(self._sc_base_addr) + uniq_u64 * np.uint64(self._sc_row_bytes)
         sc_p0 = sc_addr0 & page_mask
         sc_p1 = (sc_addr0 + np.uint64(self._sc_row_bytes - 1)) & page_mask
 
@@ -1057,7 +1454,60 @@ class Qwen4Q4_0EngramTable:
             parts.append(qp_p1[qp_p1 != qp_p0])
         if bool(np.any(sc_p1 != sc_p0)):
             parts.append(sc_p1[sc_p1 != sc_p0])
-        unique_pages = np.unique(np.concatenate(parts)).tolist()
+        return np.unique(np.concatenate(parts))
+
+    def _advise_mmap_willneed(self, unique_pages: np.ndarray) -> int:
+        """Issue coalesced Darwin `madvise(..., POSIX_MADV_WILLNEED)` across unique page runs."""
+        if unique_pages.size == 0:
+            return 0
+        madvise_fn = _get_darwin_madvise()
+        if madvise_fn is None:
+            return 0
+        ps = self._page_size
+        ps_u64 = np.uint64(ps)
+        if unique_pages.size == 1:
+            runs = [(int(unique_pages[0]), ps)]
+        else:
+            diffs = np.diff(unique_pages)
+            splits = np.nonzero(diffs != ps_u64)[0] + 1
+            starts = np.empty(splits.size + 1, dtype=np.uint64)
+            ends = np.empty(splits.size + 1, dtype=np.uint64)
+            starts[0] = unique_pages[0]
+            starts[1:] = unique_pages[splits]
+            ends[:-1] = unique_pages[splits - 1]
+            ends[-1] = unique_pages[-1]
+            runs = [
+                (int(s), int(e - s) + ps)
+                for s, e in zip(starts.tolist(), ends.tolist())
+            ]
+        advice_c = ctypes.c_int(_POSIX_MADV_WILLNEED)
+        issued = 0
+        for addr, length in runs:
+            try:
+                madvise_fn(ctypes.c_void_p(addr), ctypes.c_size_t(length), advice_c)
+                issued += 1
+            except Exception:
+                pass
+        if issued:
+            self._madv_willneed_calls += issued
+        return issued
+
+    def _get_or_create_mmap_pool(self) -> Optional[ThreadPoolExecutor]:
+        """Lazily allocate worker pool for parallel `cpu_mmap` page faulting."""
+        with self._lock:
+            if self._closed:
+                return None
+            if self._ssd_pool is None:
+                self._ssd_pool = ThreadPoolExecutor(
+                    max_workers=8, thread_name_prefix="qwen4_engram_mmap"
+                )
+            return self._ssd_pool
+
+    def _record_mmap_pages_precomputed(self, unique_pages: np.ndarray) -> None:
+        """Record precomputed sorted unique pages in the bounded `MADV_DONTNEED` ring."""
+        if self._madv_worker is None or self._madv_ring is None or unique_pages.size == 0:
+            return
+        pages_list = unique_pages.tolist()
 
         with self._madv_lock:
             worker = self._madv_worker
@@ -1068,7 +1518,7 @@ class Qwen4Q4_0EngramTable:
             max_pages = self._madv_max_pages
             head = self._madv_head
             evicted: List[int] = []
-            for p in unique_pages:
+            for p in pages_list:
                 if p in resident:
                     continue
                 old = int(ring[head])
@@ -1083,6 +1533,14 @@ class Qwen4Q4_0EngramTable:
             self._madv_head = head
             if evicted:
                 worker.enqueue(worker.gen_box[0], evicted)
+
+    def _record_mmap_pages(self, flat_idx: np.ndarray) -> None:
+        """Record touched `cpu_mmap` pages in the bounded ring and evict overflow via `MADV_DONTNEED`."""
+        if self._madv_worker is None or self._madv_ring is None or flat_idx.size == 0:
+            return
+        idx_u64 = np.unique(flat_idx.astype(np.uint64))
+        unique_pages = self._unique_pages_for_rows(idx_u64)
+        self._record_mmap_pages_precomputed(unique_pages)
 
     def _load_scales_into_ram(self, fd: int, sc_shape: Tuple[int, ...]) -> np.ndarray:
         """Load the full fp16 `scales` tensor into host RAM via 4 KiB-aligned `F_NOCACHE` pread."""
@@ -1924,6 +2382,41 @@ class Qwen4Q4_0EngramTable:
                 qp_mm = self.q_packed_mm
                 sc_mm = self.scales_mm
             try:
+                if flat_idx.size >= 32 and _resolve_engram_willneed():
+                    uniq_rows, inv = np.unique(flat_idx, return_inverse=True)
+                    unique_pages = self._unique_pages_for_rows(uniq_rows.astype(np.uint64))
+                    self._advise_mmap_willneed(unique_pages)
+                    n_uniq = int(uniq_rows.size)
+                    if n_uniq >= 256:
+                        pool = self._get_or_create_mmap_pool()
+                    else:
+                        pool = None
+                    if pool is not None:
+                        n_workers = min(8, (n_uniq + 63) // 64)
+                        uniq_qp = np.empty((n_uniq, 4, 16), dtype=np.uint8)
+                        uniq_sc = np.empty((n_uniq, 4), dtype=np.float16)
+                        bounds = np.linspace(0, n_uniq, n_workers + 1, dtype=np.int64)
+                        slices = [
+                            (int(bounds[w]), int(bounds[w + 1]))
+                            for w in range(n_workers)
+                            if bounds[w] < bounds[w + 1]
+                        ]
+
+                        def _copy_chunk(rng_pair: Tuple[int, int]) -> None:
+                            s0, s1 = rng_pair
+                            idx_sub = uniq_rows[s0:s1]
+                            uniq_qp[s0:s1] = qp_mm[idx_sub]
+                            uniq_sc[s0:s1] = sc_mm[idx_sub]
+
+                        list(pool.map(_copy_chunk, slices))
+                    else:
+                        uniq_qp = np.ascontiguousarray(qp_mm[uniq_rows])
+                        uniq_sc = np.ascontiguousarray(sc_mm[uniq_rows])
+                    p_sel = np.ascontiguousarray(uniq_qp[inv])  # (N, 4, 16) uint8
+                    s_sel = np.ascontiguousarray(uniq_sc[inv])  # (N, 4) fp16
+                    self._record_mmap_pages_precomputed(unique_pages)
+                    return p_sel, s_sel
+
                 p_sel = np.ascontiguousarray(qp_mm[flat_idx])  # (N, 4, 16) uint8
                 s_sel = np.ascontiguousarray(sc_mm[flat_idx])  # (N, 4) fp16
                 self._record_mmap_pages(flat_idx)
@@ -2328,7 +2821,10 @@ class Qwen4GatedDeltaNet(nn.Module):
                 if state is None:
                     state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
                 base_ssm, pending = state, None
-                out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+                if can_use_gdn_wy_prefill(L, self.head_k_dim, self.head_v_dim, mask=None):
+                    out, new_state = gated_delta_wy_prefill(q_in, k_in, v, g, beta, state=state)
+                else:
+                    out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
             if want_snap and L >= 2:
                 snap_out["conv_history"] = conv_input
                 snap_out["pre_ssm"] = base_ssm
@@ -3143,6 +3639,8 @@ def _resolve_async_pipe_cuts() -> Tuple[int, ...]:
 
 
 class Qwen4DecoderLayer(nn.Module):
+    _supports_last_only: bool = True
+
     def __init__(self, config: CoastlineQwen4Config, layer_idx: int, engram_table: Optional[Qwen4Q4_0EngramTable] = None) -> None:
         super().__init__()
         self.layer_idx = int(layer_idx)
@@ -3185,6 +3683,7 @@ class Qwen4DecoderLayer(nn.Module):
         idx_snap_out: Optional[Dict[str, Any]] = None,
         ple_snap_out: Optional[Dict[str, Any]] = None,
         tap_out: Optional[List[mx.array]] = None,
+        last_only: bool = False,
     ):
         B, T, _ = hidden_states.shape
         if self.ple is not None:
@@ -3301,6 +3800,11 @@ class Qwen4DecoderLayer(nn.Module):
                     capture_snapshots=capture_snapshots,
                     idx_snap_out=idx_snap_out,
                 )
+            if last_only and T > 1:
+                hyper_in = hyper_in[:, -1:, :]
+                sub_out = sub_out[:, -1:, :]
+                inj_w = inj_w[:, -1:, :]
+                T = 1
             hidden_states = hyper_in + (sub_out[:, :, None, :] * inj_w[:, :, :, None]).reshape(B, T, -1)
 
         mixed, hyper_in, inj_w = self.mlp_hyper_connection(hidden_states)
@@ -3441,6 +3945,7 @@ class CoastlineQwen4Model(nn.Module):
     """Full 40-layer Coastline Qwen4-35B-A3B 2.41-bit MLX Model."""
 
     _supports_tail_absorb_last_only = True
+    _supports_forward_hidden_last_only = True
     _supports_input_ids_np = True
 
     def __init__(
@@ -3517,6 +4022,7 @@ class CoastlineQwen4Model(nn.Module):
         tap_layers: Optional[Sequence[int]] = None,
         tap_mode: str = "post_next_hc_mix",
         capture_snapshots: bool = False,
+        last_only: bool = False,
     ) -> Union[mx.array, Tuple[mx.array, mx.array]]:
         del variant
         assert self.embed_tokens is not None
@@ -3851,6 +4357,12 @@ class CoastlineQwen4Model(nn.Module):
         mask = create_attention_mask(h, attn_cache_ref)
 
         n_layers = len(self.layers)
+        narrow_last = bool(
+            last_only
+            and T >= 32
+            and tail_narrow_enabled()
+            and (n_layers - 1) not in tap_set
+        )
         pre_pro: Optional[Tuple[mx.array, mx.array]] = None
         eval_per_layer = (B * T >= 512) and _qwen4_gpu_moe_prefill_enabled()
         for i, layer in enumerate(self.layers):
@@ -3875,22 +4387,24 @@ class CoastlineQwen4Model(nn.Module):
                 else:
                     idx_snap_dict = {}
                     cache._verify_idx_snaps[i] = idx_snap_dict
-            res = layer(
-                h,
-                mask=mask,
-                layer_cache=cache.layer_caches[i] if cache is not None else None,
-                idx_cache=cache.idx_caches.get(i) if cache is not None else None,
-                ple_embeddings=ple_embeddings if layer.ple is not None else None,
-                ple_cache=cache.ple_cache if (cache is not None and layer.ple is not None) else None,
-                use_fused=self.use_fused,
-                pre_prologue=pre_pro,
-                next_hc=next_hc,
-                capture_snapshots=capture_snapshots,
-                gdn_snap_out=gdn_snap_dict,
-                idx_snap_out=idx_snap_dict,
-                ple_snap_out=ple_snap_dict if layer.ple is not None else None,
-                tap_out=tap_box,
-            )
+            layer_kwargs: Dict[str, Any] = {
+                "mask": mask,
+                "layer_cache": cache.layer_caches[i] if cache is not None else None,
+                "idx_cache": cache.idx_caches.get(i) if cache is not None else None,
+                "ple_embeddings": ple_embeddings if layer.ple is not None else None,
+                "ple_cache": cache.ple_cache if (cache is not None and layer.ple is not None) else None,
+                "use_fused": self.use_fused,
+                "pre_prologue": pre_pro,
+                "next_hc": next_hc,
+                "capture_snapshots": capture_snapshots,
+                "gdn_snap_out": gdn_snap_dict,
+                "idx_snap_out": idx_snap_dict,
+                "ple_snap_out": ple_snap_dict if layer.ple is not None else None,
+                "tap_out": tap_box,
+            }
+            if narrow_last and i == n_layers - 1 and getattr(layer, "_supports_last_only", False):
+                layer_kwargs["last_only"] = True
+            res = layer(h, **layer_kwargs)
             if next_hc is not None:
                 h, pre_pro = res
             else:
@@ -3941,7 +4455,13 @@ class CoastlineQwen4Model(nn.Module):
         input_ids_np: Optional[np.ndarray] = None,
     ) -> mx.array:
         assert self.lm_head is not None
-        h_out = self.forward_hidden(input_ids, cache=cache, variant=variant, input_ids_np=input_ids_np)
+        h_out = self.forward_hidden(
+            input_ids,
+            cache=cache,
+            variant=variant,
+            input_ids_np=input_ids_np,
+            last_only=last_only,
+        )
         if last_only and h_out.shape[1] > 1:
             h_out = h_out[:, -1:, :]
         return self.lm_head(h_out)

@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import hmac
 import json
 import os
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Callable, Dict, Generator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import mlx.core as mx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -54,7 +57,12 @@ from coastline_mlx.tool_parsing import (
     normalize_template_messages,
     normalize_tool_schemas,
 )
-from coastline_mlx.warm_cache import WarmDiskCache, compute_model_fingerprint
+from coastline_mlx.warm_cache import (
+    WarmDiskCache,
+    compute_model_fingerprint,
+    find_turn_boundary_checkpoints,
+    get_macos_memory_stats,
+)
 
 
 def _normalize_reasoning_effort(
@@ -102,6 +110,61 @@ def _get_active_memory_gb() -> float:
 
 def _get_peak_memory_gb() -> float:
     return float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
+
+
+def _get_cache_memory_gb() -> float:
+    return float(mx.get_cache_memory()) / 1e9 if hasattr(mx, "get_cache_memory") else 0.0
+
+
+def _lookup_special_token_id(tokenizer: Any, token_str: str) -> Optional[int]:
+    """Return single exact token ID for `token_str` if present in tokenizer vocab, else None."""
+    if hasattr(tokenizer, "convert_tokens_to_ids"):
+        try:
+            tid = tokenizer.convert_tokens_to_ids(token_str)
+            if isinstance(tid, int) and tid >= 0:
+                unk = getattr(tokenizer, "unk_token_id", None)
+                if unk is None or tid != unk:
+                    return tid
+        except Exception:
+            pass
+    return None
+
+
+def _extract_hostname(host_header: str) -> str:
+    """Extract normalized lowercase hostname (without port) from an HTTP Host header."""
+    h = host_header.strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        return h[: end + 1] if end != -1 else h
+    if h.count(":") >= 2:
+        return h
+    if ":" in h:
+        return h.split(":", 1)[0]
+    return h
+
+
+DEFAULT_ALLOWED_HOSTS: Tuple[str, ...] = (
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+    "::1",
+    "testserver",
+)
+
+DEFAULT_CORS_ORIGINS: Tuple[str, ...] = (
+    "http://localhost",
+    "http://127.0.0.1",
+    "tauri://localhost",
+    "app://localhost",
+)
+
+DEFAULT_CORS_ORIGIN_REGEX: str = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
+
+
+class _PrefillCancelled(Exception):
+    """Internal sentinel raised from prefill_progress_cb to abort prefill cooperatively."""
 
 
 def _resolve_max_cache_gb(
@@ -207,6 +270,8 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: Optional[str] = None
     preserve_thinking: Optional[bool] = None
     chat_template_kwargs: Optional[Dict[str, Any]] = None
+    thinking_budget_tokens: Optional[int] = Field(default=None, ge=0)
+    answer_room_tokens: Optional[int] = Field(default=None, ge=0)
 
 
 class CompletionRequest(BaseModel):
@@ -240,6 +305,35 @@ class PrefillRequest(BaseModel):
     complete: bool = True
 
 
+class AnthropicMessagesRequest(BaseModel):
+    """Anthropic `/v1/messages` compatible request schema."""
+
+    model: Optional[str] = None
+    messages: List[Dict[str, Any]]
+    system: Optional[Union[str, List[Dict[str, Any]]]] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Dict[str, Any]] = None
+    max_tokens: int = Field(default=1024, ge=1)
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    top_p: Optional[float] = Field(default=None, gt=0.0, le=1.0)
+    top_k: Optional[int] = Field(default=None, ge=0)
+    stop_sequences: Optional[List[str]] = None
+    stream: bool = False
+    thinking: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, Any]] = None
+
+
+class AnthropicCountTokensRequest(BaseModel):
+    """Anthropic `/v1/messages/count_tokens` compatible request schema."""
+
+    model: Optional[str] = None
+    messages: List[Dict[str, Any]]
+    system: Optional[Union[str, List[Dict[str, Any]]]] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Dict[str, Any]] = None
+    thinking: Optional[Dict[str, Any]] = None
+
+
 # ==============================================================================
 # Single-GPU Lock-Guarded Generation Engine
 # ==============================================================================
@@ -255,6 +349,8 @@ class GenerationDelta:
     reasoning: str = ""
     tool_calls: List[ParsedToolCall] = field(default_factory=list)
     cached_tokens: int = 0
+    thinking_budget_forced_close: bool = False
+    matched_stop_sequence: Optional[str] = None
 
 
 @dataclass
@@ -267,6 +363,8 @@ class ChatCompletionResult:
     cached_tokens: int
     completion_tokens: int
     generation_tps: float
+    thinking_budget_forced_close: bool = False
+    matched_stop_sequence: Optional[str] = None
 
 
 class _StopStringFilter:
@@ -276,17 +374,21 @@ class _StopStringFilter:
         self.stops = [s for s in stop_strings if s]
         self.hold_back = (max(len(s) for s in self.stops) - 1) if self.stops else 0
         self._buf = ""
+        self.matched_stop: Optional[str] = None
 
     def push(self, text: str) -> Tuple[str, bool]:
         if not self.stops:
             return text, False
         self._buf += text
         hit_pos: Optional[int] = None
+        hit_str: Optional[str] = None
         for s in self.stops:
             idx = self._buf.find(s)
             if idx != -1 and (hit_pos is None or idx < hit_pos):
                 hit_pos = idx
+                hit_str = s
         if hit_pos is not None:
+            self.matched_stop = hit_str
             safe = self._buf[:hit_pos]
             self._buf = ""
             return safe, True
@@ -327,6 +429,8 @@ class CoastlineEngine:
     is_dspark: bool = False
     enable_rad1: bool = True
     max_cache_gb: Optional[float] = None
+    default_thinking_budget: Optional[int] = None
+    _active_cancel_event: Optional[threading.Event] = None
     _session_index: Optional[CrossRequestSessionIndex] = None
     _disk_cache: Optional[WarmDiskCache] = None
     _session_pool: Optional[HotSessionPool] = None
@@ -347,6 +451,7 @@ class CoastlineEngine:
         mtp_k_min: int = 3,
         mtp_k_max: int = 5,
         default_max_tokens: int = 512,
+        default_thinking_budget: Optional[int] = None,
         session_cache: bool = True,
         session_max_slots: int = 2,
         session_max_checkpoints: Optional[int] = None,
@@ -381,6 +486,10 @@ class CoastlineEngine:
         self.mtp_k_min = int(mtp_k_min)
         self.mtp_k_max = int(mtp_k_max)
         self.default_max_tokens = int(default_max_tokens)
+        self.default_thinking_budget = (
+            int(default_thinking_budget) if default_thinking_budget is not None else None
+        )
+        self._active_cancel_event = None
 
         self._gpu_lock = asyncio.Lock()
         if _executor is None:
@@ -702,6 +811,136 @@ class CoastlineEngine:
 
         return _on_progress
 
+    def cancel_active(self) -> bool:
+        """Cooperatively cancel any in-flight prefill or decode on this engine."""
+        ev = self._active_cancel_event
+        if ev is not None:
+            ev.set()
+            return True
+        return False
+
+    def clear_caches(self) -> Dict[str, Any]:
+        """Evict all idle HotSessionPool slots and clear MLX Metal allocator cache."""
+        cleared_slots = 0
+        remaining_slots = 0
+        pool = self._session_pool
+        if pool is not None:
+            with pool._lock:
+                idle = [s for s in pool._slots if not s.in_use]
+                cleared_slots = len(idle)
+                if cleared_slots == len(pool._slots):
+                    pool.clear()
+                else:
+                    for slot in idle:
+                        pool._slots.remove(slot)
+                        slot.cache = None
+                        slot.ring = None
+                        slot.tokens.clear()
+                        slot.checkpoints.clear()
+                        slot.in_use = False
+                remaining_slots = len(pool._slots)
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        return {
+            "status": "ok",
+            "cleared_slots": cleared_slots,
+            "remaining_slots": remaining_slots,
+            "active_memory_gb": round(_get_active_memory_gb(), 3),
+            "cache_memory_gb": round(_get_cache_memory_gb(), 3),
+        }
+
+    def close(self) -> None:
+        """Flush SSD Warm Start, release HotSessionPool & model refs, and free Metal memory."""
+        self.cancel_active()
+        if self._session_pool is not None:
+            try:
+                self._session_pool.flush_disk(timeout=10.0)
+            except Exception:
+                pass
+            try:
+                self._session_pool.clear()
+            except Exception:
+                pass
+        if self._disk_cache is not None:
+            try:
+                self._disk_cache.flush(timeout=10.0)
+            except Exception:
+                pass
+        self.model = None
+        self.drafter = None
+        self._session_index = None
+        ex = getattr(self, "_executor", None)
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False)
+            except Exception:
+                pass
+        gc.collect()
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
+    def _turn_end_token_ids(self) -> Set[int]:
+        """Collect turn-delimiter special token IDs (`<|im_end|>`, `<|end_message|>`, `<|eot_id|>`)."""
+        ids: Set[int] = set()
+        for tok_str in ("<|im_end|>", "<|end_message|>", "<|eot_id|>"):
+            tid = _lookup_special_token_id(self.tokenizer, tok_str)
+            if tid is not None:
+                ids.add(tid)
+        return ids
+
+    def _resolve_thinking_wrap_ids(self) -> List[int]:
+        """Pre-tokenize the exact model-specific wrap-up sequence that closes thinking cleanly."""
+        if self.is_inkling2:
+            end_msg = _lookup_special_token_id(self.tokenizer, "<|end_message|>")
+            msg_model = _lookup_special_token_id(self.tokenizer, "<|message_model|>")
+            content_text = _lookup_special_token_id(self.tokenizer, "<|content_text|>")
+            if end_msg is not None and msg_model is not None and content_text is not None:
+                return [end_msg, msg_model, content_text]
+            try:
+                enc = [
+                    int(t)
+                    for t in self.tokenizer.encode(
+                        "<|end_message|><|message_model|><|content_text|>",
+                        add_special_tokens=False,
+                    )
+                ]
+                if enc and hasattr(self.tokenizer, "decode"):
+                    dec = self.tokenizer.decode(enc, skip_special_tokens=False)
+                    if "<|content_text|>" in dec:
+                        return enc
+            except Exception:
+                pass
+            # Fallback if Inkling tokenizer lacks those special tokens
+            think_close = _lookup_special_token_id(self.tokenizer, "</think>")
+            if think_close is not None:
+                return [think_close]
+            try:
+                return [int(t) for t in self.tokenizer.encode("</think>\n", add_special_tokens=False)]
+            except Exception:
+                return []
+
+        think_close = _lookup_special_token_id(self.tokenizer, "</think>")
+        if think_close is not None:
+            nl1: List[int] = []
+            nl2: List[int] = []
+            try:
+                c1 = [int(t) for t in self.tokenizer.encode("\n", add_special_tokens=False)]
+                if c1 and self.tokenizer.decode(c1, skip_special_tokens=False) == "\n":
+                    nl1 = c1
+                c2 = [int(t) for t in self.tokenizer.encode("\n\n", add_special_tokens=False)]
+                if c2 and self.tokenizer.decode(c2, skip_special_tokens=False) == "\n\n":
+                    nl2 = c2
+                elif nl1:
+                    nl2 = nl1 + nl1
+            except Exception:
+                pass
+            return nl1 + [think_close] + nl2
+
+        try:
+            return [int(t) for t in self.tokenizer.encode("\n</think>\n\n", add_special_tokens=False)]
+        except Exception:
+            return []
+
     def compute_checkpoint_offsets(
         self,
         prompt_ids: Sequence[int],
@@ -717,15 +956,28 @@ class CoastlineEngine:
     ) -> List[int]:
         """Compute high-value Warm Start prefix checkpoint offsets for `prompt_ids`.
 
-        Detects the exact system+tools prefix boundary (via a sentinel user probe so new
-        chats sharing the same system prompt & tool schemas hit instant Warm Start on RAM
-        or SSD) plus periodic checkpoints on long prompts.
+        Combines:
+          1. Zero-probe O(N) penultimate turn-boundary detection (`<|im_end|>` / `<|end_message|>`),
+             so editing or regenerating the last user turn hits instant Warm Start.
+          2. Exact system+tools prefix boundary (via sentinel user probe for new chats).
+          3. Periodic checkpoints on long prompts.
         """
         total = len(prompt_ids)
-        if total < 80:
+        if total < 40:
             return []
-        max_cp = total - 16
         cps: Set[int] = set()
+
+        # 0. Zero-probe O(N) penultimate turn-boundary checkpoint
+        turn_end_ids = self._turn_end_token_ids()
+        if turn_end_ids:
+            for tb in find_turn_boundary_checkpoints(prompt_ids, turn_end_ids):
+                if 0 < tb < total - 1:
+                    cps.add(tb)
+
+        if total < 80:
+            return sorted(cps)
+
+        max_cp = total - 16
 
         # 1. Exact system + tools prefix boundary via sentinel probe LCP
         if messages:
@@ -762,7 +1014,7 @@ class CoastlineEngine:
                 except Exception:
                     pass
 
-        # 2. Periodic checkpoints for long prompts (aligned with model chunk step, spaced >=256 from system boundary)
+        # 2. Periodic checkpoints for long prompts (aligned with model chunk step, spaced >=256 from existing)
         interval = max(256, int(periodic_interval if periodic_interval is not None else self._prefill_chunk_size()))
         off = interval
         added_periodic = 0
@@ -780,6 +1032,7 @@ class CoastlineEngine:
         *,
         complete: bool = True,
         checkpoint_offsets: Optional[Sequence[int]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Zero-Wait prefill-only pass that warms HotSessionPool + SSD Warm Start without decoding."""
         total_len = len(prompt_ids)
@@ -818,6 +1071,7 @@ class CoastlineEngine:
         prefix_len = int(acquired.prefix_len)
         uncached_len = max(target_len - prefix_len, 0)
         had_error = False
+        was_cancelled = False
         extra_checkpoints: List[Tuple[Any, Optional[Any]]] = []
         progress_cb = self._make_prefill_progress_cb(label="Coastline /v1/prefill")
         if target_len >= 256 or prefix_len > 0:
@@ -852,6 +1106,8 @@ class CoastlineEngine:
                 )
 
                 while pos < target_len:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _PrefillCancelled()
                     end = min(pos + chunk_step, target_len)
                     for cp_off in cp_sorted:
                         if pos < cp_off < end:
@@ -920,21 +1176,34 @@ class CoastlineEngine:
                     pos = end
                     progress_cb(pos - prefix_len, uncached_len, time.perf_counter() - t0)
                 mx.synchronize()
+        except _PrefillCancelled:
+            was_cancelled = True
         except Exception:
             had_error = True
             raise
         finally:
+            aborted = bool(had_error or was_cancelled or (cancel_event is not None and cancel_event.is_set()))
             self._session_pool.commit(
                 acquired,
                 target_ids,
-                cancelled=had_error,
+                cancelled=aborted,
                 extra_checkpoints=extra_checkpoints,
             )
-            if not had_error and self._session_index is not None:
+            if not aborted and self._session_index is not None:
                 self._session_index.ingest(target_ids)
             mx.clear_cache()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if was_cancelled:
+            return {
+                "status": "cancelled",
+                "prompt_tokens": total_len,
+                "cached_tokens": prefix_len,
+                "prefilled_tokens": 0,
+                "total_cached_tokens": prefix_len,
+                "prefill_ms": round(elapsed_ms, 2),
+                "match_mode": acquired.match_mode,
+            }
         if target_len >= 256 or prefix_len > 0:
             tps = uncached_len / max(elapsed_ms / 1000.0, 1e-6)
             print(
@@ -958,20 +1227,28 @@ class CoastlineEngine:
         *,
         complete: bool = True,
         checkpoint_offsets: Optional[Sequence[int]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Run a Zero-Wait prefill-only request under the single-GPU lock."""
         loop = asyncio.get_running_loop()
+        ev = cancel_event if cancel_event is not None else threading.Event()
         async with self._gpu_lock:
-            return await loop.run_in_executor(
-                self._executor,
-                lambda: self._prefill_sync(
-                    prompt_ids,
-                    complete=complete,
-                    checkpoint_offsets=checkpoint_offsets,
-                ),
-            )
+            self._active_cancel_event = ev
+            try:
+                return await loop.run_in_executor(
+                    self._executor,
+                    lambda: self._prefill_sync(
+                        prompt_ids,
+                        complete=complete,
+                        checkpoint_offsets=checkpoint_offsets,
+                        cancel_event=ev,
+                    ),
+                )
+            finally:
+                if self._active_cancel_event is ev:
+                    self._active_cancel_event = None
 
-    def _generate_sync(
+    def _make_step_iter(
         self,
         prompt_ids: List[int],
         *,
@@ -979,47 +1256,17 @@ class CoastlineEngine:
         temperature: float,
         top_p: float,
         top_k: int,
-        stop_strings: List[str],
-        seed: Optional[int],
-        presence_penalty: float = 0.0,
-        cancel_event: Optional[threading.Event] = None,
-        structured_chat: bool = False,
-        starts_in_thinking: bool = False,
-        parse_tools: bool = False,
-        param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
-        checkpoint_offsets: Optional[Sequence[int]] = None,
-    ) -> Generator[GenerationDelta, None, None]:
-        if seed is not None:
-            mx.random.seed(int(seed))
-
-        prompt_len = len(prompt_ids)
-        acquired = None
-        state_out: Optional[Dict[str, Any]] = None
-        if self._session_pool is not None:
-            acquired = self._session_pool.acquire(
-                prompt_ids,
-                make_cache_fn=self.model.make_cache,
-                make_ring_fn=self._make_session_ring_fn(),
-            )
-            state_out = {}
-        cached_tokens = int(acquired.prefix_len) if acquired is not None else 0
-        uncached_tokens = max(prompt_len - cached_tokens, 0)
-        match_mode = acquired.match_mode if acquired is not None else "disabled"
-        log_prefill = prompt_len >= 256 or cached_tokens > 0
-        t_req_start = time.perf_counter()
-        if log_prefill:
-            print(
-                f"[Coastline] prompt={prompt_len} tok "
-                f"(cached={cached_tokens} [{match_mode}], prefill={uncached_tokens})",
-                flush=True,
-            )
-        progress_cb = self._make_prefill_progress_cb()
-
+        presence_penalty: float,
+        acquired: Any,
+        state_out: Optional[Dict[str, Any]],
+        checkpoint_offsets: Optional[Sequence[int]],
+        progress_cb: Optional[Callable[[int, int, float], None]],
+    ) -> Any:
         if self.is_inkling2:
             if isinstance(self.drafter, CoastlineInkling2Drafter):
                 istats = Inkling2SpecStats()
                 k_d = min(max(int(self.mtp_steps), 1), 6)
-                step_iter: Any = speculative_stream_generate_inkling2(
+                return speculative_stream_generate_inkling2(
                     self.model,
                     self.drafter,
                     prompt_ids,
@@ -1044,24 +1291,23 @@ class CoastlineEngine:
                     prefill_progress_cb=progress_cb,
                     stats_out=istats,
                 )
-            else:
-                step_iter = stream_generate_inkling2(
-                    self.model,
-                    prompt_ids,
-                    max_tokens=max_tokens,
-                    temp=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    eos_token_ids=self.eos_token_ids,
-                    cache=acquired.cache if acquired is not None else None,
-                    prefix_len=acquired.prefix_len if acquired is not None else 0,
-                    cache_state_out=state_out,
-                    checkpoint_offsets=checkpoint_offsets,
-                    prefill_progress_cb=progress_cb,
-                )
-        elif isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
+            return stream_generate_inkling2(
+                self.model,
+                prompt_ids,
+                max_tokens=max_tokens,
+                temp=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                eos_token_ids=self.eos_token_ids,
+                cache=acquired.cache if acquired is not None else None,
+                prefix_len=acquired.prefix_len if acquired is not None else 0,
+                cache_state_out=state_out,
+                checkpoint_offsets=checkpoint_offsets,
+                prefill_progress_cb=progress_cb,
+            )
+        if isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
             dstats = DFlashSpecStats()
-            step_iter = speculative_stream_generate_qwen4_dflash(
+            return speculative_stream_generate_qwen4_dflash(
                 self.model,
                 self.drafter,
                 prompt_ids,
@@ -1081,9 +1327,9 @@ class CoastlineEngine:
                 prefill_progress_cb=progress_cb,
                 stats_out=dstats,
             )
-        elif self.drafter is not None:
+        if self.drafter is not None:
             stats = SpeculativeStats()
-            step_iter = speculative_stream_generate(
+            return speculative_stream_generate(
                 self.model,
                 self.drafter,
                 prompt_ids,
@@ -1109,22 +1355,74 @@ class CoastlineEngine:
                 prefill_progress_cb=progress_cb,
                 stats_out=stats,
             )
-        else:
-            step_iter = stream_generate_tokens(
-                self.model,
-                prompt_ids,
-                max_tokens=max_tokens,
-                temp=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                presence_penalty=presence_penalty,
-                eos_token_ids=self.eos_token_ids,
-                cache=acquired.cache if acquired is not None else None,
-                prefix_len=acquired.prefix_len if acquired is not None else 0,
-                checkpoint_offsets=checkpoint_offsets,
-                cache_state_out=state_out,
-                prefill_progress_cb=progress_cb,
+        return stream_generate_tokens(
+            self.model,
+            prompt_ids,
+            max_tokens=max_tokens,
+            temp=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            presence_penalty=presence_penalty,
+            eos_token_ids=self.eos_token_ids,
+            cache=acquired.cache if acquired is not None else None,
+            prefix_len=acquired.prefix_len if acquired is not None else 0,
+            checkpoint_offsets=checkpoint_offsets,
+            cache_state_out=state_out,
+            prefill_progress_cb=progress_cb,
+        )
+
+    def _generate_sync(
+        self,
+        prompt_ids: List[int],
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        stop_strings: List[str],
+        seed: Optional[int],
+        presence_penalty: float = 0.0,
+        cancel_event: Optional[threading.Event] = None,
+        structured_chat: bool = False,
+        starts_in_thinking: bool = False,
+        parse_tools: bool = False,
+        param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+        checkpoint_offsets: Optional[Sequence[int]] = None,
+        thinking_budget_tokens: Optional[int] = None,
+        answer_room_tokens: Optional[int] = None,
+    ) -> Generator[GenerationDelta, None, None]:
+        if seed is not None:
+            mx.random.seed(int(seed))
+
+        prompt_len = len(prompt_ids)
+        active_prompt_ids = list(prompt_ids)
+        acquired = None
+        state_out: Optional[Dict[str, Any]] = None
+        if self._session_pool is not None:
+            acquired = self._session_pool.acquire(
+                active_prompt_ids,
+                make_cache_fn=self.model.make_cache,
+                make_ring_fn=self._make_session_ring_fn(),
             )
+            state_out = {}
+        cached_tokens = int(acquired.prefix_len) if acquired is not None else 0
+        uncached_tokens = max(prompt_len - cached_tokens, 0)
+        match_mode = acquired.match_mode if acquired is not None else "disabled"
+        log_prefill = prompt_len >= 256 or cached_tokens > 0
+        t_req_start = time.perf_counter()
+        if log_prefill:
+            print(
+                f"[Coastline] prompt={prompt_len} tok "
+                f"(cached={cached_tokens} [{match_mode}], prefill={uncached_tokens})",
+                flush=True,
+            )
+
+        base_progress_cb = self._make_prefill_progress_cb()
+
+        def _cooperative_progress_cb(done: int, total: int, elapsed: float) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _PrefillCancelled()
+            base_progress_cb(done, total, elapsed)
 
         generated_ids: List[int] = []
         emitted_len = 0
@@ -1132,6 +1430,7 @@ class CoastlineEngine:
         finish_reason: Optional[str] = None
         last_tps = 0.0
         had_error = False
+        cancelled_prefill = False
 
         parser: Optional[Union[QwenStreamParser, Inkling2StreamParser]] = None
         stop_filter: Optional[_StopStringFilter] = None
@@ -1147,104 +1446,263 @@ class CoastlineEngine:
                 )
             stop_filter = _StopStringFilter(stop_strings)
 
+        eff_budget = (
+            int(thinking_budget_tokens)
+            if thinking_budget_tokens is not None
+            else self.default_thinking_budget
+        )
+        wrap_enabled = bool(
+            structured_chat and (eff_budget is not None or answer_room_tokens is not None)
+        )
+        if wrap_enabled:
+            if answer_room_tokens is not None:
+                eff_answer_room = max(0, int(answer_room_tokens))
+            else:
+                eff_answer_room = min(128, max(max_tokens // 4, 1)) if max_tokens > 4 else 0
+            wrap_ids = self._resolve_thinking_wrap_ids()
+        else:
+            eff_answer_room = 0
+            wrap_ids = []
+
+        thinking_tokens = 0
+        forced_close = False
+        step_iter: Any = None
+
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _PrefillCancelled()
+
+            step_iter = self._make_step_iter(
+                active_prompt_ids,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                presence_penalty=presence_penalty,
+                acquired=acquired,
+                state_out=state_out,
+                checkpoint_offsets=checkpoint_offsets,
+                progress_cb=_cooperative_progress_cb,
+            )
+
             logged_ttft = False
-            for step in step_iter:
-                if log_prefill and not logged_ttft:
-                    logged_ttft = True
-                    ttft_s = max(time.perf_counter() - t_req_start, 1e-6)
-                    pp_tps = uncached_tokens / ttft_s
-                    print(
-                        f"[Coastline] TTFT {ttft_s:.2f}s "
-                        f"(prompt={prompt_len}, cached={cached_tokens}, "
-                        f"prefill={uncached_tokens} tok, {pp_tps:.1f} tok/s)",
-                        flush=True,
+            while True:
+                trigger_wrap = False
+                for step in step_iter:
+                    if log_prefill and not logged_ttft:
+                        logged_ttft = True
+                        ttft_s = max(time.perf_counter() - t_req_start, 1e-6)
+                        pp_tps = uncached_tokens / ttft_s
+                        print(
+                            f"[Coastline] TTFT {ttft_s:.2f}s "
+                            f"(prompt={prompt_len}, cached={cached_tokens}, "
+                            f"prefill={uncached_tokens} tok, {pp_tps:.1f} tok/s)",
+                            flush=True,
+                        )
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    last_tps = float(step.generation_tps)
+                    if step.token in self.eos_token_ids:
+                        finish_reason = "stop"
+                        break
+
+                    tok_id = int(step.token)
+                    generated_ids.append(tok_id)
+
+                    if parser is not None and stop_filter is not None:
+                        was_thinking = parser.mode == "thinking"
+                        parsed = parser.push_token(tok_id)
+                        now_thinking = parser.mode == "thinking"
+                        if (was_thinking and now_thinking) or (now_thinking and bool(parsed.reasoning)):
+                            thinking_tokens += 1
+
+                        safe_content = ""
+                        matched_stop = False
+                        if parsed.content:
+                            safe_content, matched_stop = stop_filter.push(parsed.content)
+                        if matched_stop:
+                            finish_reason = "stop"
+                            yield GenerationDelta(
+                                text=safe_content,
+                                reasoning=parsed.reasoning,
+                                tool_calls=parsed.tool_calls,
+                                finish_reason="stop",
+                                prompt_tokens=prompt_len,
+                                cached_tokens=cached_tokens,
+                                completion_tokens=len(generated_ids),
+                                generation_tps=last_tps,
+                                thinking_budget_forced_close=forced_close,
+                                matched_stop_sequence=stop_filter.matched_stop,
+                            )
+                            return
+                        if safe_content or parsed.reasoning or parsed.tool_calls:
+                            yield GenerationDelta(
+                                text=safe_content,
+                                reasoning=parsed.reasoning,
+                                tool_calls=parsed.tool_calls,
+                                finish_reason=None,
+                                prompt_tokens=prompt_len,
+                                cached_tokens=cached_tokens,
+                                completion_tokens=len(generated_ids),
+                                generation_tps=last_tps,
+                            )
+
+                        if wrap_enabled and not forced_close and now_thinking and wrap_ids:
+                            hit_budget = eff_budget is not None and thinking_tokens >= eff_budget
+                            hit_room = (
+                                eff_answer_room > 0
+                                and (len(generated_ids) + eff_answer_room + len(wrap_ids)) >= max_tokens
+                            )
+                            if (hit_budget or hit_room) and (len(generated_ids) + len(wrap_ids) < max_tokens):
+                                trigger_wrap = True
+                                break
+                        continue
+
+                    decoded = (
+                        _decode_inkling2_display(self.tokenizer, generated_ids)
+                        if self.is_inkling2
+                        else self.tokenizer.decode(generated_ids, skip_special_tokens=True)
                     )
-                if cancel_event is not None and cancel_event.is_set():
+
+                    # Check stop strings across any unemitted tail
+                    if stop_strings:
+                        tail = decoded[emitted_len:]
+                        hit_pos: Optional[int] = None
+                        hit_str: Optional[str] = None
+                        for s in stop_strings:
+                            idx = tail.find(s)
+                            if idx != -1 and (hit_pos is None or idx < hit_pos):
+                                hit_pos = idx
+                                hit_str = s
+                        if hit_pos is not None:
+                            delta_txt = tail[:hit_pos]
+                            emitted_len = len(decoded)
+                            finish_reason = "stop"
+                            yield GenerationDelta(
+                                text=delta_txt,
+                                finish_reason="stop",
+                                prompt_tokens=prompt_len,
+                                cached_tokens=cached_tokens,
+                                completion_tokens=len(generated_ids),
+                                generation_tps=last_tps,
+                                matched_stop_sequence=hit_str,
+                            )
+                            return
+
+                    # Emit safe prefix (avoid splitting incomplete UTF-8 or potential stop string prefix)
+                    safe_end = len(decoded) - hold_back
+                    if safe_end > emitted_len:
+                        candidate = decoded[emitted_len:safe_end]
+                        if candidate.endswith("\ufffd"):
+                            candidate = candidate.rstrip("\ufffd")
+                        if candidate:
+                            emitted_len += len(candidate)
+                            yield GenerationDelta(
+                                text=candidate,
+                                finish_reason=None,
+                                prompt_tokens=prompt_len,
+                                cached_tokens=cached_tokens,
+                                completion_tokens=len(generated_ids),
+                                generation_tps=last_tps,
+                            )
+
+                if not trigger_wrap:
                     break
-                last_tps = float(step.generation_tps)
-                if step.token in self.eos_token_ids:
+
+                # Phase 1 -> Forced Thinking Wrap-Up -> Phase 2 HotSessionPool Warm Start Continuation
+                forced_close = True
+                if hasattr(step_iter, "close"):
+                    try:
+                        step_iter.close()
+                    except Exception:
+                        pass
+                step_iter = None
+
+                wrap_reasoning_parts: List[str] = []
+                wrap_content_parts: List[str] = []
+                wrap_tcs: List[ParsedToolCall] = []
+                wrap_stop_hit = False
+                for wid in wrap_ids:
+                    generated_ids.append(int(wid))
+                    if parser is not None and stop_filter is not None:
+                        wp = parser.push_token(int(wid))
+                        if wp.reasoning:
+                            wrap_reasoning_parts.append(wp.reasoning)
+                        if wp.content:
+                            sc, hit = stop_filter.push(wp.content)
+                            if sc:
+                                wrap_content_parts.append(sc)
+                            if hit:
+                                wrap_stop_hit = True
+                        if wp.tool_calls:
+                            wrap_tcs.extend(wp.tool_calls)
+
+                if wrap_stop_hit:
                     finish_reason = "stop"
+                    yield GenerationDelta(
+                        text="".join(wrap_content_parts),
+                        reasoning="".join(wrap_reasoning_parts),
+                        tool_calls=wrap_tcs,
+                        finish_reason="stop",
+                        prompt_tokens=prompt_len,
+                        cached_tokens=cached_tokens,
+                        completion_tokens=len(generated_ids),
+                        generation_tps=last_tps,
+                        thinking_budget_forced_close=True,
+                        matched_stop_sequence=stop_filter.matched_stop if stop_filter is not None else None,
+                    )
+                    return
+
+                if wrap_content_parts or wrap_reasoning_parts or wrap_tcs:
+                    yield GenerationDelta(
+                        text="".join(wrap_content_parts),
+                        reasoning="".join(wrap_reasoning_parts),
+                        tool_calls=wrap_tcs,
+                        finish_reason=None,
+                        prompt_tokens=prompt_len,
+                        cached_tokens=cached_tokens,
+                        completion_tokens=len(generated_ids),
+                        generation_tps=last_tps,
+                    )
+
+                if self._session_pool is not None and acquired is not None:
+                    ingested_gen_1 = (state_out or {}).get("ingested_gen_tokens", ())
+                    full_ingested_1 = list(active_prompt_ids) + [int(t) for t in ingested_gen_1]
+                    self._session_pool.commit(
+                        acquired,
+                        full_ingested_1,
+                        cancelled=False,
+                        post_prefill_snap=(state_out or {}).get("post_prefill_snap"),
+                        post_prefill_ring_snap=(state_out or {}).get("post_prefill_ring_snap"),
+                        extra_checkpoints=(state_out or {}).get("extra_checkpoints"),
+                    )
+                    acquired = None
+
+                active_prompt_ids = list(prompt_ids) + list(generated_ids)
+                if self._session_pool is not None:
+                    acquired = self._session_pool.acquire(
+                        active_prompt_ids,
+                        make_cache_fn=self.model.make_cache,
+                        make_ring_fn=self._make_session_ring_fn(),
+                    )
+                    state_out = {}
+
+                rem_tokens = max_tokens - len(generated_ids)
+                if rem_tokens <= 0 or (cancel_event is not None and cancel_event.is_set()):
                     break
 
-                generated_ids.append(int(step.token))
-
-                if parser is not None and stop_filter is not None:
-                    parsed = parser.push_token(int(step.token))
-                    safe_content = ""
-                    matched_stop = False
-                    if parsed.content:
-                        safe_content, matched_stop = stop_filter.push(parsed.content)
-                    if matched_stop:
-                        finish_reason = "stop"
-                        yield GenerationDelta(
-                            text=safe_content,
-                            reasoning=parsed.reasoning,
-                            tool_calls=parsed.tool_calls,
-                            finish_reason="stop",
-                            prompt_tokens=prompt_len,
-                            cached_tokens=cached_tokens,
-                            completion_tokens=len(generated_ids),
-                            generation_tps=last_tps,
-                        )
-                        return
-                    if safe_content or parsed.reasoning or parsed.tool_calls:
-                        yield GenerationDelta(
-                            text=safe_content,
-                            reasoning=parsed.reasoning,
-                            tool_calls=parsed.tool_calls,
-                            finish_reason=None,
-                            prompt_tokens=prompt_len,
-                            cached_tokens=cached_tokens,
-                            completion_tokens=len(generated_ids),
-                            generation_tps=last_tps,
-                        )
-                    continue
-
-                decoded = (
-                    _decode_inkling2_display(self.tokenizer, generated_ids)
-                    if self.is_inkling2
-                    else self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+                step_iter = self._make_step_iter(
+                    active_prompt_ids,
+                    max_tokens=rem_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    presence_penalty=presence_penalty,
+                    acquired=acquired,
+                    state_out=state_out,
+                    checkpoint_offsets=None,
+                    progress_cb=_cooperative_progress_cb,
                 )
-
-                # Check stop strings across any unemitted tail
-                if stop_strings:
-                    tail = decoded[emitted_len:]
-                    hit_pos: Optional[int] = None
-                    for s in stop_strings:
-                        idx = tail.find(s)
-                        if idx != -1 and (hit_pos is None or idx < hit_pos):
-                            hit_pos = idx
-                    if hit_pos is not None:
-                        delta_txt = tail[:hit_pos]
-                        emitted_len = len(decoded)
-                        finish_reason = "stop"
-                        yield GenerationDelta(
-                            text=delta_txt,
-                            finish_reason="stop",
-                            prompt_tokens=prompt_len,
-                            cached_tokens=cached_tokens,
-                            completion_tokens=len(generated_ids),
-                            generation_tps=last_tps,
-                        )
-                        return
-
-                # Emit safe prefix (avoid splitting incomplete UTF-8 or potential stop string prefix)
-                safe_end = len(decoded) - hold_back
-                if safe_end > emitted_len:
-                    candidate = decoded[emitted_len:safe_end]
-                    if candidate.endswith("\ufffd"):
-                        candidate = candidate.rstrip("\ufffd")
-                    if candidate:
-                        emitted_len += len(candidate)
-                        yield GenerationDelta(
-                            text=candidate,
-                            finish_reason=None,
-                            prompt_tokens=prompt_len,
-                            cached_tokens=cached_tokens,
-                            completion_tokens=len(generated_ids),
-                            generation_tps=last_tps,
-                        )
 
             # Flush any buffered tail characters / reasoning / tool calls at completion
             if parser is not None and stop_filter is not None:
@@ -1268,6 +1726,8 @@ class CoastlineEngine:
                     cached_tokens=cached_tokens,
                     completion_tokens=len(generated_ids),
                     generation_tps=last_tps,
+                    thinking_budget_forced_close=forced_close,
+                    matched_stop_sequence=stop_filter.matched_stop if matched_stop else None,
                 )
             else:
                 if generated_ids:
@@ -1290,19 +1750,27 @@ class CoastlineEngine:
                     cached_tokens=cached_tokens,
                     completion_tokens=len(generated_ids),
                     generation_tps=last_tps,
+                    thinking_budget_forced_close=forced_close,
                 )
+        except _PrefillCancelled:
+            cancelled_prefill = True
+            return
         except Exception:
             had_error = True
             raise
         finally:
-            if hasattr(step_iter, "close"):
+            if step_iter is not None and hasattr(step_iter, "close"):
                 try:
                     step_iter.close()
                 except Exception:
                     pass
-            was_cancelled = bool(had_error or (cancel_event is not None and cancel_event.is_set()))
+            was_cancelled = bool(
+                had_error
+                or cancelled_prefill
+                or (cancel_event is not None and cancel_event.is_set())
+            )
             ingested_gen = (state_out or {}).get("ingested_gen_tokens", ())
-            full_ingested = list(prompt_ids) + [int(t) for t in ingested_gen]
+            full_ingested = list(active_prompt_ids) + [int(t) for t in ingested_gen]
             if self._session_pool is not None and acquired is not None:
                 self._session_pool.commit(
                     acquired,
@@ -1328,8 +1796,11 @@ class CoastlineEngine:
         seed: Optional[int],
         presence_penalty: float = 0.0,
         checkpoint_offsets: Optional[Sequence[int]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[str, str, int, int, float]:
         """Run a full non-streaming generation under the single-GPU lock."""
+        ev = cancel_event if cancel_event is not None else threading.Event()
+
         def _run() -> Tuple[str, str, int, int, float]:
             chunks: List[str] = []
             finish = "stop"
@@ -1345,6 +1816,7 @@ class CoastlineEngine:
                 presence_penalty=presence_penalty,
                 stop_strings=stop_strings,
                 seed=seed,
+                cancel_event=ev,
                 checkpoint_offsets=checkpoint_offsets,
             ):
                 if d.text:
@@ -1358,7 +1830,12 @@ class CoastlineEngine:
 
         loop = asyncio.get_running_loop()
         async with self._gpu_lock:
-            return await loop.run_in_executor(self._executor, _run)
+            self._active_cancel_event = ev
+            try:
+                return await loop.run_in_executor(self._executor, _run)
+            finally:
+                if self._active_cancel_event is ev:
+                    self._active_cancel_event = None
 
     async def generate_chat_complete(
         self,
@@ -1375,8 +1852,12 @@ class CoastlineEngine:
         parse_tools: bool = False,
         param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
         checkpoint_offsets: Optional[Sequence[int]] = None,
+        thinking_budget_tokens: Optional[int] = None,
+        answer_room_tokens: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> ChatCompletionResult:
         """Run a full non-streaming structured chat generation (content + reasoning + tool_calls)."""
+        ev = cancel_event if cancel_event is not None else threading.Event()
 
         def _run() -> ChatCompletionResult:
             chunks: List[str] = []
@@ -1387,6 +1868,8 @@ class CoastlineEngine:
             cached = 0
             c_toks = 0
             tps = 0.0
+            forced_close = False
+            matched_stop: Optional[str] = None
             for d in self._generate_sync(
                 prompt_ids,
                 max_tokens=max_tokens,
@@ -1396,11 +1879,14 @@ class CoastlineEngine:
                 presence_penalty=presence_penalty,
                 stop_strings=stop_strings,
                 seed=seed,
+                cancel_event=ev,
                 structured_chat=True,
                 starts_in_thinking=starts_in_thinking,
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
                 checkpoint_offsets=checkpoint_offsets,
+                thinking_budget_tokens=thinking_budget_tokens,
+                answer_room_tokens=answer_room_tokens,
             ):
                 if d.text:
                     chunks.append(d.text)
@@ -1410,6 +1896,10 @@ class CoastlineEngine:
                     tcs.extend(d.tool_calls)
                 if d.finish_reason is not None:
                     finish = d.finish_reason
+                if d.thinking_budget_forced_close:
+                    forced_close = True
+                if d.matched_stop_sequence is not None:
+                    matched_stop = d.matched_stop_sequence
                 p_toks = d.prompt_tokens
                 cached = d.cached_tokens
                 c_toks = d.completion_tokens
@@ -1423,11 +1913,18 @@ class CoastlineEngine:
                 cached_tokens=cached,
                 completion_tokens=c_toks,
                 generation_tps=tps,
+                thinking_budget_forced_close=forced_close,
+                matched_stop_sequence=matched_stop,
             )
 
         loop = asyncio.get_running_loop()
         async with self._gpu_lock:
-            return await loop.run_in_executor(self._executor, _run)
+            self._active_cancel_event = ev
+            try:
+                return await loop.run_in_executor(self._executor, _run)
+            finally:
+                if self._active_cancel_event is ev:
+                    self._active_cancel_event = None
 
     async def generate_stream(
         self,
@@ -1445,12 +1942,18 @@ class CoastlineEngine:
         parse_tools: bool = False,
         param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
         checkpoint_offsets: Optional[Sequence[int]] = None,
+        thinking_budget_tokens: Optional[int] = None,
+        answer_room_tokens: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> AsyncGenerator[GenerationDelta, None]:
         """Stream generation deltas under the single-GPU lock without blocking the event loop."""
         loop = asyncio.get_running_loop()
+        ev = cancel_event if cancel_event is not None else threading.Event()
         async with self._gpu_lock:
+            if ev.is_set():
+                return
             queue: asyncio.Queue[Optional[Union[GenerationDelta, BaseException]]] = asyncio.Queue()
-            cancel_event = threading.Event()
+            self._active_cancel_event = ev
 
             def _producer() -> None:
                 try:
@@ -1463,12 +1966,14 @@ class CoastlineEngine:
                         presence_penalty=presence_penalty,
                         stop_strings=stop_strings,
                         seed=seed,
-                        cancel_event=cancel_event,
+                        cancel_event=ev,
                         structured_chat=structured_chat,
                         starts_in_thinking=starts_in_thinking,
                         parse_tools=parse_tools,
                         param_types_by_tool=param_types_by_tool,
                         checkpoint_offsets=checkpoint_offsets,
+                        thinking_budget_tokens=thinking_budget_tokens,
+                        answer_room_tokens=answer_room_tokens,
                     ):
                         loop.call_soon_threadsafe(queue.put_nowait, delta)
                 except BaseException as exc:  # pragma: no cover - propagated to caller
@@ -1486,8 +1991,452 @@ class CoastlineEngine:
                         raise item
                     yield item
             finally:
-                cancel_event.set()
-                await fut
+                ev.set()
+                try:
+                    await asyncio.shield(fut)
+                finally:
+                    if self._active_cancel_event is ev:
+                        self._active_cancel_event = None
+
+
+# ==============================================================================
+# Multi-Model LRU Hot-Swap Registry (`max_loaded_models=1`)
+# ==============================================================================
+
+
+@dataclass
+class _RegisteredModelSpec:
+    model_id: str
+    loader_fn: Callable[[], Any]
+    engine_kwargs: Dict[str, Any] = field(default_factory=dict)
+    aliases: Tuple[str, ...] = ()
+    created_ts: int = field(default_factory=lambda: int(time.time()))
+
+
+class ModelRegistry:
+    """Thread-safe LRU registry supporting on-demand model hot-swap (default `max_loaded_models=1`)."""
+
+    def __init__(
+        self,
+        models: Optional[Mapping[str, Tuple[Callable[[], Any], Dict[str, Any]]]] = None,
+        *,
+        max_loaded_models: int = 1,
+        default_model: Optional[str] = None,
+    ) -> None:
+        self.max_loaded_models = max(1, int(max_loaded_models))
+        self._lock = threading.RLock()
+        self._specs: Dict[str, _RegisteredModelSpec] = {}
+        self._aliases: Dict[str, str] = {}
+        self._loaded: "OrderedDict[str, CoastlineEngine]" = OrderedDict()
+        self._default_model: Optional[str] = default_model
+
+        if models:
+            for mid, entry in models.items():
+                loader_fn, eng_kwargs = entry
+                self.register(mid, loader_fn, engine_kwargs=eng_kwargs)
+
+    def register(
+        self,
+        model_id: str,
+        loader_fn: Callable[[], Any],
+        engine_kwargs: Optional[Dict[str, Any]] = None,
+        *,
+        aliases: Sequence[str] = (),
+        preloaded_engine: Optional[CoastlineEngine] = None,
+    ) -> None:
+        """Register a model ID/aliases with its loader callable and optional preloaded engine."""
+        mid = str(model_id).strip()
+        if not mid:
+            raise ValueError("model_id must be non-empty")
+        alias_tuple = tuple(str(a).strip() for a in aliases if str(a).strip())
+        with self._lock:
+            created_ts = (
+                int(preloaded_engine.created_ts)
+                if preloaded_engine is not None
+                else int(time.time())
+            )
+            self._specs[mid] = _RegisteredModelSpec(
+                model_id=mid,
+                loader_fn=loader_fn,
+                engine_kwargs=dict(engine_kwargs or {}),
+                aliases=alias_tuple,
+                created_ts=created_ts,
+            )
+            self._aliases[mid.lower()] = mid
+            short = mid.split("/")[-1].lower()
+            if short and short not in self._aliases:
+                self._aliases[short] = mid
+            for al in alias_tuple:
+                self._aliases[al.lower()] = mid
+            if self._default_model is None:
+                self._default_model = mid
+            if preloaded_engine is not None:
+                while len(self._loaded) >= self.max_loaded_models and mid not in self._loaded:
+                    _, victim = self._loaded.popitem(last=False)
+                    victim.close()
+                self._loaded[mid] = preloaded_engine
+                self._loaded.move_to_end(mid)
+
+    def list_models(self) -> List[str]:
+        with self._lock:
+            return list(self._specs.keys())
+
+    def loaded_models(self) -> List[str]:
+        with self._lock:
+            return list(self._loaded.keys())
+
+    def active_engine(self) -> Optional[CoastlineEngine]:
+        with self._lock:
+            if not self._loaded:
+                return None
+            return next(reversed(self._loaded.values()))
+
+    def list_model_records(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "id": spec.model_id,
+                    "object": "model",
+                    "created": spec.created_ts,
+                    "owned_by": "inductive.ml",
+                    "loaded": spec.model_id in self._loaded,
+                }
+                for spec in self._specs.values()
+            ]
+
+    def resolve_model_id(self, requested_model: Optional[str]) -> str:
+        with self._lock:
+            if not self._specs:
+                raise KeyError("No models registered in ModelRegistry")
+            if requested_model is None or not str(requested_model).strip():
+                if self._loaded:
+                    return next(reversed(self._loaded.keys()))
+                return self._default_model or next(iter(self._specs.keys()))
+            req = str(requested_model).strip()
+            if req in self._specs:
+                return req
+            canon = self._aliases.get(req.lower())
+            if canon is not None:
+                return canon
+            # Single-model servers accept any client-supplied model name (e.g. Claude Code / OpenAI SDKs).
+            if len(self._specs) == 1:
+                return next(iter(self._specs.keys()))
+            raise KeyError(
+                f"Model '{req}' is not registered. Available models: {', '.join(self._specs.keys())}"
+            )
+
+    def _load_spec(self, spec: _RegisteredModelSpec) -> CoastlineEngine:
+        kw = dict(spec.engine_kwargs)
+        warmup = bool(kw.pop("warmup", True))
+        kw.setdefault("model_id", spec.model_id)
+
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
+
+        def _init() -> CoastlineEngine:
+            loaded = spec.loader_fn()
+            if isinstance(loaded, CoastlineEngine):
+                return loaded
+            model, drafter, tokenizer, eos_ids = loaded
+            if hasattr(model, "state"):
+                mx.eval(model.state)
+            _materialize_all_arrays(model)
+            if drafter is not None:
+                if hasattr(drafter, "state"):
+                    mx.eval(drafter.state)
+                _materialize_all_arrays(drafter)
+            mx.synchronize()
+            eng = CoastlineEngine(
+                model,
+                tokenizer,
+                eos_ids,
+                drafter=drafter,
+                _executor=executor,
+                **kw,
+            )
+            if warmup:
+                eng._warmup_on_worker()
+            return eng
+
+        try:
+            eng = executor.submit(_init).result()
+        except Exception:
+            executor.shutdown(wait=False)
+            raise
+        if getattr(eng, "_executor", None) is not executor:
+            executor.shutdown(wait=False)
+        return eng
+
+    def get_engine(self, requested_model: Optional[str] = None) -> CoastlineEngine:
+        """Return loaded engine for `requested_model`, evicting LRU models when swapping."""
+        target_id = self.resolve_model_id(requested_model)
+        with self._lock:
+            existing = self._loaded.get(target_id)
+            if existing is not None:
+                self._loaded.move_to_end(target_id)
+                return existing
+
+            while len(self._loaded) >= self.max_loaded_models:
+                evict_id, victim = self._loaded.popitem(last=False)
+                print(f"[Coastline Registry] Evicting model '{evict_id}' to load '{target_id}'", flush=True)
+                victim.close()
+
+            spec = self._specs[target_id]
+            print(f"[Coastline Registry] Loading model '{target_id}'...", flush=True)
+            eng = self._load_spec(spec)
+            self._loaded[target_id] = eng
+            self._loaded.move_to_end(target_id)
+            return eng
+
+    async def aget_engine(self, requested_model: Optional[str] = None) -> CoastlineEngine:
+        """Async wrapper around `get_engine` that drains GPU locks before off-loop hot-swap."""
+        target_id = self.resolve_model_id(requested_model)
+        with self._lock:
+            existing = self._loaded.get(target_id)
+            if existing is not None:
+                self._loaded.move_to_end(target_id)
+                return existing
+            victims: List[CoastlineEngine] = []
+            if len(self._loaded) >= self.max_loaded_models:
+                n_evict = len(self._loaded) - self.max_loaded_models + 1
+                for mid, eng in list(self._loaded.items())[:n_evict]:
+                    if mid != target_id:
+                        victims.append(eng)
+
+        for victim in victims:
+            lock = getattr(victim, "_gpu_lock", None)
+            if lock is not None:
+                async with lock:
+                    pass
+        return await asyncio.to_thread(self.get_engine, target_id)
+
+    def cancel_active(self) -> bool:
+        with self._lock:
+            engines = list(self._loaded.values())
+        any_cancelled = False
+        for eng in engines:
+            if eng.cancel_active():
+                any_cancelled = True
+        return any_cancelled
+
+    def clear_caches(self) -> Dict[str, Any]:
+        with self._lock:
+            engines = list(self._loaded.values())
+        total_cleared = 0
+        total_remaining = 0
+        for eng in engines:
+            res = eng.clear_caches()
+            total_cleared += int(res.get("cleared_slots", 0))
+            total_remaining += int(res.get("remaining_slots", 0))
+        if not engines and hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        return {
+            "status": "ok",
+            "cleared_slots": total_cleared,
+            "remaining_slots": total_remaining,
+            "active_memory_gb": round(_get_active_memory_gb(), 3),
+            "cache_memory_gb": round(_get_cache_memory_gb(), 3),
+        }
+
+    def close_all(self) -> None:
+        with self._lock:
+            engines = list(self._loaded.values())
+            self._loaded.clear()
+        for eng in engines:
+            eng.close()
+
+
+# ==============================================================================
+# Anthropic Messages API Conversion Helpers & SSE Keep-Alive Wrapper
+# ==============================================================================
+
+
+def _anthropic_blocks_to_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for blk in content:
+            if isinstance(blk, str):
+                parts.append(blk)
+            elif isinstance(blk, Mapping) and blk.get("type") in (None, "text"):
+                txt = blk.get("text")
+                if txt is not None:
+                    parts.append(str(txt))
+        return "".join(parts)
+    return str(content)
+
+
+def _anthropic_to_chat_messages(
+    system: Optional[Union[str, List[Dict[str, Any]]]],
+    messages: Sequence[Mapping[str, Any]],
+) -> List[ChatMessage]:
+    """Convert Anthropic `system` + `messages` (including `thinking`, `tool_use`, `tool_result`) to `ChatMessage`s."""
+    out: List[ChatMessage] = []
+    if system is not None:
+        sys_txt = _anthropic_blocks_to_text(system)
+        if sys_txt:
+            out.append(ChatMessage(role="system", content=sys_txt))
+
+    for m in messages:
+        role = str(m.get("role", "user")).strip().lower()
+        content = m.get("content")
+        if isinstance(content, str) or content is None:
+            out.append(ChatMessage(role=role, content=content or ""))
+            continue
+        if not isinstance(content, list):
+            out.append(ChatMessage(role=role, content=str(content)))
+            continue
+
+        if role == "assistant":
+            text_parts: List[str] = []
+            think_parts: List[str] = []
+            tool_calls: List[Dict[str, Any]] = []
+            for idx, blk in enumerate(content):
+                if isinstance(blk, str):
+                    text_parts.append(blk)
+                    continue
+                if not isinstance(blk, Mapping):
+                    continue
+                btype = str(blk.get("type", "")).strip().lower()
+                if btype == "text":
+                    text_parts.append(str(blk.get("text", "")))
+                elif btype == "thinking":
+                    think_parts.append(str(blk.get("thinking", "")))
+                elif btype == "tool_use":
+                    tc_id = str(blk.get("id") or f"toolu_{idx}")
+                    tc_name = str(blk.get("name") or "")
+                    tc_input = blk.get("input")
+                    args_str = (
+                        tc_input
+                        if isinstance(tc_input, str)
+                        else json.dumps(tc_input if tc_input is not None else {}, ensure_ascii=False)
+                    )
+                    tool_calls.append(
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {"name": tc_name, "arguments": args_str},
+                        }
+                    )
+            out.append(
+                ChatMessage(
+                    role="assistant",
+                    content="".join(text_parts),
+                    reasoning_content="".join(think_parts) or None,
+                    tool_calls=tool_calls or None,
+                )
+            )
+        else:
+            # Anthropic puts `tool_result` blocks inside `role: "user"` messages.
+            user_text_parts: List[str] = []
+            emitted_tool = False
+            for blk in content:
+                if isinstance(blk, str):
+                    user_text_parts.append(blk)
+                    continue
+                if not isinstance(blk, Mapping):
+                    continue
+                btype = str(blk.get("type", "")).strip().lower()
+                if btype == "tool_result":
+                    tool_use_id = str(blk.get("tool_use_id") or "")
+                    res_txt = _anthropic_blocks_to_text(blk.get("content"))
+                    out.append(
+                        ChatMessage(
+                            role="tool",
+                            tool_call_id=tool_use_id or None,
+                            content=res_txt,
+                        )
+                    )
+                    emitted_tool = True
+                elif btype == "text":
+                    user_text_parts.append(str(blk.get("text", "")))
+            if user_text_parts or not emitted_tool:
+                out.append(ChatMessage(role=role, content="".join(user_text_parts)))
+    return out
+
+
+def _parse_anthropic_thinking(
+    thinking: Optional[Mapping[str, Any]],
+) -> Tuple[Optional[bool], Optional[int]]:
+    if not thinking:
+        return None, None
+    t_type = str(thinking.get("type", "")).strip().lower()
+    if t_type == "disabled":
+        return False, None
+    if t_type in ("enabled", "adaptive"):
+        bt = thinking.get("budget_tokens")
+        budget = int(bt) if isinstance(bt, int) and bt >= 0 else None
+        return True, budget
+    return None, None
+
+
+def _map_anthropic_stop_reason(
+    finish_reason: Optional[str],
+    matched_stop_sequence: Optional[str],
+) -> Tuple[str, Optional[str]]:
+    if matched_stop_sequence is not None:
+        return "stop_sequence", matched_stop_sequence
+    if finish_reason == "tool_calls":
+        return "tool_use", None
+    if finish_reason == "length":
+        return "max_tokens", None
+    return "end_turn", None
+
+
+async def _iter_sse_with_keepalive(
+    aiter: AsyncGenerator[GenerationDelta, None],
+    request: Request,
+    cancel_event: threading.Event,
+    keepalive_interval: float,
+) -> AsyncGenerator[Optional[GenerationDelta], None]:
+    """Yield `GenerationDelta` or `None` (keep-alive tick); aborts prefill/decode on disconnect."""
+    next_task: Optional[asyncio.Task[GenerationDelta]] = None
+    interval = max(0.01, float(keepalive_interval))
+    try:
+        while True:
+            if next_task is None:
+                next_task = asyncio.ensure_future(aiter.__anext__())
+            done, _ = await asyncio.wait({next_task}, timeout=interval)
+            if next_task in done:
+                task = next_task
+                next_task = None
+                try:
+                    delta = task.result()
+                except StopAsyncIteration:
+                    break
+                yield delta
+            else:
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    break
+                yield None
+    finally:
+        cancel_event.set()
+        if next_task is not None:
+            if not next_task.done():
+                next_task.cancel()
+            try:
+                await next_task
+            except (StopAsyncIteration, asyncio.CancelledError):
+                pass
+            except Exception:
+                pass
+        try:
+            await aiter.aclose()
+        except Exception:
+            pass
+
+
+def _engine_mode_header(eng: CoastlineEngine) -> str:
+    if eng.is_dflash:
+        return "dflash"
+    if eng.is_dspark:
+        return "dspark"
+    if eng.drafter is not None:
+        return "mtp"
+    return "plain"
 
 
 # ==============================================================================
@@ -1495,59 +2444,211 @@ class CoastlineEngine:
 # ==============================================================================
 
 
-def create_app(engine: CoastlineEngine) -> FastAPI:
-    """Create the OpenAI-compatible FastAPI app bound to `engine`."""
+def create_app(
+    engine_or_registry: Union[CoastlineEngine, ModelRegistry],
+    *,
+    api_key: Optional[str] = None,
+    allowed_hosts: Optional[Sequence[str]] = None,
+    cors_origins: Optional[Sequence[str]] = None,
+    sse_keepalive_interval: float = 1.0,
+) -> FastAPI:
+    """Create the OpenAI & Anthropic-compatible FastAPI app bound to `engine_or_registry`."""
+    if isinstance(engine_or_registry, ModelRegistry):
+        registry = engine_or_registry
+    else:
+        registry = ModelRegistry(max_loaded_models=1, default_model=engine_or_registry.model_id)
+        registry.register(
+            engine_or_registry.model_id,
+            lambda _e=engine_or_registry: _e,
+            preloaded_engine=engine_or_registry,
+        )
+
+    # Resolve security settings
+    eff_api_key = (
+        (os.environ.get("COASTLINE_API_KEY") or "").strip() or None
+        if api_key is None
+        else (str(api_key).strip() or None)
+    )
+
+    host_set: Set[str] = set(DEFAULT_ALLOWED_HOSTS)
+    env_hosts = os.environ.get("COASTLINE_ALLOWED_HOSTS", "")
+    for raw_h in env_hosts.split(","):
+        hn = _extract_hostname(raw_h)
+        if hn:
+            host_set.add(hn)
+    if allowed_hosts:
+        for raw_h in allowed_hosts:
+            hn = _extract_hostname(str(raw_h))
+            if hn and hn not in ("0.0.0.0", "::"):
+                host_set.add(hn)
+    allow_all_hosts = "*" in host_set
+
+    eff_cors_origins: List[str] = list(DEFAULT_CORS_ORIGINS)
+    env_cors = os.environ.get("COASTLINE_CORS_ORIGINS", "")
+    for raw_o in env_cors.split(","):
+        orig = raw_o.strip()
+        if orig and orig not in eff_cors_origins:
+            eff_cors_origins.append(orig)
+    if cors_origins:
+        for raw_o in cors_origins:
+            orig = str(raw_o).strip()
+            if orig and orig not in eff_cors_origins:
+                eff_cors_origins.append(orig)
+
     app = FastAPI(
         title="Coastline MLX Server",
-        version="0.3.3",
-        description="OpenAI-compatible Apple Silicon MLX inference server by inductive.ml",
+        version="0.3.4",
+        description="OpenAI & Anthropic-compatible Apple Silicon MLX inference server by inductive.ml",
     )
+
+    # Middleware order (Starlette executes LIFO: Host check -> CORS -> API key auth -> route).
+    if eff_api_key is not None:
+
+        @app.middleware("http")
+        async def api_key_auth_middleware(request: Request, call_next: Callable[[Request], Any]):
+            if request.url.path == "/health" or request.method.upper() == "OPTIONS":
+                return await call_next(request)
+            presented: Optional[str] = None
+            auth_hdr = request.headers.get("authorization")
+            if auth_hdr and auth_hdr.lower().startswith("bearer "):
+                presented = auth_hdr[7:].strip()
+            else:
+                x_key = request.headers.get("x-api-key")
+                if x_key is not None:
+                    presented = x_key.strip()
+            if not presented or not hmac.compare_digest(presented, eff_api_key):
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": {
+                            "message": "Unauthorized: invalid or missing API key",
+                            "type": "authentication_error",
+                        }
+                    },
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=eff_cors_origins,
+        allow_origin_regex=DEFAULT_CORS_ORIGIN_REGEX,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
+    if not allow_all_hosts:
+
+        @app.middleware("http")
+        async def host_validation_middleware(request: Request, call_next: Callable[[Request], Any]):
+            host_hdr = request.headers.get("host")
+            if host_hdr:
+                hostname = _extract_hostname(host_hdr)
+                if hostname not in host_set:
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": {
+                                "message": f"Forbidden: disallowed Host header '{host_hdr}'",
+                                "type": "invalid_request_error",
+                            }
+                        },
+                    )
+            return await call_next(request)
+
+    async def _resolve_engine(requested_model: Optional[str]) -> CoastlineEngine:
+        try:
+            return await registry.aget_engine(requested_model)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/health")
     async def health() -> Dict[str, Any]:
+        eng = registry.active_engine()
         payload: Dict[str, Any] = {
             "status": "ok",
-            "model": engine.model_id,
-            "mtp_enabled": engine.drafter is not None,
-            "dflash_enabled": engine.is_dflash,
-            "dspark_enabled": engine.is_dspark,
-            "rad1_enabled": engine.enable_rad1,
-            "kv_quant": getattr(engine.model, "kv_quant", "bf16"),
+            "model": eng.model_id if eng is not None else (registry.list_models()[0] if registry.list_models() else None),
+            "mtp_enabled": (eng.drafter is not None) if eng is not None else False,
+            "dflash_enabled": eng.is_dflash if eng is not None else False,
+            "dspark_enabled": eng.is_dspark if eng is not None else False,
+            "rad1_enabled": eng.enable_rad1 if eng is not None else False,
+            "kv_quant": getattr(eng.model, "kv_quant", "bf16") if eng is not None else "bf16",
             "active_memory_gb": round(_get_active_memory_gb(), 3),
             "peak_memory_gb": round(_get_peak_memory_gb(), 3),
+            "loaded_models": registry.loaded_models(),
+            "registered_models": registry.list_models(),
         }
-        if engine._session_pool is not None:
-            payload["session_cache"] = engine._session_pool.stats()
+        if eng is not None and eng._session_pool is not None:
+            payload["session_cache"] = eng._session_pool.stats()
         return payload
 
     @app.get("/v1/models")
     async def list_models() -> Dict[str, Any]:
         return {
             "object": "list",
-            "data": [
-                {
-                    "id": engine.model_id,
-                    "object": "model",
-                    "created": engine.created_ts,
-                    "owned_by": "inductive.ml",
-                }
-            ],
+            "data": registry.list_model_records(),
+        }
+
+    @app.post("/v1/cancel")
+    async def cancel_generation() -> Dict[str, Any]:
+        """Cooperatively abort any active prefill or decode generation."""
+        cancelled = registry.cancel_active()
+        return {
+            "status": "cancelling" if cancelled else "idle",
+            "cancelled": bool(cancelled),
+        }
+
+    @app.post("/v1/cache/clear")
+    async def clear_cache_endpoint() -> Dict[str, Any]:
+        """Evict idle HotSessionPool slots and clear MLX Metal allocator buffer cache."""
+        return registry.clear_caches()
+
+    @app.get("/v1/telemetry")
+    async def telemetry_endpoint() -> Dict[str, Any]:
+        """Return live Metal RAM, HotSessionPool, WarmDiskCache, and macOS VM telemetry."""
+        eng = registry.active_engine()
+        active_gb = round(_get_active_memory_gb(), 3)
+        peak_gb = round(_get_peak_memory_gb(), 3)
+        cache_gb = round(_get_cache_memory_gb(), 3)
+        session_stats = (
+            eng._session_pool.stats()
+            if (eng is not None and eng._session_pool is not None)
+            else None
+        )
+        disk_stats = (
+            eng._disk_cache.stats()
+            if (eng is not None and eng._disk_cache is not None)
+            else None
+        )
+        macos_stats = get_macos_memory_stats()
+        return {
+            "status": "ok",
+            "model": eng.model_id if eng is not None else None,
+            "loaded_models": registry.loaded_models(),
+            "registered_models": registry.list_models(),
+            "active_memory_gb": active_gb,
+            "peak_memory_gb": peak_gb,
+            "cache_memory_gb": cache_gb,
+            "metal": {
+                "active_memory_gb": active_gb,
+                "peak_memory_gb": peak_gb,
+                "cache_memory_gb": cache_gb,
+                "max_cache_gb": eng.max_cache_gb if eng is not None else None,
+            },
+            "session_cache": session_stats,
+            "disk_cache": disk_stats,
+            "macos": macos_stats,
         }
 
     @app.post("/v1/prefill")
     async def prefill_endpoint(req: PrefillRequest):
         """Zero-Wait prefill endpoint: warms HotSessionPool + SSD cache before client submits."""
+        eng = await _resolve_engine(req.model)
         if req.messages:
             tools_disabled = isinstance(req.tool_choice, str) and req.tool_choice.strip().lower() == "none"
             eff_tools = None if tools_disabled else normalize_tool_schemas(req.tools)
-            prompt_text = engine.format_chat_prompt(
+            prompt_text = eng.format_chat_prompt(
                 req.messages,
                 tools=eff_tools,
                 tool_choice=req.tool_choice,
@@ -1556,8 +2657,8 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 preserve_thinking=req.preserve_thinking,
                 chat_template_kwargs=req.chat_template_kwargs,
             )
-            prompt_ids = engine.encode_prompt(prompt_text)
-            checkpoint_offsets = engine.compute_checkpoint_offsets(
+            prompt_ids = eng.encode_prompt(prompt_text)
+            checkpoint_offsets = eng.compute_checkpoint_offsets(
                 prompt_ids,
                 messages=req.messages,
                 tools=eff_tools,
@@ -1571,12 +2672,12 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             prompt_text = req.prompt[0] if isinstance(req.prompt, list) else req.prompt
             if not prompt_text:
                 raise HTTPException(status_code=400, detail="prompt must be non-empty")
-            prompt_ids = engine.encode_prompt(prompt_text)
-            checkpoint_offsets = engine.compute_checkpoint_offsets(prompt_ids)
+            prompt_ids = eng.encode_prompt(prompt_text)
+            checkpoint_offsets = eng.compute_checkpoint_offsets(prompt_ids)
         else:
             raise HTTPException(status_code=400, detail="Either messages or prompt must be provided")
 
-        res = await engine.prefill_prefix(
+        res = await eng.prefill_prefix(
             prompt_ids,
             complete=bool(req.complete),
             checkpoint_offsets=checkpoint_offsets,
@@ -1584,16 +2685,17 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
         return JSONResponse(content=res)
 
     @app.post("/v1/chat/completions")
-    async def chat_completions(req: ChatCompletionRequest):
+    async def chat_completions(req: ChatCompletionRequest, request: Request):
         if not req.messages:
             raise HTTPException(status_code=400, detail="messages must be non-empty")
 
+        eng = await _resolve_engine(req.model)
         tools_disabled = isinstance(req.tool_choice, str) and req.tool_choice.strip().lower() == "none"
         eff_tools = None if tools_disabled else normalize_tool_schemas(req.tools)
         parse_tools = bool(eff_tools)
         param_types_by_tool = extract_tool_param_types(eff_tools) if parse_tools else None
 
-        prompt_text = engine.format_chat_prompt(
+        prompt_text = eng.format_chat_prompt(
             req.messages,
             tools=eff_tools,
             tool_choice=req.tool_choice,
@@ -1603,8 +2705,8 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             chat_template_kwargs=req.chat_template_kwargs,
         )
         starts_in_thinking = prompt_text.rstrip(" \t\r\n").endswith("<think>")
-        prompt_ids = engine.encode_prompt(prompt_text)
-        checkpoint_offsets = engine.compute_checkpoint_offsets(
+        prompt_ids = eng.encode_prompt(prompt_text)
+        checkpoint_offsets = eng.compute_checkpoint_offsets(
             prompt_ids,
             messages=req.messages,
             tools=eff_tools,
@@ -1617,15 +2719,20 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
         max_tokens = (
             req.max_completion_tokens
             if req.max_completion_tokens is not None
-            else (req.max_tokens if req.max_tokens is not None else engine.default_max_tokens)
+            else (req.max_tokens if req.max_tokens is not None else eng.default_max_tokens)
         )
         stop_strings = _normalize_stop_list(req.stop)
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        model_name = req.model or engine.model_id
+        model_name = req.model or eng.model_id
+        budget_active = (
+            req.thinking_budget_tokens is not None
+            or req.answer_room_tokens is not None
+            or eng.default_thinking_budget is not None
+        )
 
         if not req.stream:
-            res = await engine.generate_chat_complete(
+            res = await eng.generate_chat_complete(
                 prompt_ids,
                 max_tokens=max_tokens,
                 temperature=req.temperature,
@@ -1638,6 +2745,8 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
                 checkpoint_offsets=checkpoint_offsets,
+                thinking_budget_tokens=req.thinking_budget_tokens,
+                answer_room_tokens=req.answer_room_tokens,
             )
             msg_out: Dict[str, Any] = {
                 "role": "assistant",
@@ -1653,7 +2762,9 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 "total_tokens": res.prompt_tokens + res.completion_tokens,
                 "prompt_tokens_details": {"cached_tokens": res.cached_tokens},
             }
-            payload = {
+            if budget_active or res.thinking_budget_forced_close:
+                usage_out["thinking_budget_forced_close"] = bool(res.thinking_budget_forced_close)
+            payload: Dict[str, Any] = {
                 "id": completion_id,
                 "object": "chat.completion",
                 "created": created,
@@ -1667,10 +2778,12 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 ],
                 "usage": usage_out,
             }
-            return JSONResponse(
-                content=payload,
-                headers={"X-Coastline-TPS": f"{res.generation_tps:.2f}"},
-            )
+            if budget_active or res.thinking_budget_forced_close:
+                payload["thinking_budget_forced_close"] = bool(res.thinking_budget_forced_close)
+            headers = {"X-Coastline-TPS": f"{res.generation_tps:.2f}"}
+            if res.thinking_budget_forced_close:
+                headers["X-Coastline-Thinking-Forced-Close"] = "true"
+            return JSONResponse(content=payload, headers=headers)
 
         include_usage = bool(req.stream_options and req.stream_options.include_usage)
 
@@ -1678,7 +2791,9 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             sent_role = False
             tc_index = 0
             last_p, last_c, last_cached = len(prompt_ids), 0, 0
-            async for delta in engine.generate_stream(
+            forced_close = False
+            cancel_event = threading.Event()
+            stream_aiter = eng.generate_stream(
                 prompt_ids,
                 max_tokens=max_tokens,
                 temperature=req.temperature,
@@ -1692,10 +2807,21 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
                 checkpoint_offsets=checkpoint_offsets,
+                thinking_budget_tokens=req.thinking_budget_tokens,
+                answer_room_tokens=req.answer_room_tokens,
+                cancel_event=cancel_event,
+            )
+            async for delta in _iter_sse_with_keepalive(
+                stream_aiter, request, cancel_event, sse_keepalive_interval
             ):
+                if delta is None:
+                    yield ": keep-alive\n\n"
+                    continue
                 last_p = delta.prompt_tokens
                 last_c = delta.completion_tokens
                 last_cached = delta.cached_tokens
+                if delta.thinking_budget_forced_close:
+                    forced_close = True
                 if not sent_role:
                     role_chunk = {
                         "id": completion_id,
@@ -1778,19 +2904,25 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                     }
                     yield f"data: {json.dumps(end_chunk)}\n\n"
 
+            if cancel_event.is_set() and await request.is_disconnected():
+                return
+
             if include_usage:
+                u_obj: Dict[str, Any] = {
+                    "prompt_tokens": last_p,
+                    "completion_tokens": last_c,
+                    "total_tokens": last_p + last_c,
+                    "prompt_tokens_details": {"cached_tokens": last_cached},
+                }
+                if budget_active or forced_close:
+                    u_obj["thinking_budget_forced_close"] = bool(forced_close)
                 usage_chunk = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": model_name,
                     "choices": [],
-                    "usage": {
-                        "prompt_tokens": last_p,
-                        "completion_tokens": last_c,
-                        "total_tokens": last_p + last_c,
-                        "prompt_tokens_details": {"cached_tokens": last_cached},
-                    },
+                    "usage": u_obj,
                 }
                 yield f"data: {json.dumps(usage_chunk)}\n\n"
 
@@ -1802,29 +2934,26 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "X-Coastline-Mode": (
-                    "dflash"
-                    if engine.is_dflash
-                    else ("dspark" if engine.is_dspark else ("mtp" if engine.drafter is not None else "plain"))
-                ),
+                "X-Coastline-Mode": _engine_mode_header(eng),
             },
         )
 
     @app.post("/v1/completions")
-    async def completions(req: CompletionRequest):
+    async def completions(req: CompletionRequest, request: Request):
         prompt_text = req.prompt[0] if isinstance(req.prompt, list) else req.prompt
         if not prompt_text:
             raise HTTPException(status_code=400, detail="prompt must be non-empty")
 
-        prompt_ids = engine.encode_prompt(prompt_text)
-        checkpoint_offsets = engine.compute_checkpoint_offsets(prompt_ids)
+        eng = await _resolve_engine(req.model)
+        prompt_ids = eng.encode_prompt(prompt_text)
+        checkpoint_offsets = eng.compute_checkpoint_offsets(prompt_ids)
         stop_strings = _normalize_stop_list(req.stop)
         completion_id = f"cmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        model_name = req.model or engine.model_id
+        model_name = req.model or eng.model_id
 
         if not req.stream:
-            text, finish_reason, p_toks, c_toks, tps = await engine.generate_complete(
+            text, finish_reason, p_toks, c_toks, tps = await eng.generate_complete(
                 prompt_ids,
                 max_tokens=req.max_tokens,
                 temperature=req.temperature,
@@ -1863,7 +2992,8 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
 
         async def _sse_text() -> AsyncGenerator[str, None]:
             last_p, last_c = len(prompt_ids), 0
-            async for delta in engine.generate_stream(
+            cancel_event = threading.Event()
+            stream_aiter = eng.generate_stream(
                 prompt_ids,
                 max_tokens=req.max_tokens,
                 temperature=req.temperature,
@@ -1873,7 +3003,14 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 stop_strings=stop_strings,
                 seed=req.seed,
                 checkpoint_offsets=checkpoint_offsets,
+                cancel_event=cancel_event,
+            )
+            async for delta in _iter_sse_with_keepalive(
+                stream_aiter, request, cancel_event, sse_keepalive_interval
             ):
+                if delta is None:
+                    yield ": keep-alive\n\n"
+                    continue
                 last_p = delta.prompt_tokens
                 last_c = delta.completion_tokens
                 if delta.text or delta.finish_reason is not None:
@@ -1892,6 +3029,9 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                         ],
                     }
                     yield f"data: {json.dumps(chunk)}\n\n"
+
+            if cancel_event.is_set() and await request.is_disconnected():
+                return
 
             if include_usage:
                 usage_chunk = {
@@ -1916,11 +3056,316 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "X-Coastline-Mode": (
-                    "dflash"
-                    if engine.is_dflash
-                    else ("dspark" if engine.is_dspark else ("mtp" if engine.drafter is not None else "plain"))
-                ),
+                "X-Coastline-Mode": _engine_mode_header(eng),
+            },
+        )
+
+    @app.post("/v1/messages/count_tokens")
+    async def anthropic_count_tokens(req: AnthropicCountTokensRequest):
+        """Anthropic-compatible token counting endpoint."""
+        if not req.messages:
+            raise HTTPException(status_code=400, detail="messages must be non-empty")
+        eng = await _resolve_engine(req.model)
+        chat_msgs = _anthropic_to_chat_messages(req.system, req.messages)
+        tc_type = (
+            str(req.tool_choice.get("type", "")).strip().lower()
+            if isinstance(req.tool_choice, Mapping)
+            else ""
+        )
+        eff_tools = None if tc_type == "none" else normalize_tool_schemas(req.tools)
+        enable_thinking, _ = _parse_anthropic_thinking(req.thinking)
+        prompt_text = eng.format_chat_prompt(
+            chat_msgs,
+            tools=eff_tools,
+            tool_choice="none" if tc_type == "none" else None,
+            enable_thinking=enable_thinking,
+        )
+        prompt_ids = eng.encode_prompt(prompt_text)
+        return JSONResponse(content={"input_tokens": len(prompt_ids)})
+
+    @app.post("/v1/messages")
+    async def anthropic_messages(req: AnthropicMessagesRequest, request: Request):
+        """Anthropic `/v1/messages` endpoint (streaming & non-streaming, thinking & tool_use)."""
+        if not req.messages:
+            raise HTTPException(status_code=400, detail="messages must be non-empty")
+
+        eng = await _resolve_engine(req.model)
+        chat_msgs = _anthropic_to_chat_messages(req.system, req.messages)
+        tc_type = (
+            str(req.tool_choice.get("type", "")).strip().lower()
+            if isinstance(req.tool_choice, Mapping)
+            else ""
+        )
+        eff_tools = None if tc_type == "none" else normalize_tool_schemas(req.tools)
+        parse_tools = bool(eff_tools)
+        param_types_by_tool = extract_tool_param_types(eff_tools) if parse_tools else None
+        enable_thinking, thinking_budget = _parse_anthropic_thinking(req.thinking)
+
+        prompt_text = eng.format_chat_prompt(
+            chat_msgs,
+            tools=eff_tools,
+            tool_choice="none" if tc_type == "none" else None,
+            enable_thinking=enable_thinking,
+        )
+        starts_in_thinking = prompt_text.rstrip(" \t\r\n").endswith("<think>")
+        prompt_ids = eng.encode_prompt(prompt_text)
+        checkpoint_offsets = eng.compute_checkpoint_offsets(
+            prompt_ids,
+            messages=chat_msgs,
+            tools=eff_tools,
+            tool_choice="none" if tc_type == "none" else None,
+            enable_thinking=enable_thinking,
+        )
+
+        temperature = 0.0 if req.temperature is None else float(req.temperature)
+        top_p = 0.95 if req.top_p is None else float(req.top_p)
+        top_k = 20 if req.top_k is None else int(req.top_k)
+        stop_strings = _normalize_stop_list(req.stop_sequences)
+        msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+        model_name = req.model or eng.model_id
+
+        if not req.stream:
+            res = await eng.generate_chat_complete(
+                prompt_ids,
+                max_tokens=int(req.max_tokens),
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop_strings=stop_strings,
+                seed=None,
+                starts_in_thinking=starts_in_thinking,
+                parse_tools=parse_tools,
+                param_types_by_tool=param_types_by_tool,
+                checkpoint_offsets=checkpoint_offsets,
+                thinking_budget_tokens=thinking_budget,
+            )
+            content_blocks: List[Dict[str, Any]] = []
+            if res.reasoning:
+                content_blocks.append({"type": "thinking", "thinking": res.reasoning})
+            if res.content or (not res.tool_calls and not res.reasoning):
+                content_blocks.append({"type": "text", "text": res.content})
+            for tc in res.tool_calls:
+                content_blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    }
+                )
+            stop_reason, stop_seq = _map_anthropic_stop_reason(
+                res.finish_reason, res.matched_stop_sequence
+            )
+            usage_out: Dict[str, Any] = {
+                "input_tokens": res.prompt_tokens,
+                "output_tokens": res.completion_tokens,
+                "cache_read_input_tokens": res.cached_tokens,
+            }
+            if res.thinking_budget_forced_close:
+                usage_out["thinking_budget_forced_close"] = True
+            payload = {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": model_name,
+                "content": content_blocks,
+                "stop_reason": stop_reason,
+                "stop_sequence": stop_seq,
+                "usage": usage_out,
+            }
+            headers = {"X-Coastline-TPS": f"{res.generation_tps:.2f}"}
+            if res.thinking_budget_forced_close:
+                headers["X-Coastline-Thinking-Forced-Close"] = "true"
+            return JSONResponse(content=payload, headers=headers)
+
+        async def _sse_anthropic() -> AsyncGenerator[str, None]:
+            def _evt(event_name: str, data_obj: Dict[str, Any]) -> str:
+                return f"event: {event_name}\ndata: {json.dumps(data_obj)}\n\n"
+
+            sent_start = False
+            open_block_type: Optional[str] = None
+            block_index = 0
+            last_p, last_c, last_cached = len(prompt_ids), 0, 0
+            last_finish: Optional[str] = "stop"
+            matched_stop_seq: Optional[str] = None
+            cancel_event = threading.Event()
+
+            def _make_message_start(inp_toks: int, cached_toks: int) -> str:
+                return _evt(
+                    "message_start",
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "model": model_name,
+                            "content": [],
+                            "stop_reason": None,
+                            "stop_sequence": None,
+                            "usage": {
+                                "input_tokens": inp_toks,
+                                "output_tokens": 0,
+                                "cache_read_input_tokens": cached_toks,
+                            },
+                        },
+                    },
+                )
+
+            stream_aiter = eng.generate_stream(
+                prompt_ids,
+                max_tokens=int(req.max_tokens),
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop_strings=stop_strings,
+                seed=None,
+                structured_chat=True,
+                starts_in_thinking=starts_in_thinking,
+                parse_tools=parse_tools,
+                param_types_by_tool=param_types_by_tool,
+                checkpoint_offsets=checkpoint_offsets,
+                thinking_budget_tokens=thinking_budget,
+                cancel_event=cancel_event,
+            )
+            async for delta in _iter_sse_with_keepalive(
+                stream_aiter, request, cancel_event, sse_keepalive_interval
+            ):
+                if delta is None:
+                    yield ": keep-alive\n\n"
+                    continue
+                last_p = delta.prompt_tokens
+                last_c = delta.completion_tokens
+                last_cached = delta.cached_tokens
+                if delta.finish_reason is not None:
+                    last_finish = delta.finish_reason
+                if delta.matched_stop_sequence is not None:
+                    matched_stop_seq = delta.matched_stop_sequence
+
+                if not sent_start:
+                    yield _make_message_start(last_p, last_cached)
+                    sent_start = True
+
+                if delta.reasoning:
+                    if open_block_type != "thinking":
+                        if open_block_type is not None:
+                            yield _evt(
+                                "content_block_stop",
+                                {"type": "content_block_stop", "index": block_index},
+                            )
+                            block_index += 1
+                        yield _evt(
+                            "content_block_start",
+                            {
+                                "type": "content_block_start",
+                                "index": block_index,
+                                "content_block": {"type": "thinking", "thinking": ""},
+                            },
+                        )
+                        open_block_type = "thinking"
+                    yield _evt(
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": block_index,
+                            "delta": {"type": "thinking_delta", "thinking": delta.reasoning},
+                        },
+                    )
+
+                if delta.text:
+                    if open_block_type != "text":
+                        if open_block_type is not None:
+                            yield _evt(
+                                "content_block_stop",
+                                {"type": "content_block_stop", "index": block_index},
+                            )
+                            block_index += 1
+                        yield _evt(
+                            "content_block_start",
+                            {
+                                "type": "content_block_start",
+                                "index": block_index,
+                                "content_block": {"type": "text", "text": ""},
+                            },
+                        )
+                        open_block_type = "text"
+                    yield _evt(
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": block_index,
+                            "delta": {"type": "text_delta", "text": delta.text},
+                        },
+                    )
+
+                for tc in delta.tool_calls:
+                    if open_block_type is not None:
+                        yield _evt(
+                            "content_block_stop",
+                            {"type": "content_block_stop", "index": block_index},
+                        )
+                        block_index += 1
+                        open_block_type = None
+                    yield _evt(
+                        "content_block_start",
+                        {
+                            "type": "content_block_start",
+                            "index": block_index,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": tc.id,
+                                "name": tc.name,
+                                "input": {},
+                            },
+                        },
+                    )
+                    yield _evt(
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": block_index,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": tc.arguments_json,
+                            },
+                        },
+                    )
+                    yield _evt(
+                        "content_block_stop",
+                        {"type": "content_block_stop", "index": block_index},
+                    )
+                    block_index += 1
+
+            if cancel_event.is_set() and await request.is_disconnected():
+                return
+
+            if not sent_start:
+                yield _make_message_start(last_p, last_cached)
+            if open_block_type is not None:
+                yield _evt(
+                    "content_block_stop",
+                    {"type": "content_block_stop", "index": block_index},
+                )
+                block_index += 1
+
+            stop_reason, stop_seq = _map_anthropic_stop_reason(last_finish, matched_stop_seq)
+            yield _evt(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq},
+                    "usage": {"output_tokens": last_c},
+                },
+            )
+            yield _evt("message_stop", {"type": "message_stop"})
+
+        return StreamingResponse(
+            _sse_anthropic(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Coastline-Mode": _engine_mode_header(eng),
             },
         )
 
@@ -1928,26 +3373,48 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
 
 
 def run_server(
-    engine: CoastlineEngine,
+    engine: Union[CoastlineEngine, ModelRegistry],
     *,
     host: str = "127.0.0.1",
     port: int = 8080,
+    api_key: Optional[str] = None,
+    allowed_hosts: Optional[Sequence[str]] = None,
+    cors_origins: Optional[Sequence[str]] = None,
+    sse_keepalive_interval: float = 1.0,
 ) -> None:
-    """Start the Uvicorn HTTP server for `engine`."""
+    """Start the Uvicorn HTTP server for `engine` or `ModelRegistry`."""
     import uvicorn
 
-    app = create_app(engine)
+    eff_allowed: List[str] = list(allowed_hosts) if allowed_hosts else []
+    if host and host not in ("0.0.0.0", "::") and host not in eff_allowed:
+        eff_allowed.append(host)
+
+    app = create_app(
+        engine,
+        api_key=api_key,
+        allowed_hosts=eff_allowed or None,
+        cors_origins=cors_origins,
+        sse_keepalive_interval=sse_keepalive_interval,
+    )
     uvicorn.run(app, host=host, port=int(port), log_level="info")
 
 
 __all__ = [
+    "DEFAULT_ALLOWED_HOSTS",
+    "DEFAULT_CORS_ORIGINS",
+    "DEFAULT_CORS_ORIGIN_REGEX",
     "ChatMessage",
     "ChatCompletionRequest",
     "CompletionRequest",
     "PrefillRequest",
+    "AnthropicMessagesRequest",
+    "AnthropicCountTokensRequest",
     "GenerationDelta",
     "ChatCompletionResult",
     "CoastlineEngine",
+    "ModelRegistry",
+    "find_turn_boundary_checkpoints",
+    "get_macos_memory_stats",
     "create_app",
     "run_server",
 ]

@@ -22,8 +22,10 @@ Verified `RadixArk/Qwen4-35B-A3B-Dflash2` weight contract:
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import math
+import os
 import random
 import time
 from dataclasses import dataclass, field
@@ -34,11 +36,14 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from coastline_mlx.kernels.parallel_argmax import parallel_argmax
 from coastline_mlx.mtp import (
     StreamStep,
     _compute_filtered_probs,
     _eval_prefill_cache,
     _maybe_clear_prefill_cache,
+    build_draft_shortlist_tiles,
+    shortlist_tiles_to_row_ids,
 )
 from coastline_mlx.rad1 import (
     CrossRequestSessionIndex,
@@ -59,6 +64,14 @@ CODE_FENCE_IDS: Tuple[int, int] = (71_093, 52_451)  # "```" and " ```"
 MAX_DEFERRED_DFLASH_TOKENS: int = 512
 
 VALID_TAP_MODES: Tuple[str, str] = ("post_next_hc_mix", "layer_output_mean")
+
+DFLASH_SHORTLIST_BASE_SIZE: int = 49152
+
+
+def dflash_shortlist_enabled() -> bool:
+    """Return True unless disabled via `COASTLINE_DFLASH_SHORTLIST=0`."""
+    raw = os.environ.get("COASTLINE_DFLASH_SHORTLIST", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
 
 
 def _get_peak_gb() -> float:
@@ -858,6 +871,7 @@ class CandidateSelector:
         temperature: float = 0.0,
         rng: Optional[Any] = None,
         uniforms: Optional[Sequence[float]] = None,
+        shortlist_row_ids: Optional[mx.array] = None,
     ) -> SelectedDraftPath:
         """Score unary top-K candidates from `logits [1, S, V]` & `hs [1, S, H]` and walk lattice."""
         if logits.ndim != 3 or int(logits.shape[0]) != 1:
@@ -887,12 +901,20 @@ class CandidateSelector:
         if self.softcap is not None and self.softcap > 0.0:
             raw_vals = mx.tanh(raw_vals / float(self.softcap)) * float(self.softcap)
 
+        # Map compact shortlist indices back to real vocabulary token IDs on GPU
+        # before codebook lookup so the entire propose_block + selector runs in 1 GPU sync.
+        token_idx = (
+            shortlist_row_ids[raw_idx].astype(mx.int32)
+            if shortlist_row_ids is not None
+            else raw_idx
+        )
+
         # Compute bilinear pair scores directly on GPU from raw top-K indices so the entire
         # propose_block + selector runs in ONE single GPU sync, then permute the tiny [S, K, K]
         # matrix on CPU to match exact `(unary desc, token_id asc)` candidate ordering.
         anchor_row = mx.full((1, k), int(anchor), dtype=mx.int32)
-        pred_t = mx.concatenate([anchor_row, raw_idx[:-1]], axis=0) if slots > 1 else anchor_row
-        succ_t = raw_idx
+        pred_t = mx.concatenate([anchor_row, token_idx[:-1]], axis=0) if slots > 1 else anchor_row
+        succ_t = token_idx
 
         preds = self.predecessor_codebook[pred_t]  # [S, K, R]
         succs = self.successor_codebook[succ_t]  # [S, K, R]
@@ -900,9 +922,9 @@ class CandidateSelector:
         scaled = preds * h_proj  # [S, K, R]
         pair_raw = mx.matmul(scaled, succs.transpose(0, 2, 1)).astype(mx.float32)  # [S, K, K]
 
-        mx.eval(raw_idx, raw_vals, pair_raw)
+        mx.eval(token_idx, raw_vals, pair_raw)
 
-        raw_idx_list = raw_idx.tolist()
+        raw_idx_list = token_idx.tolist()
         raw_vals_list = raw_vals.tolist()
         pair_raw_np = np.asarray(pair_raw, dtype=np.float32)
 
@@ -1094,6 +1116,8 @@ class CoastlineQwen4DFlashDrafter:
         temp: float = 0.0,
         rng: Optional[Any] = None,
         uniforms: Optional[Sequence[float]] = None,
+        shortlist_tiles: Optional[mx.array] = None,
+        shortlist_row_ids: Optional[mx.array] = None,
     ) -> SelectedDraftPath:
         """Run one parallel DFlash2 block pass on `[anchor, MASK * (block_size - 1)]` without mutating `ring`."""
         block = self.config.block_size
@@ -1119,7 +1143,16 @@ class CoastlineQwen4DFlashDrafter:
 
         normed = _rms_norm(hidden, self.norm, self.config.rms_norm_eps)
         proposal_hs = normed[:, 1:, :]  # [1, block_size - 1, H]
-        logits = target_model.lm_head(proposal_hs)  # [1, block_size - 1, V]
+        if shortlist_tiles is not None and hasattr(target_model.lm_head, "forward_shortlist"):
+            logits = target_model.lm_head.forward_shortlist(proposal_hs, shortlist_tiles)
+            row_ids = (
+                shortlist_row_ids
+                if shortlist_row_ids is not None
+                else shortlist_tiles_to_row_ids(shortlist_tiles).astype(mx.int32)
+            )
+        else:
+            logits = target_model.lm_head(proposal_hs)  # [1, block_size - 1, V]
+            row_ids = None
         return self.selector.select_path(
             logits,
             proposal_hs,
@@ -1127,6 +1160,7 @@ class CoastlineQwen4DFlashDrafter:
             temperature=temp,
             rng=rng,
             uniforms=uniforms,
+            shortlist_row_ids=row_ids,
         )
 
 
@@ -1612,7 +1646,7 @@ def _sample_single_logits_row(
 ) -> int:
     """Sample one token from a `[V]` logits vector using exact `(temp, top_p, top_k)`."""
     if temp <= 0.0:
-        tok_arr = mx.argmax(logits_1d, axis=-1)
+        tok_arr = parallel_argmax(logits_1d, axis=-1)
         if extra_eval is not None:
             mx.eval(tok_arr, extra_eval)
         else:
@@ -1884,6 +1918,13 @@ def speculative_stream_generate_qwen4_dflash(
         }
         cp_sorted = sorted(cp_set)
 
+        _supports_fh_last_only = bool(getattr(model, "_supports_forward_hidden_last_only", False))
+        if not _supports_fh_last_only:
+            try:
+                _supports_fh_last_only = "last_only" in inspect.signature(model.forward_hidden).parameters
+            except (TypeError, ValueError):
+                _supports_fh_last_only = False
+
         pos = eff_prefix
         last_hidden: Optional[mx.array] = None
         while pos < total_prompt:
@@ -1895,13 +1936,15 @@ def speculative_stream_generate_qwen4_dflash(
             chunk = prompt_arr[pos:end]
             need_taps = end > tap_start_global
 
-            res = model.forward_hidden(
-                chunk[None, :],
-                cache=target_cache,
-                tap_layers=tap_layers if need_taps else None,
-                tap_mode=drafter.tap_mode,
-                capture_snapshots=False,
-            )
+            fh_kwargs: Dict[str, Any] = {
+                "cache": target_cache,
+                "tap_layers": tap_layers if need_taps else None,
+                "tap_mode": drafter.tap_mode,
+                "capture_snapshots": False,
+            }
+            if _supports_fh_last_only:
+                fh_kwargs["last_only"] = True
+            res = model.forward_hidden(chunk[None, :], **fh_kwargs)
             h_chunk, chunk_taps = _unpack_forward_hidden(res)
 
             if need_taps and chunk_taps is not None:
@@ -2003,6 +2046,51 @@ def speculative_stream_generate_qwen4_dflash(
             and getattr(getattr(model, "engram_table", None), "mode", None) != "metal_nocopy"
         )
 
+        # Zero-RAM draft vocab shortlist (target verification ALWAYS runs full 248K vocab -> 100% lossless!)
+        shortlist_tiles: Optional[mx.array] = None
+        shortlist_row_ids: Optional[mx.array] = None
+        shortlist_tile_set: Set[int] = set()
+        shortlist_max_tiles: int = 0
+        if (
+            dflash_shortlist_enabled()
+            and hasattr(getattr(model, "lm_head", None), "forward_shortlist")
+        ):
+            lm_vocab = int(
+                getattr(model.lm_head, "vocab_size", 0)
+                or getattr(getattr(model, "config", None), "vocab_size", 0)
+            )
+            if lm_vocab > DFLASH_SHORTLIST_BASE_SIZE and (lm_vocab % 16 == 0):
+                extra_special = set(eos_set) | {
+                    TOOL_CALL_OPEN_ID,
+                    TOOL_CALL_CLOSE_ID,
+                    THINK_CLOSE_ID,
+                    *CODE_FENCE_IDS,
+                }
+                shortlist_tiles = build_draft_shortlist_tiles(
+                    context_tokens,
+                    lm_vocab,
+                    base_size=DFLASH_SHORTLIST_BASE_SIZE,
+                    extra_special_ids=extra_special,
+                )
+                shortlist_row_ids = shortlist_tiles_to_row_ids(shortlist_tiles).astype(mx.int32)
+                mx.eval(shortlist_tiles, shortlist_row_ids)
+                shortlist_tile_set = {int(x) for x in shortlist_tiles.tolist()}
+                shortlist_max_tiles = lm_vocab // 16
+
+        def _maybe_extend_shortlist(new_toks: Sequence[int]) -> None:
+            nonlocal shortlist_tiles, shortlist_row_ids
+            if shortlist_tiles is None:
+                return
+            added = False
+            for tid in new_toks:
+                mt = int(tid) // 16
+                if 0 <= mt < shortlist_max_tiles and mt not in shortlist_tile_set:
+                    shortlist_tile_set.add(mt)
+                    added = True
+            if added:
+                shortlist_tiles = mx.array(sorted(shortlist_tile_set), dtype=mx.uint32)
+                shortlist_row_ids = shortlist_tiles_to_row_ids(shortlist_tiles).astype(mx.int32)
+
         # 2. Main speculative decode loop (RAD-1 Lookup + `DFlash2 L=8` <-> adaptive `L=1`).
         while gen_count < int(max_tokens):
             remaining = int(max_tokens) - gen_count
@@ -2071,6 +2159,7 @@ def speculative_stream_generate_qwen4_dflash(
                 # `cur_tok` is already committed in `target_cache` before yielding `next_tok`.
                 ingested_gen_tokens.append(cur_tok)
                 context_tokens.append(int(next_tok))
+                _maybe_extend_shortlist([next_tok])
                 if taps_1 is not None:
                     deferred_taps.append(taps_1)
                     deferred_tap_tokens += 1
@@ -2116,12 +2205,15 @@ def speculative_stream_generate_qwen4_dflash(
                 cand_ids_for_ver = [[d] for d in draft_toks]
                 q_rows_for_ver = [[1.0] for _ in draft_toks]
             else:
+                propose_kw: Dict[str, Any] = {"temp": temp, "rng": rng}
+                if shortlist_tiles is not None:
+                    propose_kw["shortlist_tiles"] = shortlist_tiles
+                    propose_kw["shortlist_row_ids"] = shortlist_row_ids
                 path = drafter.propose_block(
                     model,
                     cur_tok,
                     dflash_ring,
-                    temp=temp,
-                    rng=rng,
+                    **propose_kw,
                 )
                 draft_elapsed = time.perf_counter() - t_step0
                 stats.draft_ms += draft_elapsed * 1000.0
@@ -2152,7 +2244,7 @@ def speculative_stream_generate_qwen4_dflash(
             verify_logits = model.lm_head(h_ver)
 
             if temp <= 0.0:
-                target_preds = mx.argmax(verify_logits[0], axis=-1)
+                target_preds = parallel_argmax(verify_logits[0], axis=-1)
                 if verify_taps is not None:
                     mx.eval(target_preds, verify_taps)
                 else:
@@ -2278,6 +2370,7 @@ def speculative_stream_generate_qwen4_dflash(
                             controller.in_code_fence = not controller.in_code_fence
 
             cur_tok = bonus_or_fix
+            _maybe_extend_shortlist(step_emitted)
             if stop:
                 break
             _prefetch_engram_tokens(model, target_cache, [cur_tok])
@@ -2314,6 +2407,8 @@ __all__ = [
     "THINK_CLOSE_ID",
     "CODE_FENCE_IDS",
     "MAX_DEFERRED_DFLASH_TOKENS",
+    "DFLASH_SHORTLIST_BASE_SIZE",
+    "dflash_shortlist_enabled",
     "DFlashConfig",
     "DFlashRingSnapshot",
     "DFlashKvRing",

@@ -12,6 +12,7 @@ Zero-bloat architecture:
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -130,6 +131,134 @@ def _resolve_inkling_max_ram_gb(max_ram_gb: Optional[float] = None) -> float:
     if phys >= 20.0:
         return min(phys * 0.45, 14.0)
     return 10.0
+
+
+def _resolve_bool_env(env_name: str, *, default: bool = True) -> bool:
+    """Strict boolean env toggle (`auto`/unset -> default, `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`)."""
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return bool(default)
+    norm = raw.strip().lower()
+    if norm in ("", "auto"):
+        return bool(default)
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"Invalid {env_name}={raw!r}; expected auto, 1/0, true/false, yes/no, or on/off."
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_inkling_moe_count_sort_kernel(n_experts: int):
+    """1-TG (256 threads) deterministic stable counting sort for MoE routing assignments.
+
+    Replaces 4 GPU launches (including two O(N log N) `mx.argsort` sorts) with 1 single launch
+    returning `(sorted_e [N] u32, tok_idx [N] u32, inv_order [N] u32)`.
+    """
+    e = int(n_experts)
+    src = f"""
+        constexpr uint E = {e}u;
+        constexpr uint TPG = 256u;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint n = uint(flat_e_shape[0]);
+
+        threadgroup atomic_uint total[E + 1u];
+        threadgroup atomic_uint cur[E + 1u];
+        threadgroup uint keys[TPG];
+
+        for (uint b = tid; b <= E; b += TPG) {{
+            atomic_store_explicit(&total[b], 0u, memory_order_relaxed);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Pass 1: histogram counts over all N routing slots
+        for (uint i = tid; i < n; i += TPG) {{
+            const uint key = metal::min(uint(flat_e[i]), E);
+            atomic_fetch_add_explicit(&total[key], 1u, memory_order_relaxed);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Pass 2: exclusive prefix sum over 0..E
+        for (uint b = tid; b <= E; b += TPG) {{
+            uint s = 0u;
+            for (uint k = 0u; k < b; ++k) {{
+                s += atomic_load_explicit(&total[k], memory_order_relaxed);
+            }}
+            atomic_store_explicit(&cur[b], s, memory_order_relaxed);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Pass 3: deterministic stable chunk-of-256 scatter
+        for (uint chunk = 0u; chunk < n; chunk += TPG) {{
+            const uint idx = chunk + tid;
+            const bool valid = idx < n;
+            const uint raw_e = valid ? uint(flat_e[idx]) : 0u;
+            const uint my_key = valid ? metal::min(raw_e, E) : (E + 1u);
+            keys[tid] = my_key;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (valid) {{
+                uint pos = atomic_load_explicit(&cur[my_key], memory_order_relaxed);
+                for (uint t = 0u; t < tid; ++t) {{
+                    pos += (keys[t] == my_key) ? 1u : 0u;
+                }}
+                sorted_e[pos] = raw_e;
+                tok_idx[pos] = idx >> 3;
+                inv_order[idx] = pos;
+            }}
+            if (chunk + TPG < n) {{
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                atomic_fetch_add_explicit(&cur[my_key], 1u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_inkling_moe_count_sort_e{e}",
+        input_names=["flat_e"],
+        output_names=["sorted_e", "tok_idx", "inv_order"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def inkling_moe_count_sort(
+    flat_e: mx.array,
+    n_experts: int = 128,
+) -> Tuple[mx.array, mx.array, mx.array]:
+    """Single-launch GPU stable counting sort for Inkling top-8 MoE routing.
+
+    Args:
+        flat_e: `[N]` (or `[T, 8]`) expert indices (`N = T * 8 <= 16384`, values in `0..n_experts-1`).
+        n_experts: Number of routed experts (`1 <= n_experts <= 256`, default `128`).
+
+    Returns:
+        `(sorted_e [N] u32, tok_idx [N] u32, inv_order [N] u32)` matching stable `mx.argsort(flat_e)`:
+        `sorted_e = flat_e[order]`, `tok_idx = order // 8`, `inv_order = mx.argsort(order)`.
+    """
+    e = int(n_experts)
+    if e < 1 or e > 256:
+        raise ValueError(f"inkling_moe_count_sort requires 1 <= n_experts <= 256, got {n_experts}")
+    flat_u32 = flat_e.reshape(-1)
+    if flat_u32.dtype != mx.uint32:
+        flat_u32 = flat_u32.astype(mx.uint32)
+    n = int(flat_u32.shape[0])
+    if n == 0:
+        empty = mx.zeros((0,), dtype=mx.uint32)
+        return empty, empty, empty
+    if n > 16384:
+        raise ValueError(f"inkling_moe_count_sort requires N <= 16384, got {n}")
+    k = _get_inkling_moe_count_sort_kernel(e)
+    sorted_e, tok_idx, inv_order = k(
+        inputs=[flat_u32],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(n,), (n,), (n,)],
+        output_dtypes=[mx.uint32, mx.uint32, mx.uint32],
+    )
+    return sorted_e, tok_idx, inv_order
 
 
 @dataclass
@@ -850,10 +979,21 @@ class CoastlineInkling2Layer:
         # and cuts 4K prefill latency by ~1.7x (0.00e+00 bit-exact vs chunked gather_mm!).
         if g13_prefill and t >= 384:
             flat_e = idx.reshape(-1)
-            order = mx.argsort(flat_e)
-            sorted_e = flat_e[order].astype(mx.uint32)
-            inv_order = mx.argsort(order)
-            xs = m_mix.astype(mx.float16)[order // 8][:, None, :]
+            n_slots = int(flat_e.shape[0])
+            if (
+                _resolve_bool_env("COASTLINE_INKLING_COUNT_SORT", default=False)
+                and n_slots <= 16384
+                and self.cfg.n_routed_experts <= 256
+            ):
+                sorted_e, tok_idx, inv_order = inkling_moe_count_sort(
+                    flat_e, n_experts=self.cfg.n_routed_experts
+                )
+            else:
+                order = mx.argsort(flat_e)
+                sorted_e = flat_e[order].astype(mx.uint32)
+                inv_order = mx.argsort(order)
+                tok_idx = order // 8
+            xs = m_mix.astype(mx.float16)[tok_idx][:, None, :]
             all_e = self._all_experts
             wg = self.moe_gate.unpack_selected(all_e, pass_id)
             gc = mx.gather_mm(
@@ -969,6 +1109,7 @@ class CoastlineInkling2Layer:
         u12_t: Optional[mx.array] = None,
         u36_t: Optional[mx.array] = None,
         low_mem: Optional[bool] = None,
+        mlp_tail_only: int = 0,
     ) -> mx.array:
         cfg = self.cfg
         t = int(hidden.shape[0])
@@ -1261,33 +1402,45 @@ class CoastlineInkling2Layer:
                 local_blocks = blocks
 
         # 3) MLP AttnRes + optional MessageGate + RMSNorm + Mix2304
+        tail_n = int(mlp_tail_only)
+        if tail_n > 0 and tail_n < t and not mlp_done:
+            mlp_blocks = [b[-tail_n:] for b in local_blocks]
+            mlp_res = residual[-tail_n:]
+            mlp_msgs = messages[-tail_n:] if messages is not None else None
+            t_mlp = tail_n
+        else:
+            mlp_blocks = local_blocks
+            mlp_res = residual
+            mlp_msgs = messages
+            t_mlp = t
+
         if not mlp_done:
-            if t <= 7 and messages is not None:
+            if t_mlp <= 7 and mlp_msgs is not None:
                 m_raw3, m_mix3 = fused_attnres_rowpar_msggate_norm_mix2304_nblk(
-                    [*local_blocks, residual], self.mlp_input_query, messages[:, 3:4, :],
+                    [*mlp_blocks, mlp_res], self.mlp_input_query, mlp_msgs[:, 3:4, :],
                     self.mlp_mg_down, self.mlp_mg_fg, self.post_attention_layernorm_w,
                     self.moe_perm, self.moe_in_signs,
                     n_gates=1, shared_query=True, shared_norm_w=True,
                 )
                 m_raw, m_mix = m_raw3[:, 0, :], m_mix3[:, 0, :]
-            elif resolve_inkling_opt_flag("COASTLINE_INKLING_G13_PREFILL"):
-                if messages is None:
+            elif t_mlp <= 7 or resolve_inkling_opt_flag("COASTLINE_INKLING_G13_PREFILL"):
+                if mlp_msgs is None:
                     m_raw, m_mix = fused_attnres_norm_mix2304_nblk(
-                        [*local_blocks, residual], self.mlp_input_query, self.post_attention_layernorm_w,
+                        [*mlp_blocks, mlp_res], self.mlp_input_query, self.post_attention_layernorm_w,
                         perm=self.moe_perm, signs=self.moe_in_signs,
                         n_gates=1, shared_norm_w=True,
                     )
                 else:
                     m_raw3, m_mix3 = fused_attnres_matmul_msggate_norm_mix2304_nblk(
-                        [*local_blocks, residual], self.mlp_input_query, messages[:, 3:4, :],
+                        [*mlp_blocks, mlp_res], self.mlp_input_query, mlp_msgs[:, 3:4, :],
                         self.mlp_mg_down, self.mlp_mg_fg, self.post_attention_layernorm_w,
                         self.moe_perm, self.moe_in_signs,
                         n_gates=1, shared_query=True, shared_norm_w=True,
                     )
                     m_raw, m_mix = m_raw3[:, 0, :], m_mix3[:, 0, :]
             else:
-                states_mlp = mx.stack([*local_blocks, residual], axis=0)
-                if messages is None:
+                states_mlp = mx.stack([*mlp_blocks, mlp_res], axis=0)
+                if mlp_msgs is None:
                     m_raw, m_mix = fused_attnres_msggate_norm_mix2304(
                         states_mlp, self.mlp_input_query, self.post_attention_layernorm_w,
                         perm=self.moe_perm, signs=self.moe_in_signs,
@@ -1296,7 +1449,7 @@ class CoastlineInkling2Layer:
                     m_raw, m_mix = fused_attnres_msggate_norm_mix2304(
                         states_mlp, self.mlp_input_query, self.post_attention_layernorm_w,
                         perm=self.moe_perm, signs=self.moe_in_signs,
-                        msg=messages[:, 3, :], mg_down=self.mlp_mg_down,
+                        msg=mlp_msgs[:, 3, :], mg_down=self.mlp_mg_down,
                         mg_forget=self.mlp_mg_fg[0, :, :64], mg_gain=self.mlp_mg_fg[0, :, 64:],
                     )
 
@@ -1304,10 +1457,10 @@ class CoastlineInkling2Layer:
         dn_rot, rw = self._run_moe_down_rot(
             m_raw, m_mix, pass_id, persistent_80tg=persistent_80tg, low_mem=low_mem
         )
-        if t <= 7:
+        if t_mlp <= 7:
             out_x, cache.mlp_conv[visit_idx], mh = fused_top8_inv2304_sconv_res(
                 dn_rot, rw, self.moe_out_signs, cache.mlp_conv[visit_idx],
-                self.post_mlp_conv_w, residual, save_hist=save_hist,
+                self.post_mlp_conv_w, mlp_res, save_hist=save_hist,
             )
             if save_hist:
                 snap["mlp_hist"][visit_idx] = mh
@@ -1317,7 +1470,7 @@ class CoastlineInkling2Layer:
         conv_m, cache.mlp_conv[visit_idx] = static_short_conv(
             moe_out, cache.mlp_conv[visit_idx], self.post_mlp_conv_w, out_bf16=True,
         )
-        return (residual + conv_m.astype(mx.float32)).astype(mx.bfloat16)
+        return (mlp_res + conv_m.astype(mx.float32)).astype(mx.bfloat16)
 
 
 class CoastlineInkling2Model:
@@ -1579,6 +1732,14 @@ class CoastlineInkling2Model:
 
         use_mid_async = (t_cur <= 7) and resolve_inkling_opt_flag("COASTLINE_INKLING_G13_ASYNC")
         eval_per_visit = (t_cur >= 384) and (g13_prefill or pressure_low_mem)
+        tail_narrow = (
+            last_only
+            and (not capture_taps)
+            and (t_cur >= 32)
+            and (cache._rollback_snap is None)
+            and _resolve_bool_env("COASTLINE_TAIL_NARROW", default=True)
+        )
+        last_visit_idx = cfg.num_visits - 1
 
         def _run_visit(lid: int, pass_id: int, cur_x: mx.array, cur_blocks: List[mx.array], msgs: Optional[mx.array] = None):
             nonlocal visit
@@ -1587,12 +1748,14 @@ class CoastlineInkling2Model:
             v_idx = visit
             visit += 1
             lyr = self.layers[lid]
+            mlp_tail = 4 if (tail_narrow and v_idx == last_visit_idx) else 0
             out_x = lyr(
                 cur_x, cur_blocks, cache, v_idx, pass_id,
                 messages=msgs, persistent_80tg=self.persistent_80tg,
                 meta_local=meta_local, meta_global=meta_global,
                 u12_t=u12_t, u36_t=u36_t,
                 low_mem=pressure_low_mem if t_cur > 7 else None,
+                mlp_tail_only=mlp_tail,
             )
             if lyr.is_block_boundary:
                 cur_blocks.append(cur_x)
@@ -1630,6 +1793,13 @@ class CoastlineInkling2Model:
             x = _run_visit(lid, 0, x, blocks)
 
         # Final Block AttnRes + Norm (visit 48, zero-stack!)
+        if tail_narrow:
+            fin_states = [b[-1:] for b in blocks] + [x[-1:]]
+            h_fin, _ = fused_attnres_norm_mix2304_nblk(
+                fin_states, self.final_input_query, self.final_norm_w,
+                n_gates=1, shared_norm_w=True,
+            )
+            return h_fin, None
         if t_cur <= 7:
             h_fin, _ = fused_attnres_norm_mix2304_nblk(
                 [*blocks, x], self.final_input_query, self.final_norm_w,
@@ -1760,6 +1930,7 @@ __all__ = [
     "CoastlineVariableMoEProj",
     "DSPARK_TAP_VISITS",
     "VisitKVCache",
+    "inkling_moe_count_sort",
     "load_coastline_inkling2",
     "resolve_inkling2_weight_path",
     "resolve_inkling_kv_quant",
