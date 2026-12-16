@@ -1,0 +1,877 @@
+"""OpenAI tool-calling & reasoning-stream parsers for Coastline MLX (Qwen4, Inkling-2-Mini, Qwen3.8)."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+
+@dataclass
+class ParsedToolCall:
+    """One structured OpenAI function tool call parsed from model output."""
+
+    id: str
+    name: str
+    arguments: Dict[str, Any]
+    arguments_json: str
+
+    def to_openai_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": self.arguments_json,
+            },
+        }
+
+    def to_openai_delta_dict(self, index: int) -> Dict[str, Any]:
+        return {
+            "index": int(index),
+            "id": self.id,
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": self.arguments_json,
+            },
+        }
+
+
+@dataclass
+class StreamParseResult:
+    """Incremental structured output emitted by a stream parser step."""
+
+    content: str = ""
+    reasoning: str = ""
+    tool_calls: List[ParsedToolCall] = field(default_factory=list)
+
+
+# ==============================================================================
+# 1. Request Normalization (Tools, Messages, Reasoning Controls)
+# ==============================================================================
+
+
+def normalize_tool_schemas(tools: Optional[Sequence[Mapping[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+    """Normalize OpenAI / bare / Anthropic tool definitions into canonical OpenAI function schemas."""
+    if not tools:
+        return None
+    out: List[Dict[str, Any]] = []
+    for raw in tools:
+        if not isinstance(raw, Mapping):
+            continue
+        if raw.get("type") == "function" and isinstance(raw.get("function"), Mapping):
+            out.append(dict(raw))
+        elif isinstance(raw.get("function"), Mapping):
+            out.append({"type": "function", "function": dict(raw["function"])})
+        elif "name" in raw and "input_schema" in raw:
+            fn: Dict[str, Any] = {"name": raw["name"]}
+            if "description" in raw and raw["description"] is not None:
+                fn["description"] = raw["description"]
+            fn["parameters"] = raw["input_schema"]
+            out.append({"type": "function", "function": fn})
+        elif "name" in raw:
+            out.append({"type": "function", "function": dict(raw)})
+    return out or None
+
+
+def extract_tool_param_types(
+    tools: Optional[Sequence[Mapping[str, Any]]],
+) -> Dict[str, Dict[str, str]]:
+    """Extract `{tool_name: {param_name: json_schema_type}}` for schema-aware XML arg parsing."""
+    result: Dict[str, Dict[str, str]] = {}
+    if not tools:
+        return result
+    for raw in tools:
+        if not isinstance(raw, Mapping):
+            continue
+        fn = raw.get("function") if isinstance(raw.get("function"), Mapping) else raw
+        if not isinstance(fn, Mapping):
+            continue
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        params = fn.get("parameters") or fn.get("input_schema")
+        if not isinstance(params, Mapping):
+            continue
+        props = params.get("properties")
+        if not isinstance(props, Mapping):
+            continue
+        ptypes: Dict[str, str] = {}
+        for pname, pspec in props.items():
+            if not isinstance(pname, str) or not isinstance(pspec, Mapping):
+                continue
+            t = pspec.get("type")
+            if isinstance(t, str):
+                ptypes[pname] = t.lower()
+            elif isinstance(t, list):
+                non_null = [str(x).lower() for x in t if str(x).lower() != "null"]
+                if len(non_null) == 1:
+                    ptypes[pname] = non_null[0]
+        if ptypes:
+            result[name] = ptypes
+    return result
+
+
+def parse_arguments_to_dict(raw_args: Any) -> Dict[str, Any]:
+    """Convert OpenAI JSON-string or dict tool-call arguments into a dict for Jinja templates.
+
+    Both Qwen4 and Inkling-2-Mini chat templates require `tool_calls[].function.arguments` to be a
+    parsed mapping (they raise a Jinja exception on raw JSON strings).
+    """
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, Mapping):
+        return dict(raw_args)
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return {}
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+            if isinstance(parsed, list):
+                merged: Dict[str, Any] = {}
+                for item in parsed:
+                    if isinstance(item, Mapping):
+                        merged.update(item)
+                return merged
+            return {"value": parsed}
+        except Exception:
+            return {"raw": raw_args}
+    return {"value": raw_args}
+
+
+def extract_message_text(content: Any) -> str:
+    """Extract plain text from OpenAI string or multipart content arrays."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Mapping) and item.get("type") in (None, "text", "input_text", "output_text"):
+                txt = item.get("text")
+                if txt is not None:
+                    parts.append(str(txt))
+        return "".join(parts)
+    return str(content)
+
+
+def normalize_template_messages(
+    messages: Sequence[Any],
+    *,
+    map_developer_to_system: bool = False,
+) -> List[Dict[str, Any]]:
+    """Normalize OpenAI chat messages for Hugging Face Jinja chat templates (Qwen4 & Inkling-2-Mini)."""
+    out: List[Dict[str, Any]] = []
+    for m in messages:
+        if isinstance(m, Mapping):
+            role = str(m.get("role", "user"))
+            raw_content = m.get("content")
+            name = m.get("name")
+            tool_call_id = m.get("tool_call_id")
+            raw_tcs = m.get("tool_calls")
+            raw_fc = m.get("function_call")
+            reasoning = m.get("reasoning_content")
+            if reasoning is None:
+                reasoning = m.get("reasoning")
+        else:
+            role = str(getattr(m, "role", "user"))
+            raw_content = getattr(m, "content", "")
+            name = getattr(m, "name", None)
+            tool_call_id = getattr(m, "tool_call_id", None)
+            raw_tcs = getattr(m, "tool_calls", None)
+            raw_fc = getattr(m, "function_call", None)
+            reasoning = getattr(m, "reasoning_content", None)
+            if reasoning is None:
+                reasoning = getattr(m, "reasoning", None)
+
+        if role == "function":
+            role = "tool"
+        elif role == "developer" and map_developer_to_system:
+            role = "system"
+
+        msg_dict: Dict[str, Any] = {
+            "role": role,
+            "content": extract_message_text(raw_content),
+        }
+        if name:
+            msg_dict["name"] = str(name)
+        if tool_call_id:
+            msg_dict["tool_call_id"] = str(tool_call_id)
+        if reasoning:
+            msg_dict["reasoning_content"] = str(reasoning)
+
+        norm_tcs: List[Dict[str, Any]] = []
+        if raw_tcs:
+            for idx, tc in enumerate(raw_tcs):
+                if not isinstance(tc, Mapping):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else tc
+                fn_name = str(fn.get("name", ""))
+                fn_args = parse_arguments_to_dict(fn.get("arguments"))
+                tc_dict: Dict[str, Any] = {
+                    "id": str(tc.get("id") or f"call_{idx}"),
+                    "type": str(tc.get("type") or "function"),
+                    "function": {
+                        "name": fn_name,
+                        "arguments": fn_args,
+                    },
+                }
+                norm_tcs.append(tc_dict)
+        elif isinstance(raw_fc, Mapping):
+            norm_tcs.append(
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {
+                        "name": str(raw_fc.get("name", "")),
+                        "arguments": parse_arguments_to_dict(raw_fc.get("arguments")),
+                    },
+                }
+            )
+        if norm_tcs:
+            msg_dict["tool_calls"] = norm_tcs
+
+        out.append(msg_dict)
+    return out
+
+
+def normalize_qwen4_reasoning_controls(
+    effort: Optional[str],
+    enable_thinking: Optional[bool],
+) -> Tuple[Optional[bool], Optional[str]]:
+    """Normalize `(enable_thinking, reasoning_effort)` to Qwen4's valid Jinja domain.
+
+    Qwen4's `chat_template.jinja` strictly accepts `reasoning_effort` in
+    `('xhigh', 'high', 'low', 'off')` and raises on conflicting `(enable_thinking, reasoning_effort)`.
+    """
+    mapped_effort: Optional[str] = None
+    if effort is not None:
+        key = str(effort).strip().lower()
+        effort_aliases = {
+            "off": "off",
+            "none": "off",
+            "0": "off",
+            "false": "off",
+            "minimal": "low",
+            "low": "low",
+            "medium": "high",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh",
+        }
+        mapped_effort = effort_aliases.get(key, "high")
+
+    if enable_thinking is False:
+        return False, "off"
+    if enable_thinking is True:
+        eff = mapped_effort if (mapped_effort is not None and mapped_effort != "off") else "high"
+        return True, eff
+    if mapped_effort == "off":
+        return False, "off"
+    return None, mapped_effort
+
+
+# ==============================================================================
+# 2. Tool-Call Body Parsers (Qwen4 XML + Hermes JSON, Inkling-2-Mini JSON)
+# ==============================================================================
+
+
+def _coerce_xml_param_value(raw_val: str, schema_type: Optional[str]) -> Any:
+    """Parse one `<parameter=k>raw_val</parameter>` body with schema-aware type safety.
+
+    If the tool schema declares `type: "string"`, preserve `raw_val` verbatim so file contents
+    like `"42"`, `"true"`, or `"{}"` are never coerced into non-strings.
+    """
+    if schema_type == "string":
+        return raw_val
+    try:
+        parsed = json.loads(raw_val)
+    except Exception:
+        return raw_val
+    if schema_type == "integer" and isinstance(parsed, bool):
+        return raw_val
+    return parsed
+
+
+def _parse_qwen4_xml_parameters(
+    body: str,
+    param_types: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    args: Dict[str, Any] = {}
+    cursor = body
+    pt = param_types or {}
+    open_tag = "<parameter="
+    close_tag = "</parameter>"
+    while True:
+        p_start = cursor.find(open_tag)
+        if p_start == -1:
+            break
+        after_tag = cursor[p_start + len(open_tag) :]
+        gt = after_tag.find(">")
+        if gt == -1:
+            break
+        key = after_tag[:gt].strip()
+        val_start = after_tag[gt + 1 :]
+        if val_start.startswith("\r\n"):
+            val_start = val_start[2:]
+        elif val_start.startswith("\n"):
+            val_start = val_start[1:]
+
+        close_idx = val_start.find(close_tag)
+        if close_idx == -1:
+            break
+        raw_val = val_start[:close_idx]
+        if raw_val.endswith("\r\n"):
+            raw_val = raw_val[:-2]
+        elif raw_val.endswith("\n"):
+            raw_val = raw_val[:-1]
+
+        if key:
+            args[key] = _coerce_xml_param_value(raw_val, pt.get(key))
+        cursor = val_start[close_idx + len(close_tag) :]
+    return args
+
+
+def parse_qwen4_tool_call(
+    inner: str,
+    call_id: str,
+    *,
+    param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+) -> Optional[ParsedToolCall]:
+    """Parse `<function=name>...</function>` (Qwen4) or JSON `{"name":...,"arguments":...}` (Qwen3.8)."""
+    trimmed = inner.strip("\r\n ")
+    if not trimmed:
+        return None
+
+    # 1. Official Qwen4 XML-ish protocol: <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
+    if trimmed.startswith("<function="):
+        after_open = trimmed[len("<function=") :]
+        name_end = after_open.find(">")
+        if name_end == -1:
+            return None
+        name = after_open[:name_end].strip()
+        if not name:
+            return None
+        after_name = after_open[name_end + 1 :].lstrip("\r\n")
+        fn_close = after_name.rfind("</function>")
+        params_body = after_name[:fn_close] if fn_close != -1 else after_name
+        pt = (param_types_by_tool or {}).get(name)
+        args = _parse_qwen4_xml_parameters(params_body, param_types=pt)
+        args_json = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+        return ParsedToolCall(id=call_id, name=name, arguments=args, arguments_json=args_json)
+
+    # 2. JSON fallback (Qwen3.8 / Hermes `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`)
+    if trimmed.startswith("{"):
+        try:
+            obj = json.loads(trimmed)
+        except Exception:
+            return None
+        if isinstance(obj, Mapping) and isinstance(obj.get("name"), str) and obj["name"].strip():
+            name = obj["name"].strip()
+            raw_args = obj.get("arguments")
+            if raw_args is None and "args" in obj:
+                raw_args = obj.get("args")
+            args = parse_arguments_to_dict(raw_args)
+            args_json = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+            return ParsedToolCall(id=call_id, name=name, arguments=args, arguments_json=args_json)
+
+    return None
+
+
+def parse_inkling2_tool_call(
+    raw_body: str,
+    call_id: str,
+    *,
+    fallback_name: str = "",
+) -> Optional[ParsedToolCall]:
+    """Parse Inkling-2-Mini's `<|content_invoke_tool_json|>{"name":...,"args":{...}}` payload."""
+    s = raw_body.strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(s)
+    except Exception:
+        return None
+    if not isinstance(obj, Mapping):
+        return None
+    name = obj.get("name")
+    if not isinstance(name, str) or not name.strip():
+        name = fallback_name.strip()
+    else:
+        name = name.strip()
+    if not name:
+        return None
+
+    if "args" in obj:
+        args = parse_arguments_to_dict(obj.get("args"))
+    elif "arguments" in obj:
+        args = parse_arguments_to_dict(obj.get("arguments"))
+    else:
+        # Handle bare-arguments JSON when name came from header
+        args = {str(k): v for k, v in obj.items() if k != "name"}
+    args_json = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+    return ParsedToolCall(id=call_id, name=name, arguments=args, arguments_json=args_json)
+
+
+# ==============================================================================
+# 3. Incremental Streaming Parsers (Control-Token-Exact + UTF-8 Safe)
+# ==============================================================================
+
+
+def _lookup_token_id(tokenizer: Any, token_str: str) -> Optional[int]:
+    """Return single exact token ID for `token_str` if present in tokenizer vocab, else None."""
+    if hasattr(tokenizer, "convert_tokens_to_ids"):
+        try:
+            tid = tokenizer.convert_tokens_to_ids(token_str)
+            if isinstance(tid, int) and tid >= 0:
+                unk = getattr(tokenizer, "unk_token_id", None)
+                if unk is None or tid != unk:
+                    return tid
+        except Exception:
+            pass
+    return None
+
+
+def _safe_decode_incremental(
+    tokenizer: Any,
+    seg_ids: List[int],
+    emitted_len: int,
+    *,
+    skip_special_tokens: bool = True,
+    hold_back: int = 0,
+    final: bool = False,
+) -> Tuple[str, int]:
+    """Decode `seg_ids` cumulatively and return `(new_safe_text, new_emitted_len)` without UTF-8 splits."""
+    if not seg_ids:
+        return "", emitted_len
+    try:
+        decoded = tokenizer.decode(seg_ids, skip_special_tokens=skip_special_tokens)
+    except TypeError:
+        decoded = tokenizer.decode(seg_ids)
+
+    if final:
+        delta = decoded[emitted_len:]
+        return delta, len(decoded)
+
+    safe_end = len(decoded) - max(0, int(hold_back))
+    if safe_end <= emitted_len:
+        return "", emitted_len
+    candidate = decoded[emitted_len:safe_end]
+    # Avoid emitting incomplete multi-byte UTF-8 replacement chars mid-stream
+    if candidate.endswith("\ufffd"):
+        candidate = candidate.rstrip("\ufffd")
+    if not candidate:
+        return "", emitted_len
+    return candidate, emitted_len + len(candidate)
+
+
+def _longest_tag_prefix_len(text: str, tags: Sequence[str]) -> int:
+    """Return longest suffix length of `text` that is a strict prefix of any tag in `tags`."""
+    best = 0
+    for tag in tags:
+        max_k = min(len(text), len(tag) - 1)
+        for k in range(max_k, best, -1):
+            if text.endswith(tag[:k]):
+                best = k
+                break
+    return best
+
+
+class QwenStreamParser:
+    """Streaming parser separating `<think>...</think>` -> `reasoning_content` and `<tool_call>...</tool_call>` -> `tool_calls`.
+
+    Supports both control-token-exact Qwen4 tokenizers (where `<think>`, `</think>`, `<tool_call>`,
+    `</tool_call>` are single special tokens) and text-level fallback tags for custom/Qwen3.8 tokenizers.
+    """
+
+    _TEXT_TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        *,
+        starts_in_thinking: bool = False,
+        parse_tools: bool = True,
+        param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+        call_id_prefix: Optional[str] = None,
+    ) -> None:
+        self.tokenizer = tokenizer
+        self.parse_tools = bool(parse_tools)
+        self.param_types_by_tool = param_types_by_tool or {}
+        self.call_id_prefix = call_id_prefix or f"call_{uuid.uuid4().hex[:12]}"
+
+        self.think_open_id = _lookup_token_id(tokenizer, "<think>")
+        self.think_close_id = _lookup_token_id(tokenizer, "</think>")
+        self.tool_open_id = _lookup_token_id(tokenizer, "<tool_call>")
+        self.tool_close_id = _lookup_token_id(tokenizer, "</tool_call>")
+
+        self.mode: str = "thinking" if starts_in_thinking else "content"
+        self.seg_ids: List[int] = []
+        self.seg_emitted: int = 0
+        self._text_pending: str = ""
+        self._tool_text_buf: str = ""
+        # Buffer whitespace right after </think> (strip before content or tool call), or at start
+        # when tools are enabled (drop if pure tool-call turn, else preserve before real text).
+        self._strip_leading_ws: bool = bool(starts_in_thinking)
+        self._hold_leading_ws: bool = bool(parse_tools) and not bool(starts_in_thinking)
+        self._leading_ws_buf: str = ""
+        self.emitted_tool_calls: int = 0
+
+    def _next_call_id(self) -> str:
+        cid = f"{self.call_id_prefix}_{self.emitted_tool_calls}"
+        self.emitted_tool_calls += 1
+        return cid
+
+    def _emit_to_mode(self, text: str, res: StreamParseResult) -> None:
+        if not text:
+            return
+        if self.mode == "thinking":
+            res.reasoning += text
+        elif self.mode == "tool_call":
+            self._tool_text_buf += text
+        else:
+            if self._strip_leading_ws:
+                stripped = text.lstrip(" \t\r\n")
+                if not stripped:
+                    self._leading_ws_buf += text
+                    return
+                self._strip_leading_ws = False
+                self._hold_leading_ws = False
+                self._leading_ws_buf = ""
+                res.content += stripped
+            elif self._hold_leading_ws:
+                if not text.strip(" \t\r\n"):
+                    self._leading_ws_buf += text
+                    return
+                self._hold_leading_ws = False
+                prefix = self._leading_ws_buf
+                self._leading_ws_buf = ""
+                res.content += prefix + text
+            else:
+                res.content += text
+
+    def _complete_tool_call(self, raw_body: str, res: StreamParseResult) -> None:
+        self._leading_ws_buf = ""
+        self._strip_leading_ws = True
+        self._hold_leading_ws = False
+        parsed = parse_qwen4_tool_call(
+            raw_body,
+            call_id=f"{self.call_id_prefix}_{self.emitted_tool_calls}",
+            param_types_by_tool=self.param_types_by_tool,
+        )
+        if parsed is not None:
+            self.emitted_tool_calls += 1
+            res.tool_calls.append(parsed)
+        else:
+            # Malformed tool call: preserve text as content so nothing is silently dropped
+            self._strip_leading_ws = False
+            res.content += f"<tool_call>{raw_body}</tool_call>"
+
+    def _process_text(self, chunk: str, res: StreamParseResult, *, final: bool = False) -> None:
+        buf = self._text_pending + chunk
+        self._text_pending = ""
+        if not buf:
+            return
+
+        active_tags: List[str] = ["<think>", "</think>"]
+        if self.parse_tools:
+            active_tags.extend(["<tool_call>", "</tool_call>"])
+
+        while buf:
+            # Find earliest matching tag in `buf`
+            hit_pos = -1
+            hit_tag = ""
+            for tag in active_tags:
+                pos = buf.find(tag)
+                if pos != -1 and (hit_pos == -1 or pos < hit_pos):
+                    hit_pos = pos
+                    hit_tag = tag
+
+            if hit_pos != -1:
+                before = buf[:hit_pos]
+                if before:
+                    self._emit_to_mode(before, res)
+                buf = buf[hit_pos + len(hit_tag) :]
+                if hit_tag == "<think>" and self.mode != "tool_call":
+                    self.mode = "thinking"
+                elif hit_tag == "</think>" and self.mode == "thinking":
+                    self.mode = "content"
+                    self._strip_leading_ws = True
+                    self._hold_leading_ws = False
+                    self._leading_ws_buf = ""
+                elif hit_tag == "<tool_call>" and self.parse_tools and self.mode != "tool_call":
+                    self.mode = "tool_call"
+                    self._tool_text_buf = ""
+                    self._leading_ws_buf = ""
+                    self._hold_leading_ws = False
+                elif hit_tag == "</tool_call>" and self.mode == "tool_call":
+                    raw = self._tool_text_buf
+                    self._tool_text_buf = ""
+                    self.mode = "content"
+                    self._complete_tool_call(raw, res)
+                else:
+                    # Tag out-of-context (e.g., stray </think> in content): emit verbatim
+                    self._emit_to_mode(hit_tag, res)
+                continue
+
+            if not final:
+                hold = _longest_tag_prefix_len(buf, active_tags)
+                if hold > 0:
+                    self._text_pending = buf[-hold:]
+                    buf = buf[:-hold]
+            if buf:
+                self._emit_to_mode(buf, res)
+            break
+
+    def _flush_segment(self, res: StreamParseResult) -> None:
+        if self.seg_ids:
+            delta, self.seg_emitted = _safe_decode_incremental(
+                self.tokenizer, self.seg_ids, self.seg_emitted, skip_special_tokens=True, final=True
+            )
+            self.seg_ids.clear()
+            self.seg_emitted = 0
+            if delta:
+                self._process_text(delta, res, final=True)
+        elif self._text_pending:
+            self._process_text("", res, final=True)
+
+    def push_token(self, tok_id: int) -> StreamParseResult:
+        res = StreamParseResult()
+        tid = int(tok_id)
+
+        # Control-token-exact transitions (Qwen4 marks these as special=True!)
+        if self.think_open_id is not None and tid == self.think_open_id and self.mode != "tool_call":
+            self._flush_segment(res)
+            self.mode = "thinking"
+            return res
+
+        if self.think_close_id is not None and tid == self.think_close_id and self.mode == "thinking":
+            self._flush_segment(res)
+            self.mode = "content"
+            self._strip_leading_ws = True
+            self._hold_leading_ws = False
+            self._leading_ws_buf = ""
+            return res
+
+        if self.parse_tools and self.tool_open_id is not None and tid == self.tool_open_id and self.mode != "tool_call":
+            self._flush_segment(res)
+            self.mode = "tool_call"
+            self._tool_text_buf = ""
+            self._leading_ws_buf = ""
+            self._hold_leading_ws = False
+            return res
+
+        if self.tool_close_id is not None and tid == self.tool_close_id and self.mode == "tool_call":
+            self._flush_segment(res)
+            raw = self._tool_text_buf
+            self._tool_text_buf = ""
+            self.mode = "content"
+            self._complete_tool_call(raw, res)
+            return res
+
+        # Regular token: decode incrementally in current segment
+        self.seg_ids.append(tid)
+        delta, self.seg_emitted = _safe_decode_incremental(
+            self.tokenizer, self.seg_ids, self.seg_emitted, skip_special_tokens=True, final=False
+        )
+        if delta:
+            self._process_text(delta, res, final=False)
+        return res
+
+    def finish(self) -> StreamParseResult:
+        res = StreamParseResult()
+        self._flush_segment(res)
+        if self.mode == "tool_call" and self._tool_text_buf:
+            # Truncated tool call (e.g. max_tokens hit mid-call): emit as content
+            raw = self._tool_text_buf
+            self._tool_text_buf = ""
+            self.mode = "content"
+            res.content += f"<tool_call>{raw}"
+        elif self._leading_ws_buf and self.emitted_tool_calls == 0 and not res.content:
+            # If the model produced only whitespace after </think> and no tool calls, keep empty
+            self._leading_ws_buf = ""
+        return res
+
+
+class Inkling2StreamParser:
+    """Streaming parser for Inkling-2-Mini control tokens (`thinking`, `text`, and `invoke_tool_json`).
+
+    Inkling-2-Mini emits structured messages delimited by special tokens:
+      - `<|message_model|><|content_thinking|>...<|end_message|>` -> `reasoning_content`
+      - `<|message_model|><|content_text|>...<|end_message|>` -> `content`
+      - `<|message_model|>{fn_name}<|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>` -> `tool_calls`
+    """
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        *,
+        parse_tools: bool = True,
+        call_id_prefix: Optional[str] = None,
+    ) -> None:
+        self.tokenizer = tokenizer
+        self.parse_tools = bool(parse_tools)
+        self.call_id_prefix = call_id_prefix or f"call_{uuid.uuid4().hex[:12]}"
+
+        self.msg_model_id = _lookup_token_id(tokenizer, "<|message_model|>")
+        self.content_text_id = _lookup_token_id(tokenizer, "<|content_text|>")
+        self.content_thinking_id = _lookup_token_id(tokenizer, "<|content_thinking|>")
+        self.invoke_tool_json_id = _lookup_token_id(tokenizer, "<|content_invoke_tool_json|>")
+        self.invoke_tool_text_id = _lookup_token_id(tokenizer, "<|content_invoke_tool_text|>")
+        self.end_message_id = _lookup_token_id(tokenizer, "<|end_message|>")
+        self.end_sampling_id = _lookup_token_id(tokenizer, "<|content_model_end_sampling|>")
+
+        # Modes: "header" (between <|message_model|> and <|content_*|>), "thinking", "content", "tool_json"
+        self.mode: str = "header"
+        self.seg_ids: List[int] = []
+        self.seg_emitted: int = 0
+        self.header_ids: List[int] = []
+        self.header_name: str = ""
+        self.emitted_tool_calls: int = 0
+        self._saw_any_content_tag: bool = False
+
+    def _decode_all(self, ids: List[int]) -> str:
+        if not ids:
+            return ""
+        try:
+            return self.tokenizer.decode(ids, skip_special_tokens=True)
+        except TypeError:
+            return self.tokenizer.decode(ids)
+
+    def _flush_active_segment(self, res: StreamParseResult) -> None:
+        if self.mode == "thinking":
+            delta, self.seg_emitted = _safe_decode_incremental(
+                self.tokenizer, self.seg_ids, self.seg_emitted, skip_special_tokens=True, final=True
+            )
+            if delta:
+                res.reasoning += delta
+        elif self.mode == "content":
+            delta, self.seg_emitted = _safe_decode_incremental(
+                self.tokenizer, self.seg_ids, self.seg_emitted, skip_special_tokens=True, final=True
+            )
+            if delta:
+                res.content += delta
+        elif self.mode == "tool_json":
+            raw = self._decode_all(self.seg_ids)
+            parsed = parse_inkling2_tool_call(
+                raw,
+                call_id=f"{self.call_id_prefix}_{self.emitted_tool_calls}",
+                fallback_name=self.header_name,
+            )
+            if parsed is not None:
+                self.emitted_tool_calls += 1
+                res.tool_calls.append(parsed)
+            elif raw:
+                res.content += raw
+        self.seg_ids.clear()
+        self.seg_emitted = 0
+
+    def push_token(self, tok_id: int) -> StreamParseResult:
+        res = StreamParseResult()
+        tid = int(tok_id)
+
+        if self.end_sampling_id is not None and tid == self.end_sampling_id:
+            self._flush_active_segment(res)
+            self.mode = "header"
+            self.header_ids.clear()
+            self.header_name = ""
+            return res
+
+        if self.msg_model_id is not None and tid == self.msg_model_id:
+            self._flush_active_segment(res)
+            self.mode = "header"
+            self.header_ids.clear()
+            self.header_name = ""
+            return res
+
+        if self.end_message_id is not None and tid == self.end_message_id:
+            self._flush_active_segment(res)
+            self.mode = "header"
+            self.header_ids.clear()
+            self.header_name = ""
+            return res
+
+        if self.content_thinking_id is not None and tid == self.content_thinking_id:
+            self._flush_active_segment(res)
+            self._saw_any_content_tag = True
+            self.mode = "thinking"
+            self.header_ids.clear()
+            self.header_name = ""
+            return res
+
+        if self.content_text_id is not None and tid == self.content_text_id:
+            self._flush_active_segment(res)
+            self._saw_any_content_tag = True
+            self.mode = "content"
+            self.header_ids.clear()
+            self.header_name = ""
+            return res
+
+        if (
+            self.parse_tools
+            and self.invoke_tool_json_id is not None
+            and tid == self.invoke_tool_json_id
+        ):
+            self._flush_active_segment(res)
+            self._saw_any_content_tag = True
+            self.header_name = self._decode_all(self.header_ids).strip()
+            self.header_ids.clear()
+            self.mode = "tool_json"
+            return res
+
+        if self.invoke_tool_text_id is not None and tid == self.invoke_tool_text_id:
+            self._flush_active_segment(res)
+            self._saw_any_content_tag = True
+            self.header_ids.clear()
+            self.mode = "content"
+            return res
+
+        # Regular token inside current mode
+        if self.mode == "header":
+            self.header_ids.append(tid)
+            return res
+
+        self.seg_ids.append(tid)
+        if self.mode in ("thinking", "content"):
+            delta, self.seg_emitted = _safe_decode_incremental(
+                self.tokenizer, self.seg_ids, self.seg_emitted, skip_special_tokens=True, final=False
+            )
+            if delta:
+                if self.mode == "thinking":
+                    res.reasoning += delta
+                else:
+                    res.content += delta
+        return res
+
+    def finish(self) -> StreamParseResult:
+        res = StreamParseResult()
+        self._flush_active_segment(res)
+        # Fallback if a mock/non-standard tokenizer never emitted any <|content_*|> tags
+        if not self._saw_any_content_tag and self.header_ids:
+            res.content += self._decode_all(self.header_ids)
+            self.header_ids.clear()
+        return res
+
+
+__all__ = [
+    "ParsedToolCall",
+    "StreamParseResult",
+    "normalize_tool_schemas",
+    "extract_tool_param_types",
+    "parse_arguments_to_dict",
+    "extract_message_text",
+    "normalize_template_messages",
+    "normalize_qwen4_reasoning_controls",
+    "parse_qwen4_tool_call",
+    "parse_inkling2_tool_call",
+    "QwenStreamParser",
+    "Inkling2StreamParser",
+]
