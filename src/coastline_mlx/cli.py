@@ -69,15 +69,15 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--kv-quant",
         type=str,
-        default="bf16",
-        choices=["bf16", "tq4"],
-        help="Qwen4 QSA KV cache quantization: bf16 (default) or tq4 (Block-H64 4-bit TurboQuant)",
+        default="auto",
+        choices=["auto", "bf16", "tq4"],
+        help="Qwen4 QSA KV cache quantization: auto (<=36G tq4, >36G bf16), bf16, or tq4 (Block-H64 4-bit TurboQuant)",
     )
     p.add_argument(
         "--dflash-dir",
         type=str,
         default=None,
-        help="Optional DFlash2 companion draft checkpoint dir/repo for Qwen4 (e.g. RadixArk/Qwen4-35B-A3B-Dflash2)",
+        help="Optional DFlash2 companion draft dir/repo for Qwen4 (auto-detected if bundled or cached locally)",
     )
     p.add_argument(
         "--no-dflash-q8",
@@ -500,6 +500,11 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                     extra = (
                         f" | Spec: {mtp_stats.mean_emitted_per_cycle:.2f} tok/cyc "
                         f"({mtp_stats.acceptance_rate * 100.0:.1f}% acc)"
+                    )
+                elif isinstance(mtp_stats, DFlashSpecStats):
+                    extra = (
+                        f" | DFlash2: {mtp_stats.mean_emitted_per_cycle:.2f} tok/cyc "
+                        f"({mtp_stats.acceptance_rate_pct:.1f}% acc)"
                     )
                 else:
                     extra = (

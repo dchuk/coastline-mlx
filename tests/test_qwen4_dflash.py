@@ -1137,3 +1137,43 @@ def test_speculative_long_prompt_sliding_window_and_stochastic_sanity() -> None:
         assert st_a["ring_seq_pos"] == st_a["cache_offset"]
         assert st_a["cache"].has_snapshot is False
         assert stats_a.generation_tokens == 14
+
+
+def test_qwen4_auto_kv_quant_and_dflash_discovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from coastline_mlx import hub
+    from coastline_mlx.qwen4 import model as q4_model
+
+    # 1. resolve_kv_quant auto-tiering (<= 36 GiB -> tq4, > 36 GiB -> bf16)
+    monkeypatch.setattr(q4_model, "get_host_memory_gib", lambda: 16.0)
+    assert q4_model.resolve_kv_quant("auto") == "tq4"
+    monkeypatch.setattr(q4_model, "get_host_memory_gib", lambda: 32.0)
+    assert q4_model.resolve_kv_quant("auto") == "tq4"
+    monkeypatch.setattr(q4_model, "get_host_memory_gib", lambda: 36.0)
+    assert q4_model.resolve_kv_quant("auto") == "tq4"
+    monkeypatch.setattr(q4_model, "get_host_memory_gib", lambda: 64.0)
+    assert q4_model.resolve_kv_quant("auto") == "bf16"
+    assert q4_model.resolve_kv_quant("tq4") == "tq4"
+    assert q4_model.resolve_kv_quant("bf16") == "bf16"
+
+    # 2. _find_qwen4_dflash_source: explicit override wins
+    assert hub._find_qwen4_dflash_source(tmp_path, override="/custom/dflash") == "/custom/dflash"
+
+    # 3. Bundled model_dir/dflash wins when config.json + *.safetensors exist
+    bundled = tmp_path / "dflash"
+    bundled.mkdir()
+    (bundled / "config.json").write_text("{}", encoding="utf-8")
+    (bundled / "model.safetensors").write_bytes(b"")
+    assert hub._find_qwen4_dflash_source(tmp_path, allow_download=False) == bundled.absolute()
+
+    # 4. Empty model_dir with HF local cache miss -> None in auto mode, repo ID in on mode
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    import huggingface_hub
+
+    def _raise_miss(*args: Any, **kwargs: Any) -> str:
+        assert kwargs.get("local_files_only") is True
+        raise FileNotFoundError("not cached")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _raise_miss)
+    assert hub._find_qwen4_dflash_source(empty_dir, allow_download=False) is None
+    assert hub._find_qwen4_dflash_source(empty_dir, allow_download=True) == hub.DEFAULT_QWEN4_DFLASH_ID

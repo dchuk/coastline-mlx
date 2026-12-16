@@ -20,6 +20,7 @@ from coastline_mlx.model import (
 )
 from coastline_mlx.mtp import CoastlineMTPDrafter, load_coastline_mtp
 from coastline_mlx.qwen4 import (
+    DFLASH_DEFAULT_REPO_ID,
     CoastlineQwen4DFlashDrafter,
     CoastlineQwen4Model,
     load_coastline_qwen4,
@@ -29,6 +30,7 @@ from coastline_mlx.qwen4 import (
 
 DEFAULT_MODEL_ID: str = "inductiveML/Coastline-Qwen3.8-27B-1.77bit"
 DEFAULT_QWEN4_MODEL_ID: str = "inductiveML/Coastline-Qwen4-35B-A3B-2.41bit"
+DEFAULT_QWEN4_DFLASH_ID: str = DFLASH_DEFAULT_REPO_ID
 DEFAULT_INKLING2_MODEL_ID: str = "inductiveML/Coastline-Inkling-2-Mini-1.69bit"
 DEFAULT_MTP_MODEL_ID: str = "mlx-community/Qwen3.8-27B-MTP-4bit"
 
@@ -102,6 +104,41 @@ def _find_inkling2_speculator_path(
     return cands[0] if cands else None
 
 
+def _find_qwen4_dflash_source(
+    model_dir: Path,
+    *,
+    override: Optional[str | Path] = None,
+    allow_download: bool = False,
+) -> Optional[str | Path]:
+    """Resolve Qwen4 DFlash2 source without surprise downloads in `auto` mode.
+
+    Order:
+      1. Explicit `--dflash-dir` override (local directory or HF repo ID).
+      2. Bundled `dflash/` subdir inside `model_dir` (if config.json + *.safetensors present).
+      3. Already-cached local Hugging Face snapshot of `DEFAULT_QWEN4_DFLASH_ID` (zero network).
+      4. If `allow_download=True` (`--speculative on`), return `DEFAULT_QWEN4_DFLASH_ID` to fetch.
+    """
+    if override is not None:
+        return override
+    bundled = model_dir / "dflash"
+    if bundled.is_dir() and (bundled / "config.json").is_file() and any(bundled.glob("*.safetensors")):
+        return bundled.absolute()
+    try:
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        cached = snapshot_download(
+            repo_id=DEFAULT_QWEN4_DFLASH_ID,
+            local_files_only=True,
+            allow_patterns=["*.safetensors", "*.json"],
+        )
+        p = Path(cached).absolute()
+        if p.is_dir() and (p / "config.json").is_file() and any(p.glob("*.safetensors")):
+            return p
+    except Exception:
+        pass
+    return DEFAULT_QWEN4_DFLASH_ID if allow_download else None
+
+
 def load_eos_token_ids(
     model_dir: Path,
     tokenizer: Any,
@@ -148,7 +185,7 @@ def load_model_and_tokenizer(
     repack_mode: str = "soa",
     use_dual_gemv: bool = True,
     engram_mode: str = "auto",
-    kv_quant: str = "bf16",
+    kv_quant: str = "auto",
     use_megakernel: bool = True,
     verbose: bool = True,
 ) -> Tuple[
@@ -191,8 +228,14 @@ def load_model_and_tokenizer(
             use_megakernel=use_megakernel,
             verbose=verbose,
         )
-        if spec_mode != "off" and dflash_dir is not None:
-            drafter = load_qwen4_dflash(dflash_dir, quantize_q8=dflash_q8, verbose=verbose)
+        if spec_mode != "off":
+            df_src = _find_qwen4_dflash_source(
+                model_dir,
+                override=dflash_dir,
+                allow_download=(spec_mode == "on"),
+            )
+            if df_src is not None:
+                drafter = load_qwen4_dflash(df_src, quantize_q8=dflash_q8, verbose=verbose)
     else:
         weights_path = resolve_weights_path(model_dir, safetensors_path)
         model, manifest = load_coastline_27b_mlx(
@@ -215,7 +258,7 @@ def load(
     model_path_or_id: str | Path,
     *,
     engram_mode: str = "auto",
-    kv_quant: str = "bf16",
+    kv_quant: str = "auto",
     use_mtp: bool = True,
     speculative: str = "auto",
     mtp_model: Optional[str | Path] = None,

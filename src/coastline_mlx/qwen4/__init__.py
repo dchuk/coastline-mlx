@@ -30,6 +30,7 @@ from coastline_mlx.qwen4.model import (
     get_host_memory_gib,
     load_coastline_qwen4,
     resolve_engram_mode,
+    resolve_kv_quant,
     resolve_qwen4_weight_paths,
 )
 from coastline_mlx.qwen4.session import (
@@ -65,6 +66,7 @@ __all__ = [
     "Qwen4Q4_0EngramTable",
     "get_host_memory_gib",
     "resolve_engram_mode",
+    "resolve_kv_quant",
     "resolve_qwen4_weight_paths",
     "load_coastline_qwen4",
     "TQ4KVCache",

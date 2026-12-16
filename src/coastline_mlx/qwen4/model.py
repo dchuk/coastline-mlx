@@ -2151,9 +2151,7 @@ class CoastlineQwen4Cache:
 
     def __init__(self, config: CoastlineQwen4Config, *, kv_quant: str = "bf16") -> None:
         self.config = config
-        qmode = str(kv_quant or "bf16").strip().lower()
-        if qmode not in ("bf16", "tq4"):
-            raise ValueError(f"Unsupported kv_quant={kv_quant!r}; expected 'bf16' or 'tq4'.")
+        qmode = resolve_kv_quant(kv_quant)
         self.kv_quant = qmode
         self.layer_caches: List[Any] = [
             ArraysCache(size=2)
@@ -2271,10 +2269,7 @@ class CoastlineQwen4Model(nn.Module):
         super().__init__()
         self.config = config
         self.engram_table = engram_table
-        qmode = str(kv_quant or "bf16").strip().lower()
-        if qmode not in ("bf16", "tq4"):
-            raise ValueError(f"Unsupported kv_quant={kv_quant!r}; expected 'bf16' or 'tq4'.")
-        self.kv_quant = qmode
+        self.kv_quant = resolve_kv_quant(kv_quant)
         self.embed_tokens: Optional[Qwen4QuantEmbedding] = None
         self.layers = [Qwen4DecoderLayer(config, i, engram_table=engram_table) for i in range(config.num_hidden_layers)]
         self.hyper_connection_mixer = Qwen4GatedResidual(config, use_combine=False)
@@ -2607,6 +2602,18 @@ def resolve_engram_mode(engram_mode: str = "auto") -> str:
     return "ssd_stream"
 
 
+def resolve_kv_quant(kv_quant: str = "auto") -> str:
+    """Resolve `auto` -> `tq4` (<=36 GiB unified RAM) or `bf16` (>36 GiB unified RAM)."""
+    mode = str(kv_quant or "auto").lower().strip()
+    if mode in ("bf16", "tq4"):
+        return mode
+    if mode != "auto":
+        raise ValueError(
+            f"Unsupported kv_quant={kv_quant!r}; expected 'auto', 'bf16', or 'tq4'"
+        )
+    return "tq4" if get_host_memory_gib() <= 36.0 else "bf16"
+
+
 def resolve_qwen4_weight_paths(
     model_dir: Path,
     safetensors_path: Optional[str | Path] = None,
@@ -2666,10 +2673,11 @@ def load_coastline_qwen4(
         cfg.num_hidden_layers = int(max_layers)
 
     eff_engram_mode = resolve_engram_mode(engram_mode)
+    eff_kv_quant = resolve_kv_quant(kv_quant)
     dec_path, eng_path = resolve_qwen4_weight_paths(mdir, safetensors_path=safetensors_path)
 
     engram_tbl = Qwen4Q4_0EngramTable(eng_path, mode=eff_engram_mode) if (load_engram and eng_path is not None and eng_path.exists()) else None
-    model = CoastlineQwen4Model(cfg, engram_table=engram_tbl, kv_quant=kv_quant)
+    model = CoastlineQwen4Model(cfg, engram_table=engram_tbl, kv_quant=eff_kv_quant)
 
     weights, metadata = mx.load(str(dec_path), return_metadata=True)
     manifest = json.loads(metadata["manifest_json"])
