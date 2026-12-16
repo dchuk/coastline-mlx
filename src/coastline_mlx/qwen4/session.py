@@ -47,6 +47,10 @@ def _clear_mlx_cache() -> None:
         mx.clear_cache()
 
 
+def _is_inkling2_cache(cache: Any) -> bool:
+    return hasattr(cache, "kv") and hasattr(cache, "k_conv") and hasattr(cache, "mlp_conv")
+
+
 def _get_cache_offset(cache: Any) -> int:
     if hasattr(cache, "offset"):
         return int(cache.offset)
@@ -66,17 +70,18 @@ def _is_attn_cache(layer_cache: Any) -> bool:
 
 
 def eval_qwen4_cache(cache: Any) -> None:
-    """Evaluate all lazy MLX arrays across all 4 Qwen4 cache components in one batch.
-
-    Covers:
-      1. Every layer cache's `.state` (GDN `ArraysCache`, `KVCache`, and `TQ4KVCache`).
-      2. Every `idx_caches[i]` entry (`pooled_keys`, `partial_keys`, and all `pending_chunks`).
-      3. `ple_cache` (`conv_state` AND `ngram_ctx_mx`).
-    """
+    """Evaluate all lazy MLX arrays across any Coastline cache (Qwen4, Loyal, or Inkling2)."""
     if cache is None:
         return
 
-    arrays: List[mx.array] = []
+    if _is_inkling2_cache(cache):
+        arrays: List[mx.array] = []
+        _collect_mx_arrays(cache.state, arrays)
+        if arrays:
+            mx.eval(*arrays)
+        return
+
+    arrays = []
     layer_caches = cache.layer_caches if hasattr(cache, "layer_caches") else cache
     for c in layer_caches:
         if hasattr(c, "state"):
@@ -132,10 +137,11 @@ class Qwen4CacheSnapshot:
     attn_offsets: Dict[int, int]
     idx_states: Dict[int, Tuple[int, Optional[mx.array], List[mx.array]]]
     ple_state: Dict[str, Any]
+    inkling_state: Optional[Dict[str, Any]] = None
 
     @property
     def approx_bytes(self) -> int:
-        """Approximate device/host bytes retained by recurrent GDN, QSA tail, and PLE states."""
+        """Approximate device/host bytes retained by recurrent GDN, QSA tail, PLE, or Inkling states."""
         total = 0
         for state_list in self.gdn_states.values():
             for arr in state_list:
@@ -150,14 +156,49 @@ class Qwen4CacheSnapshot:
         for val in self.ple_state.values():
             if isinstance(val, (mx.array, np.ndarray)):
                 total += int(val.nbytes)
+        if self.inkling_state is not None:
+            for key in ("k_conv", "v_conv", "attn_conv", "mlp_conv"):
+                for arr in self.inkling_state.get(key, ()):
+                    if isinstance(arr, mx.array):
+                        total += int(arr.nbytes)
+            for _off, _ptr, rk, rv in self.inkling_state.get("kv_meta", ()):
+                if isinstance(rk, mx.array):
+                    total += int(rk.nbytes)
+                if isinstance(rv, mx.array):
+                    total += int(rv.nbytes)
         return total
 
 
 def snapshot_qwen4_cache(cache: Any) -> Qwen4CacheSnapshot:
-    """Capture an O(1) zero-COW snapshot of `cache` after detaching all lazy graphs."""
+    """Capture an O(1) zero-COW snapshot of `cache` (Qwen4, Loyal, or Inkling2)."""
     eval_qwen4_cache(cache)
 
     offset = _get_cache_offset(cache)
+    if _is_inkling2_cache(cache):
+        # Global visits store ONLY integer offset (true zero-COW); local circular rings keep
+        # shallow MLX refs so wrap-around past window=1024 still rewinds bit-identically.
+        kv_meta: List[Tuple[int, int, Optional[mx.array], Optional[mx.array]]] = []
+        for kv in cache.kv:
+            if kv.is_ring:
+                kv_meta.append((int(kv.offset), int(kv.ring_ptr), kv.k, kv.v))
+            else:
+                kv_meta.append((int(kv.offset), int(kv.ring_ptr), None, None))
+        inkling_state = {
+            "kv_meta": kv_meta,
+            "k_conv": list(cache.k_conv),
+            "v_conv": list(cache.v_conv),
+            "attn_conv": list(cache.attn_conv),
+            "mlp_conv": list(cache.mlp_conv),
+        }
+        return Qwen4CacheSnapshot(
+            offset=offset,
+            gdn_states={},
+            attn_offsets={},
+            idx_states={},
+            ple_state={},
+            inkling_state=inkling_state,
+        )
+
     layer_caches = cache.layer_caches if hasattr(cache, "layer_caches") else cache
 
     gdn_states: Dict[int, List[Optional[mx.array]]] = {}
@@ -209,12 +250,38 @@ def snapshot_qwen4_cache(cache: Any) -> Qwen4CacheSnapshot:
 
 
 def rewind_qwen4_cache(cache: Any, snap: Qwen4CacheSnapshot) -> None:
-    """Rewind a live Qwen4 cache in-place back to `snap` in O(1) without reallocating KV buffers."""
+    """Rewind a live Coastline cache (Qwen4, Loyal, or Inkling2) in-place back to `snap` in O(1)."""
     cur_offset = _get_cache_offset(cache)
     if snap.offset < 0 or snap.offset > cur_offset:
         raise ValueError(
-            f"Cannot rewind Qwen4 cache from offset {cur_offset} to snapshot offset {snap.offset}"
+            f"Cannot rewind cache from offset {cur_offset} to snapshot offset {snap.offset}"
         )
+
+    if _is_inkling2_cache(cache):
+        if snap.inkling_state is None:
+            raise ValueError("Snapshot does not contain Inkling2 state")
+        kv_meta = snap.inkling_state["kv_meta"]
+        if len(kv_meta) != len(cache.kv):
+            raise ValueError(f"Inkling2 visit count mismatch: {len(kv_meta)} vs {len(cache.kv)}")
+        for i, (s_off, s_ptr, s_k, s_v) in enumerate(kv_meta):
+            kv = cache.kv[i]
+            if s_off < 0 or s_off > int(kv.offset):
+                raise ValueError(f"Cannot rewind Inkling2 visit {i} from {kv.offset} to {s_off}")
+            kv.offset = int(s_off)
+            kv.ring_ptr = int(s_ptr)
+            if kv.is_ring and s_k is not None and s_v is not None:
+                kv.k = s_k
+                kv.v = s_v
+        cache.k_conv = list(snap.inkling_state["k_conv"])
+        cache.v_conv = list(snap.inkling_state["v_conv"])
+        cache.attn_conv = list(snap.inkling_state["attn_conv"])
+        cache.mlp_conv = list(snap.inkling_state["mlp_conv"])
+        if hasattr(cache, "_rollback_snap"):
+            cache._rollback_snap = None
+        new_off = _get_cache_offset(cache)
+        if new_off != snap.offset:
+            raise RuntimeError(f"Inkling2 cache rewind offset mismatch: expected {snap.offset}, got {new_off}")
+        return
 
     layer_caches = cache.layer_caches if hasattr(cache, "layer_caches") else cache
     n_layers = len(layer_caches)
@@ -408,15 +475,22 @@ def _materialize_ring(ring: Optional[Any]) -> None:
 
 
 class HotSessionPool:
-    """Thread-safe LRU pool of live Qwen4 sessions with zero-COW checkpoints and cancel recovery."""
+    """Thread-safe LRU pool of live Coastline sessions with zero-COW checkpoints, SSD Warm Start, and cancel recovery."""
 
-    def __init__(self, max_slots: int = 2, max_checkpoints: int = 3) -> None:
+    def __init__(
+        self,
+        max_slots: int = 2,
+        max_checkpoints: int = 6,
+        *,
+        disk_cache: Optional[Any] = None,
+    ) -> None:
         if int(max_slots) < 1:
             raise ValueError(f"max_slots must be >= 1, got {max_slots}")
         if int(max_checkpoints) < 0:
             raise ValueError(f"max_checkpoints must be >= 0, got {max_checkpoints}")
         self.max_slots = int(max_slots)
         self.max_checkpoints = int(max_checkpoints)
+        self._disk_cache = disk_cache
 
         self._lock = threading.RLock()
         self._slots: List[HotSessionSlot] = []
@@ -425,8 +499,19 @@ class HotSessionPool:
 
         self._hits = 0
         self._rewinds = 0
+        self._disk_hits = 0
         self._misses = 0
         self._cancels_rewound = 0
+
+    def persist_prefix(self, tokens: Sequence[int], cache: Any) -> bool:
+        """Persist an evaluated prefix state asynchronously to SSD Warm Start cache (if enabled)."""
+        if self._disk_cache is None or cache is None:
+            return False
+        return bool(self._disk_cache.save_async(tokens, cache))
+
+    def flush_disk(self, timeout: float = 10.0) -> None:
+        if self._disk_cache is not None and hasattr(self._disk_cache, "flush"):
+            self._disk_cache.flush(timeout=timeout)
 
     def _touch_slot_locked(self, slot: HotSessionSlot) -> None:
         self._use_seq += 1
@@ -538,6 +623,58 @@ class HotSessionPool:
                                 best_slot = slot
                                 best_cp = cp
 
+            # 2b. Check SSD Warm Start cache if RAM missed OR disk holds a strictly longer prefix
+            # by at least 64 tokens (so SSD restore latency << recomputing those tokens).
+            best_ram_len = int(best_key[0]) if best_key is not None else 0
+            disk_cand: Optional[Tuple[int, str]] = None
+            if self._disk_cache is not None and prompt_len > 1:
+                min_disk_len = 1 if best_ram_len == 0 else (best_ram_len + 64)
+                disk_cand = self._disk_cache.find_longest_prefix(
+                    prompt_list, min_prefix_len=min_disk_len
+                )
+
+            if disk_cand is not None:
+                _disk_len, disk_key = disk_cand
+                restored = self._disk_cache.restore(disk_key, make_cache_fn)
+                if restored is not None:
+                    d_cache, d_tokens = restored
+                    d_len = len(d_tokens)
+                    if 0 < d_len < prompt_len and _get_cache_offset(d_cache) == d_len:
+                        ephemeral = False
+                        if len(self._slots) >= self.max_slots:
+                            if not self._evict_lru_locked():
+                                ephemeral = True
+                        ring = make_ring_fn() if make_ring_fn is not None else None
+                        if ring is not None and hasattr(ring, "advance_skipped_prefix"):
+                            ring.advance_skipped_prefix(d_len)
+                        pre_turn_snap = snapshot_qwen4_cache(d_cache)
+                        pre_turn_ring_snap = _snapshot_ring(ring)
+                        slot_id = self._next_slot_id
+                        self._next_slot_id += 1
+                        slot = HotSessionSlot(
+                            slot_id=slot_id,
+                            cache=d_cache,
+                            ring=ring,
+                            tokens=list(d_tokens),
+                            checkpoints=[],
+                            in_use=True,
+                            _ephemeral=ephemeral,
+                        )
+                        self._touch_slot_locked(slot)
+                        if not ephemeral:
+                            self._slots.append(slot)
+                        self._disk_hits += 1
+                        self._hits += 1
+                        return AcquiredSession(
+                            slot=slot,
+                            cache=d_cache,
+                            ring=ring,
+                            prefix_len=d_len,
+                            match_mode="disk_warm",
+                            pre_turn_snap=pre_turn_snap,
+                            pre_turn_ring_snap=pre_turn_ring_snap,
+                        )
+
             # Execute matched hot_live reuse
             if best_mode == "hot_live" and best_slot is not None:
                 slot = best_slot
@@ -635,6 +772,7 @@ class HotSessionPool:
         save_checkpoint: bool = True,
         post_prefill_snap: Optional[Qwen4CacheSnapshot] = None,
         post_prefill_ring_snap: Optional[Any] = None,
+        extra_checkpoints: Optional[Sequence[Tuple[Qwen4CacheSnapshot, Optional[Any]]]] = None,
     ) -> None:
         """Finalize an acquired session after generation completes or is cancelled."""
         with self._lock:
@@ -685,12 +823,26 @@ class HotSessionPool:
 
             slot.tokens = ingested_list
             if save_checkpoint:
+                if extra_checkpoints:
+                    for cp_snap, cp_ring in extra_checkpoints:
+                        if cp_snap is not None:
+                            self._record_checkpoint_locked(slot, cp_snap, cp_ring)
                 if pre_snap is not None:
                     self._record_checkpoint_locked(slot, pre_snap, pre_ring_snap)
                 if post_prefill_snap is not None:
                     self._record_checkpoint_locked(
                         slot, post_prefill_snap, post_prefill_ring_snap
                     )
+            if self._disk_cache is not None and acquired.cache is not None:
+                self._disk_cache.save_async(slot.tokens, acquired.cache)
+                if extra_checkpoints:
+                    for cp_snap, _cp_ring in extra_checkpoints:
+                        if cp_snap is not None and 0 < int(cp_snap.offset) < len(slot.tokens):
+                            self._disk_cache.save_async(
+                                slot.tokens[: int(cp_snap.offset)],
+                                acquired.cache,
+                                snapshot=cp_snap,
+                            )
             slot.in_use = False
             self._touch_slot_locked(slot)
 
@@ -703,14 +855,15 @@ class HotSessionPool:
             if reset_stats:
                 self._hits = 0
                 self._rewinds = 0
+                self._disk_hits = 0
                 self._misses = 0
                 self._cancels_rewound = 0
             _clear_mlx_cache()
 
     def stats(self) -> Dict[str, Any]:
-        """Return live pool telemetry and hit/rewind/miss/cancel counters."""
+        """Return live pool telemetry and hit/rewind/disk/miss/cancel counters."""
         with self._lock:
-            return {
+            out: Dict[str, Any] = {
                 "hits": self._hits,
                 "rewinds": self._rewinds,
                 "misses": self._misses,
@@ -719,6 +872,10 @@ class HotSessionPool:
                 "max_slots": self.max_slots,
                 "cached_tokens_total": sum(len(s.tokens) for s in self._slots),
             }
+            if self._disk_cache is not None:
+                out["disk_hits"] = self._disk_hits
+                out["disk"] = self._disk_cache.stats()
+            return out
 
 
 # ==============================================================================

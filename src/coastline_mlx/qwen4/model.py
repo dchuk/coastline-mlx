@@ -1194,10 +1194,14 @@ class Qwen4GatedDeltaNet(nn.Module):
             if state is None:
                 state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
             if want_snap:
-                out, new_state, ssm_snaps = fused_gated_delta_with_snapshots(q_in, k_in, v, g, beta, state)
+                # Zero-copy GDN rollback: run standard `gated_delta_kernel` (0 snapshot bytes written!)
+                # and store tiny `(q_in, k_in, v, g, beta)` + `pre_ssm` ref (~15 KB vs 14 MB/layer).
+                # Full acceptance pays zero rollback work; partial rejection replays only `keep` steps lazily.
+                out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
                 snap_out["conv_history"] = conv_input
                 snap_out["pre_ssm"] = state
-                snap_out["ssm_snaps"] = ssm_snaps
+                snap_out["replay_args"] = (q_in, k_in, v, g, beta)
+                snap_out["ssm_snaps"] = None
             else:
                 out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
         else:
@@ -1220,10 +1224,11 @@ class Qwen4GatedDeltaNet(nn.Module):
             if state is None:
                 state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
             if want_snap and L >= 2:
-                out, new_state, ssm_snaps = fused_gated_delta_with_snapshots(q_in, k_in, v, g, beta, state)
+                out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
                 snap_out["conv_history"] = conv_input
                 snap_out["pre_ssm"] = state
-                snap_out["ssm_snaps"] = ssm_snaps
+                snap_out["replay_args"] = (q_in, k_in, v, g, beta)
+                snap_out["ssm_snaps"] = None
             else:
                 if want_snap:
                     snap_out["conv_history"] = conv_input
@@ -2213,12 +2218,26 @@ class CoastlineQwen4Cache:
                         if keep == 0:
                             c[1] = snap["pre_ssm"]
                         else:
-                            ssm_snaps = snap.get("ssm_snaps")
-                            if ssm_snaps is None:
-                                raise RuntimeError(
-                                    f"Missing GDN ssm_snaps for layer {i} at keep={keep}, verify_len={verify_len}."
+                            replay_args = snap.get("replay_args")
+                            if replay_args is not None:
+                                q_r, k_r, v_r, g_r, b_r = replay_args
+                                _, rewound = gated_delta_kernel(
+                                    q_r[:, :keep],
+                                    k_r[:, :keep],
+                                    v_r[:, :keep],
+                                    g_r[:, :keep],
+                                    b_r[:, :keep],
+                                    snap["pre_ssm"],
+                                    mask=None,
                                 )
-                            c[1] = mx.contiguous(ssm_snaps[keep - 1])
+                                c[1] = rewound
+                            else:
+                                ssm_snaps = snap.get("ssm_snaps")
+                                if ssm_snaps is None:
+                                    raise RuntimeError(
+                                        f"Missing GDN ssm_snaps/replay_args for layer {i} at keep={keep}, verify_len={verify_len}."
+                                    )
+                                c[1] = mx.contiguous(ssm_snaps[keep - 1])
 
                 for i, d in self.idx_caches.items():
                     isnap = self._verify_idx_snaps.get(i)

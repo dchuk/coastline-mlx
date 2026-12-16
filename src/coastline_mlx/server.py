@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 import uuid
@@ -20,6 +21,7 @@ from pydantic import BaseModel, Field
 from coastline_mlx.inkling2 import (
     CoastlineInkling2Drafter,
     CoastlineInkling2Model,
+    Inkling2DraftCacheHandle,
     Inkling2SpecStats,
     speculative_stream_generate_inkling2,
     stream_generate_inkling2,
@@ -41,6 +43,7 @@ from coastline_mlx.qwen4 import (
     speculative_stream_generate_qwen4_dflash,
     warmup_qwen4_engine,
 )
+from coastline_mlx.rad1 import CrossRequestSessionIndex
 from coastline_mlx.tool_parsing import (
     Inkling2StreamParser,
     ParsedToolCall,
@@ -51,6 +54,7 @@ from coastline_mlx.tool_parsing import (
     normalize_template_messages,
     normalize_tool_schemas,
 )
+from coastline_mlx.warm_cache import WarmDiskCache, compute_model_fingerprint
 
 
 def _normalize_reasoning_effort(
@@ -189,6 +193,21 @@ class CompletionRequest(BaseModel):
     reasoning_effort: Optional[str] = None
 
 
+class PrefillRequest(BaseModel):
+    """Zero-Wait prefill-only request that warms HotSessionPool & SSD Warm Start without decoding."""
+
+    model: Optional[str] = None
+    messages: Optional[List[ChatMessage]] = None
+    prompt: Optional[Union[str, List[str]]] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Union[str, Dict[str, Any]]] = None
+    enable_thinking: Optional[bool] = None
+    reasoning_effort: Optional[str] = None
+    preserve_thinking: Optional[bool] = None
+    chat_template_kwargs: Optional[Dict[str, Any]] = None
+    complete: bool = True
+
+
 # ==============================================================================
 # Single-GPU Lock-Guarded Generation Engine
 # ==============================================================================
@@ -267,6 +286,18 @@ def _extract_message_text(content: Union[str, List[Dict[str, Any]], None]) -> st
 class CoastlineEngine:
     """Thread-safe single-GPU inference engine powering the OpenAI HTTP/SSE server."""
 
+    # Safe class-level defaults for lightweight test subclasses that bypass `__init__`.
+    is_inkling2: bool = False
+    is_qwen4: bool = False
+    is_loyal: bool = False
+    is_qwen38: bool = False
+    is_dflash: bool = False
+    is_dspark: bool = False
+    enable_rad1: bool = True
+    _session_index: Optional[CrossRequestSessionIndex] = None
+    _disk_cache: Optional[WarmDiskCache] = None
+    _session_pool: Optional[HotSessionPool] = None
+
     def __init__(
         self,
         model: Any,
@@ -285,6 +316,10 @@ class CoastlineEngine:
         default_max_tokens: int = 512,
         session_cache: bool = True,
         session_max_slots: int = 2,
+        session_max_checkpoints: int = 6,
+        disk_cache_dir: Optional[str] = None,
+        max_disk_gb: float = 4.0,
+        enable_rad1: bool = True,
     ) -> None:
         self.model = model
         self.drafter = drafter
@@ -292,7 +327,10 @@ class CoastlineEngine:
         self.is_inkling2 = isinstance(model, CoastlineInkling2Model)
         self.is_qwen4 = isinstance(model, CoastlineQwen4Model)
         self.is_loyal = isinstance(model, LoyalQwen38Model)
+        self.is_qwen38 = isinstance(model, CoastlineQwen38Model)
         self.is_dflash = isinstance(drafter, CoastlineQwen4DFlashDrafter)
+        self.is_dspark = isinstance(drafter, CoastlineInkling2Drafter)
+        self.enable_rad1 = bool(enable_rad1)
         self.tokenizer = tokenizer
         self.eos_token_ids = set(eos_token_ids)
         self.model_id = str(model_id)
@@ -322,20 +360,83 @@ class CoastlineEngine:
 
         self._gpu_lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
+        self._session_index: Optional[CrossRequestSessionIndex] = (
+            CrossRequestSessionIndex() if self.enable_rad1 else None
+        )
+        supports_session = self.is_inkling2 or self.is_qwen4 or self.is_loyal or self.is_qwen38
+        self._disk_cache: Optional[WarmDiskCache] = None
+        if session_cache and supports_session and disk_cache_dir:
+            fp = compute_model_fingerprint(self.model, model_id=self.model_id)
+            self._disk_cache = WarmDiskCache(
+                disk_cache_dir,
+                fingerprint=fp,
+                max_disk_bytes=int(max(0.1, float(max_disk_gb)) * (1024**3)),
+            )
         self._session_pool: Optional[HotSessionPool] = (
-            HotSessionPool(max_slots=max(1, int(session_max_slots)), max_checkpoints=3)
-            if (session_cache and (self.is_qwen4 or self.is_loyal))
+            HotSessionPool(
+                max_slots=max(1, int(session_max_slots)),
+                max_checkpoints=max(2, int(session_max_checkpoints)),
+                disk_cache=self._disk_cache,
+            )
+            if (session_cache and supports_session)
             else None
         )
 
+    def _make_session_ring_fn(self):
+        if isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
+            return lambda: self.drafter.make_ring()
+        if isinstance(self.drafter, CoastlineInkling2Drafter):
+            return lambda: Inkling2DraftCacheHandle(self.drafter.make_cache())
+        if isinstance(self.drafter, CoastlineMTPDrafter):
+            return lambda: MTPStateHandle(self.drafter)
+        return None
+
     def warmup(self, *, prefill_len: int = 512, decode_steps: int = 2) -> Dict[str, float]:
         """Pre-warm Metal shaders on the owning worker thread before accepting requests."""
+        if self.is_inkling2:
+            def _run_inkling_warmup() -> Dict[str, float]:
+                t0 = time.perf_counter()
+                w_ids = [10 + (i % 128) for i in range(16)]
+                for _ in stream_generate_inkling2(
+                    self.model,
+                    w_ids,
+                    max_tokens=max(2, int(decode_steps)),
+                    temp=0.0,
+                ):
+                    pass
+                t1 = time.perf_counter()
+                if isinstance(self.drafter, CoastlineInkling2Drafter):
+                    for _ in speculative_stream_generate_inkling2(
+                        self.model,
+                        self.drafter,
+                        w_ids,
+                        max_tokens=6,
+                        k_draft=min(max(int(self.mtp_steps), 1), 6),
+                        temp=0.0,
+                        adaptive_gate=False,
+                        enable_rad1=False,
+                    ):
+                        pass
+                mx.synchronize()
+                mx.clear_cache()
+                if hasattr(mx, "reset_peak_memory"):
+                    mx.reset_peak_memory()
+                t2 = time.perf_counter()
+                return {
+                    "prefill_ms": (t1 - t0) * 1000.0,
+                    "decode_ms": (t2 - t1) * 1000.0,
+                    "dflash_ms": 0.0,
+                    "total_ms": (t2 - t0) * 1000.0,
+                }
+
+            return self._executor.submit(_run_inkling_warmup).result()
+
         if self.is_loyal:
             def _run_loyal_warmup() -> Dict[str, float]:
                 t0 = time.perf_counter()
-                # Compile all 3 prefill buckets (L=16 MMA_64x16, L=32 MMA_64x32, L=80 dequant+matmul)
-                # so Turn 1 AND HotSessionPool Turn 2 suffixes have zero Metal JIT stalls.
-                for w_len in (16, 32, 80):
+                # Compile all 4 prefill/verify buckets (L=8 MMA_64x8, L=16 MMA_64x16, L=32 MMA_64x32,
+                # L=80 dequant+matmul) so Turn 1, Turn 2 suffixes, and K=7 RAD-1 verify have 0 JIT stalls.
+                for w_len in (8, 16, 32, 80):
                     wc = self.model.make_cache()
                     h_w = self.model.forward_hidden(mx.arange(1, 1 + w_len, dtype=mx.int32)[None, :], cache=wc)
                     mx.eval(h_w)
@@ -354,6 +455,7 @@ class CoastlineEngine:
                         temp=0.0,
                         shortlist_size=self.mtp_shortlist,
                         dynamic_mode=self.mtp_dynamic,
+                        enable_rad1=False,
                     ):
                         pass
                 mx.synchronize()
@@ -457,6 +559,261 @@ class CoastlineEngine:
             return [0]
         return [int(x) for x in ids]
 
+    def compute_checkpoint_offsets(
+        self,
+        prompt_ids: Sequence[int],
+        *,
+        messages: Optional[Sequence[ChatMessage]] = None,
+        tools: Optional[Sequence[Mapping[str, Any]]] = None,
+        tool_choice: Optional[Union[str, Mapping[str, Any]]] = None,
+        enable_thinking: Optional[bool] = None,
+        reasoning_effort: Optional[str] = None,
+        preserve_thinking: Optional[bool] = None,
+        chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+        periodic_interval: int = 512,
+    ) -> List[int]:
+        """Compute high-value Warm Start prefix checkpoint offsets for `prompt_ids`.
+
+        Detects the exact system+tools prefix boundary (via a sentinel user probe so new
+        chats sharing the same system prompt & tool schemas hit instant Warm Start on RAM
+        or SSD) plus periodic checkpoints on long prompts.
+        """
+        total = len(prompt_ids)
+        if total < 80:
+            return []
+        max_cp = total - 16
+        cps: Set[int] = set()
+
+        # 1. Exact system + tools prefix boundary via sentinel probe LCP
+        if messages:
+            sys_prefix: List[ChatMessage] = []
+            for m in messages:
+                if str(m.role).strip().lower() in ("system", "developer"):
+                    sys_prefix.append(m)
+                else:
+                    break
+            has_tools = bool(tools) and not (
+                isinstance(tool_choice, str) and tool_choice.strip().lower() == "none"
+            )
+            if (sys_prefix and len(sys_prefix) < len(messages)) or has_tools:
+                try:
+                    probe_msgs = list(sys_prefix) + [
+                        ChatMessage(role="user", content="__COASTLINE_WARM_CP_SENTINEL__")
+                    ]
+                    probe_text = self.format_chat_prompt(
+                        probe_msgs,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        enable_thinking=enable_thinking,
+                        reasoning_effort=reasoning_effort,
+                        preserve_thinking=preserve_thinking,
+                        chat_template_kwargs=chat_template_kwargs,
+                    )
+                    probe_ids = self.encode_prompt(probe_text)
+                    lcp = 0
+                    lim = min(len(prompt_ids), len(probe_ids))
+                    while lcp < lim and int(prompt_ids[lcp]) == int(probe_ids[lcp]):
+                        lcp += 1
+                    if 64 <= lcp <= max_cp:
+                        cps.add(lcp)
+                except Exception:
+                    pass
+
+        # 2. Periodic checkpoints for long prompts (spaced >=256 tokens from system boundary)
+        interval = max(256, int(periodic_interval))
+        off = interval
+        added_periodic = 0
+        while off <= max_cp and added_periodic < 4:
+            if all(abs(off - existing) >= 256 for existing in cps):
+                cps.add(off)
+                added_periodic += 1
+            off += interval
+
+        return sorted(cps)
+
+    def _prefill_sync(
+        self,
+        prompt_ids: List[int],
+        *,
+        complete: bool = True,
+        checkpoint_offsets: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        """Zero-Wait prefill-only pass that warms HotSessionPool + SSD Warm Start without decoding."""
+        total_len = len(prompt_ids)
+        if self._session_pool is None:
+            return {
+                "status": "noop",
+                "prompt_tokens": total_len,
+                "cached_tokens": 0,
+                "prefilled_tokens": 0,
+                "total_cached_tokens": 0,
+                "prefill_ms": 0.0,
+                "match_mode": "disabled",
+            }
+
+        target_len = max(total_len - 1, 0) if complete else total_len
+        if target_len <= 0:
+            return {
+                "status": "ok",
+                "prompt_tokens": total_len,
+                "cached_tokens": 0,
+                "prefilled_tokens": 0,
+                "total_cached_tokens": 0,
+                "prefill_ms": 0.0,
+                "match_mode": "noop",
+            }
+
+        target_ids = [int(t) for t in prompt_ids[:target_len]]
+        # Sentinel `-1` ensures `acquire()` allows exact matches up to `len == target_len`.
+        probe_ids = target_ids + [-1]
+        acquired = self._session_pool.acquire(
+            probe_ids,
+            make_cache_fn=self.model.make_cache,
+            make_ring_fn=self._make_session_ring_fn(),
+        )
+        t0 = time.perf_counter()
+        prefix_len = int(acquired.prefix_len)
+        had_error = False
+        extra_checkpoints: List[Tuple[Any, Optional[Any]]] = []
+
+        try:
+            if prefix_len < target_len:
+                from coastline_mlx.qwen4.session import eval_qwen4_cache, snapshot_qwen4_cache
+
+                cp_set = {
+                    int(off)
+                    for off in (checkpoint_offsets or ())
+                    if prefix_len < int(off) < target_len
+                }
+                cp_sorted = sorted(cp_set)
+
+                if self.is_loyal:
+                    try:
+                        mem_gib = float(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
+                    except Exception:
+                        mem_gib = 16.0
+                    chunk_step = 1024 if mem_gib >= 20.0 else 512
+                else:
+                    chunk_step = 512
+
+                arr = mx.array(target_ids, dtype=mx.int32)
+                pos = prefix_len
+                prev_last_hidden: Optional[mx.array] = (
+                    acquired.ring.last_hidden
+                    if (
+                        prefix_len > 0
+                        and isinstance(acquired.ring, MTPStateHandle)
+                        and acquired.ring.last_hidden is not None
+                    )
+                    else None
+                )
+
+                while pos < target_len:
+                    end = min(pos + chunk_step, target_len)
+                    for cp_off in cp_sorted:
+                        if pos < cp_off < end:
+                            end = cp_off
+                            break
+                    chunk = arr[pos:end]
+                    if self.is_inkling2:
+                        if isinstance(self.drafter, CoastlineInkling2Drafter) and isinstance(
+                            acquired.ring, Inkling2DraftCacheHandle
+                        ):
+                            h_c, taps = self.model.forward_hidden(
+                                chunk[None, :], cache=acquired.cache, collect_taps=True
+                            )
+                            last_tap = self.drafter.ingest_context_taps(taps, acquired.ring.layers)
+                            acquired.ring.last_tap = last_tap
+                            mx.eval(h_c, last_tap)
+                        else:
+                            h_c, _ = self.model.forward_hidden(chunk[None, :], cache=acquired.cache)
+                            mx.eval(h_c)
+                    elif self.is_qwen4:
+                        if isinstance(self.drafter, CoastlineQwen4DFlashDrafter) and acquired.ring is not None:
+                            h_c, taps = self.model.forward_hidden(
+                                chunk[None, :],
+                                cache=acquired.cache,
+                                tap_layers=self.drafter.config.target_layer_ids,
+                                tap_mode=self.drafter.tap_mode,
+                            )
+                            self.drafter.append_context_hidden(taps, acquired.ring)
+                            mx.eval(h_c)
+                        else:
+                            h_c = self.model.forward_hidden(chunk[None, :], cache=acquired.cache)
+                            mx.eval(h_c)
+                    else:
+                        h_c = self.model.forward_hidden(chunk[None, :], cache=acquired.cache)
+                        if isinstance(self.drafter, CoastlineMTPDrafter) and isinstance(
+                            acquired.ring, MTPStateHandle
+                        ):
+                            step_len = end - pos
+                            if prev_last_hidden is not None:
+                                h_for_mtp = mx.concatenate([prev_last_hidden, h_c[:, :-1, :]], axis=1)
+                                emb_for_mtp = self.model.embed_tokens(chunk[None, :])
+                                _ = self.drafter.step_hidden(emb_for_mtp, h_for_mtp, acquired.ring.mtp_cache)
+                            elif step_len > 1:
+                                h_for_mtp = h_c[:, :-1, :]
+                                emb_for_mtp = self.model.embed_tokens(chunk[1:][None, :])
+                                _ = self.drafter.step_hidden(emb_for_mtp, h_for_mtp, acquired.ring.mtp_cache)
+                            prev_last_hidden = h_c[:, -1:, :]
+                            acquired.ring.last_hidden = prev_last_hidden
+                        mx.eval(h_c)
+
+                    eval_qwen4_cache(acquired.cache)
+                    if end in cp_set:
+                        cp_snap = snapshot_qwen4_cache(acquired.cache)
+                        cp_ring = (
+                            acquired.ring.snapshot()
+                            if (acquired.ring is not None and hasattr(acquired.ring, "snapshot"))
+                            else None
+                        )
+                        extra_checkpoints.append((cp_snap, cp_ring))
+                    pos = end
+                mx.synchronize()
+        except Exception:
+            had_error = True
+            raise
+        finally:
+            self._session_pool.commit(
+                acquired,
+                target_ids,
+                cancelled=had_error,
+                extra_checkpoints=extra_checkpoints,
+            )
+            if not had_error and self._session_index is not None:
+                self._session_index.ingest(target_ids)
+            mx.clear_cache()
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "status": "ok",
+            "prompt_tokens": total_len,
+            "cached_tokens": prefix_len,
+            "prefilled_tokens": max(target_len - prefix_len, 0),
+            "total_cached_tokens": target_len,
+            "prefill_ms": round(elapsed_ms, 2),
+            "match_mode": acquired.match_mode,
+        }
+
+    async def prefill_prefix(
+        self,
+        prompt_ids: List[int],
+        *,
+        complete: bool = True,
+        checkpoint_offsets: Optional[Sequence[int]] = None,
+    ) -> Dict[str, Any]:
+        """Run a Zero-Wait prefill-only request under the single-GPU lock."""
+        loop = asyncio.get_running_loop()
+        async with self._gpu_lock:
+            return await loop.run_in_executor(
+                self._executor,
+                lambda: self._prefill_sync(
+                    prompt_ids,
+                    complete=complete,
+                    checkpoint_offsets=checkpoint_offsets,
+                ),
+            )
+
     def _generate_sync(
         self,
         prompt_ids: List[int],
@@ -473,6 +830,7 @@ class CoastlineEngine:
         starts_in_thinking: bool = False,
         parse_tools: bool = False,
         param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+        checkpoint_offsets: Optional[Sequence[int]] = None,
     ) -> Generator[GenerationDelta, None, None]:
         if seed is not None:
             mx.random.seed(int(seed))
@@ -480,17 +838,11 @@ class CoastlineEngine:
         prompt_len = len(prompt_ids)
         acquired = None
         state_out: Optional[Dict[str, Any]] = None
-        if self._session_pool is not None and (self.is_qwen4 or self.is_loyal):
-            if isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
-                make_ring = lambda: self.drafter.make_ring()
-            elif isinstance(self.drafter, CoastlineMTPDrafter):
-                make_ring = lambda: MTPStateHandle(self.drafter)
-            else:
-                make_ring = None
+        if self._session_pool is not None:
             acquired = self._session_pool.acquire(
                 prompt_ids,
                 make_cache_fn=self.model.make_cache,
-                make_ring_fn=make_ring,
+                make_ring_fn=self._make_session_ring_fn(),
             )
             state_out = {}
         cached_tokens = int(acquired.prefix_len) if acquired is not None else 0
@@ -510,6 +862,17 @@ class CoastlineEngine:
                     top_k=top_k,
                     eos_token_ids=self.eos_token_ids,
                     adaptive_gate=(self.speculative_mode == "auto"),
+                    enable_rad1=self.enable_rad1,
+                    session_index=self._session_index,
+                    cache=acquired.cache if acquired is not None else None,
+                    draft_handle=(
+                        acquired.ring
+                        if (acquired is not None and isinstance(acquired.ring, Inkling2DraftCacheHandle))
+                        else None
+                    ),
+                    prefix_len=acquired.prefix_len if acquired is not None else 0,
+                    cache_state_out=state_out,
+                    checkpoint_offsets=checkpoint_offsets,
                     stats_out=istats,
                 )
             else:
@@ -521,6 +884,10 @@ class CoastlineEngine:
                     top_p=top_p,
                     top_k=top_k,
                     eos_token_ids=self.eos_token_ids,
+                    cache=acquired.cache if acquired is not None else None,
+                    prefix_len=acquired.prefix_len if acquired is not None else 0,
+                    cache_state_out=state_out,
+                    checkpoint_offsets=checkpoint_offsets,
                 )
         elif isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
             dstats = DFlashSpecStats()
@@ -534,9 +901,12 @@ class CoastlineEngine:
                 top_k=top_k,
                 eos_token_ids=self.eos_token_ids,
                 adaptive_l1=(self.speculative_mode == "auto"),
+                enable_rad1=self.enable_rad1,
+                session_index=self._session_index,
                 cache=acquired.cache if acquired is not None else None,
                 ring=acquired.ring if acquired is not None else None,
                 prefix_len=acquired.prefix_len if acquired is not None else 0,
+                checkpoint_offsets=checkpoint_offsets,
                 cache_state_out=state_out,
                 stats_out=dstats,
             )
@@ -558,9 +928,12 @@ class CoastlineEngine:
                 conf_threshold=self.mtp_conf_thresh,
                 k_min=self.mtp_k_min,
                 k_max=self.mtp_k_max,
+                enable_rad1=self.enable_rad1,
+                session_index=self._session_index,
                 cache=acquired.cache if acquired is not None else None,
                 mtp_state=acquired.ring if (acquired is not None and isinstance(acquired.ring, MTPStateHandle)) else None,
                 prefix_len=acquired.prefix_len if acquired is not None else 0,
+                checkpoint_offsets=checkpoint_offsets,
                 cache_state_out=state_out,
                 stats_out=stats,
             )
@@ -576,6 +949,7 @@ class CoastlineEngine:
                 eos_token_ids=self.eos_token_ids,
                 cache=acquired.cache if acquired is not None else None,
                 prefix_len=acquired.prefix_len if acquired is not None else 0,
+                checkpoint_offsets=checkpoint_offsets,
                 cache_state_out=state_out,
             )
 
@@ -742,17 +1116,20 @@ class CoastlineEngine:
                     step_iter.close()
                 except Exception:
                     pass
+            was_cancelled = bool(had_error or (cancel_event is not None and cancel_event.is_set()))
+            ingested_gen = (state_out or {}).get("ingested_gen_tokens", ())
+            full_ingested = list(prompt_ids) + [int(t) for t in ingested_gen]
             if self._session_pool is not None and acquired is not None:
-                was_cancelled = bool(had_error or (cancel_event is not None and cancel_event.is_set()))
-                ingested_gen = (state_out or {}).get("ingested_gen_tokens", ())
-                full_ingested = list(prompt_ids) + [int(t) for t in ingested_gen]
                 self._session_pool.commit(
                     acquired,
                     full_ingested,
                     cancelled=was_cancelled,
                     post_prefill_snap=(state_out or {}).get("post_prefill_snap"),
                     post_prefill_ring_snap=(state_out or {}).get("post_prefill_ring_snap"),
+                    extra_checkpoints=(state_out or {}).get("extra_checkpoints"),
                 )
+            if self._session_index is not None and not was_cancelled:
+                self._session_index.ingest(list(prompt_ids) + generated_ids)
             mx.clear_cache()
 
     async def generate_complete(
@@ -766,6 +1143,7 @@ class CoastlineEngine:
         stop_strings: List[str],
         seed: Optional[int],
         presence_penalty: float = 0.0,
+        checkpoint_offsets: Optional[Sequence[int]] = None,
     ) -> Tuple[str, str, int, int, float]:
         """Run a full non-streaming generation under the single-GPU lock."""
         def _run() -> Tuple[str, str, int, int, float]:
@@ -783,6 +1161,7 @@ class CoastlineEngine:
                 presence_penalty=presence_penalty,
                 stop_strings=stop_strings,
                 seed=seed,
+                checkpoint_offsets=checkpoint_offsets,
             ):
                 if d.text:
                     chunks.append(d.text)
@@ -811,6 +1190,7 @@ class CoastlineEngine:
         starts_in_thinking: bool = False,
         parse_tools: bool = False,
         param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+        checkpoint_offsets: Optional[Sequence[int]] = None,
     ) -> ChatCompletionResult:
         """Run a full non-streaming structured chat generation (content + reasoning + tool_calls)."""
 
@@ -836,6 +1216,7 @@ class CoastlineEngine:
                 starts_in_thinking=starts_in_thinking,
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
+                checkpoint_offsets=checkpoint_offsets,
             ):
                 if d.text:
                     chunks.append(d.text)
@@ -879,6 +1260,7 @@ class CoastlineEngine:
         starts_in_thinking: bool = False,
         parse_tools: bool = False,
         param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+        checkpoint_offsets: Optional[Sequence[int]] = None,
     ) -> AsyncGenerator[GenerationDelta, None]:
         """Stream generation deltas under the single-GPU lock without blocking the event loop."""
         loop = asyncio.get_running_loop()
@@ -902,6 +1284,7 @@ class CoastlineEngine:
                         starts_in_thinking=starts_in_thinking,
                         parse_tools=parse_tools,
                         param_types_by_tool=param_types_by_tool,
+                        checkpoint_offsets=checkpoint_offsets,
                     ):
                         loop.call_soon_threadsafe(queue.put_nowait, delta)
                 except BaseException as exc:  # pragma: no cover - propagated to caller
@@ -950,6 +1333,8 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             "model": engine.model_id,
             "mtp_enabled": engine.drafter is not None,
             "dflash_enabled": engine.is_dflash,
+            "dspark_enabled": engine.is_dspark,
+            "rad1_enabled": engine.enable_rad1,
             "kv_quant": getattr(engine.model, "kv_quant", "bf16"),
             "active_memory_gb": round(_get_active_memory_gb(), 3),
             "peak_memory_gb": round(_get_peak_memory_gb(), 3),
@@ -972,6 +1357,48 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             ],
         }
 
+    @app.post("/v1/prefill")
+    async def prefill_endpoint(req: PrefillRequest):
+        """Zero-Wait prefill endpoint: warms HotSessionPool + SSD cache before client submits."""
+        if req.messages:
+            tools_disabled = isinstance(req.tool_choice, str) and req.tool_choice.strip().lower() == "none"
+            eff_tools = None if tools_disabled else normalize_tool_schemas(req.tools)
+            prompt_text = engine.format_chat_prompt(
+                req.messages,
+                tools=eff_tools,
+                tool_choice=req.tool_choice,
+                enable_thinking=req.enable_thinking,
+                reasoning_effort=req.reasoning_effort,
+                preserve_thinking=req.preserve_thinking,
+                chat_template_kwargs=req.chat_template_kwargs,
+            )
+            prompt_ids = engine.encode_prompt(prompt_text)
+            checkpoint_offsets = engine.compute_checkpoint_offsets(
+                prompt_ids,
+                messages=req.messages,
+                tools=eff_tools,
+                tool_choice=req.tool_choice,
+                enable_thinking=req.enable_thinking,
+                reasoning_effort=req.reasoning_effort,
+                preserve_thinking=req.preserve_thinking,
+                chat_template_kwargs=req.chat_template_kwargs,
+            )
+        elif req.prompt is not None:
+            prompt_text = req.prompt[0] if isinstance(req.prompt, list) else req.prompt
+            if not prompt_text:
+                raise HTTPException(status_code=400, detail="prompt must be non-empty")
+            prompt_ids = engine.encode_prompt(prompt_text)
+            checkpoint_offsets = engine.compute_checkpoint_offsets(prompt_ids)
+        else:
+            raise HTTPException(status_code=400, detail="Either messages or prompt must be provided")
+
+        res = await engine.prefill_prefix(
+            prompt_ids,
+            complete=bool(req.complete),
+            checkpoint_offsets=checkpoint_offsets,
+        )
+        return JSONResponse(content=res)
+
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest):
         if not req.messages:
@@ -993,6 +1420,16 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
         )
         starts_in_thinking = prompt_text.rstrip(" \t\r\n").endswith("<think>")
         prompt_ids = engine.encode_prompt(prompt_text)
+        checkpoint_offsets = engine.compute_checkpoint_offsets(
+            prompt_ids,
+            messages=req.messages,
+            tools=eff_tools,
+            tool_choice=req.tool_choice,
+            enable_thinking=req.enable_thinking,
+            reasoning_effort=req.reasoning_effort,
+            preserve_thinking=req.preserve_thinking,
+            chat_template_kwargs=req.chat_template_kwargs,
+        )
         max_tokens = (
             req.max_completion_tokens
             if req.max_completion_tokens is not None
@@ -1016,6 +1453,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 starts_in_thinking=starts_in_thinking,
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
+                checkpoint_offsets=checkpoint_offsets,
             )
             msg_out: Dict[str, Any] = {
                 "role": "assistant",
@@ -1069,6 +1507,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 starts_in_thinking=starts_in_thinking,
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
+                checkpoint_offsets=checkpoint_offsets,
             ):
                 last_p = delta.prompt_tokens
                 last_c = delta.completion_tokens
@@ -1182,7 +1621,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 "X-Coastline-Mode": (
                     "dflash"
                     if engine.is_dflash
-                    else ("mtp" if engine.drafter is not None else "plain")
+                    else ("dspark" if engine.is_dspark else ("mtp" if engine.drafter is not None else "plain"))
                 ),
             },
         )
@@ -1194,6 +1633,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             raise HTTPException(status_code=400, detail="prompt must be non-empty")
 
         prompt_ids = engine.encode_prompt(prompt_text)
+        checkpoint_offsets = engine.compute_checkpoint_offsets(prompt_ids)
         stop_strings = _normalize_stop_list(req.stop)
         completion_id = f"cmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -1209,6 +1649,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 presence_penalty=req.presence_penalty,
                 stop_strings=stop_strings,
                 seed=req.seed,
+                checkpoint_offsets=checkpoint_offsets,
             )
             payload = {
                 "id": completion_id,
@@ -1247,6 +1688,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 presence_penalty=req.presence_penalty,
                 stop_strings=stop_strings,
                 seed=req.seed,
+                checkpoint_offsets=checkpoint_offsets,
             ):
                 last_p = delta.prompt_tokens
                 last_c = delta.completion_tokens
@@ -1293,7 +1735,7 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
                 "X-Coastline-Mode": (
                     "dflash"
                     if engine.is_dflash
-                    else ("mtp" if engine.drafter is not None else "plain")
+                    else ("dspark" if engine.is_dspark else ("mtp" if engine.drafter is not None else "plain"))
                 ),
             },
         )
@@ -1318,6 +1760,7 @@ __all__ = [
     "ChatMessage",
     "ChatCompletionRequest",
     "CompletionRequest",
+    "PrefillRequest",
     "GenerationDelta",
     "ChatCompletionResult",
     "CoastlineEngine",

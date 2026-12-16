@@ -124,7 +124,7 @@ def _make_random_tq1(m: int, k: int, seed: int = 0) -> np.ndarray:
 # ==============================================================================
 
 
-@pytest.mark.parametrize("n_tok", [1, 2, 3, 4, 5, 6, 13, 16, 17, 32, 37, 64, 72, 80])
+@pytest.mark.parametrize("n_tok", [1, 2, 3, 4, 5, 6, 7, 8, 13, 16, 17, 32, 37, 64, 72, 80])
 def test_t2b_linear_parity_all_batch_sizes(n_tok: int):
     # Use odd M32 (96 = 3 * 32) to also exercise odd-tile bounds in 64x16 / 64x32 MMA kernels!
     m, k = 96, 1024
@@ -260,7 +260,7 @@ def test_q2k_embedding_parity():
     assert float(np.max(np.abs(np.asarray(out) - ref[ids]))) < 1e-5
 
 
-@pytest.mark.parametrize("n_tok", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("n_tok", [1, 2, 3, 4, 5, 6, 7, 8])
 def test_q3k_lm_head_q4nib_and_soa32_smallb_and_shortlist_parity(n_tok: int):
     vocab, k = 256, 512
     nb = k // 256
@@ -504,3 +504,48 @@ def test_hot_session_pool_with_mtp_state_handle_exact_parity():
     assert warm3 == ref3
     pool.commit(acq3, p3 + st3["ingested_gen_tokens"], cancelled=True)
     assert pool.stats()["cancels_rewound"] == 1
+
+
+@pytest.mark.parametrize("step_len", [4, 8])
+def test_gdn_zero_copy_replay_rollback_exact_parity(step_len: int):
+    """Verify Zero-Copy GDN Replay Rollback matches `fused_gated_delta_with_snapshots` bit-for-bit."""
+    from mlx_lm.models.gated_delta import gated_delta_kernel
+
+    from coastline_mlx.kernels import fused_gated_delta_with_snapshots
+    from coastline_mlx.model import CoastlineGDNCache
+
+    mx.random.seed(900 + step_len)
+    B, T, Hk, Hv, D = 1, step_len, 4, 8, 32
+    q = (mx.random.normal((B, T, Hk, D)) * 0.2).astype(mx.bfloat16)
+    k = (mx.random.normal((B, T, Hk, D)) * 0.2).astype(mx.bfloat16)
+    v = (mx.random.normal((B, T, Hv, D)) * 0.2).astype(mx.bfloat16)
+    g = (-mx.abs(mx.random.normal((B, T, Hv))) * 0.3).astype(mx.bfloat16)
+    beta = mx.sigmoid(mx.random.normal((B, T, Hv))).astype(mx.bfloat16)
+    init_state = (mx.random.normal((B, Hv, D, D)) * 0.1).astype(mx.float32)
+    conv_hist = mx.random.normal((B, 3 + T, 64)).astype(mx.bfloat16)
+    mx.eval(q, k, v, g, beta, init_state, conv_hist)
+
+    y_ref, state_ref, snaps_ref = fused_gated_delta_with_snapshots(q, k, v, g, beta, state=init_state)
+    y_zc, state_zc = gated_delta_kernel(q, k, v, g, beta, state=init_state, mask=None)
+    mx.eval(y_ref, state_ref, snaps_ref, y_zc, state_zc)
+
+    assert float(mx.max(mx.abs(y_zc.astype(mx.float32) - y_ref.astype(mx.float32))).item()) < 1e-3
+    assert float(mx.max(mx.abs(state_zc - state_ref)).item()) < 1e-4
+
+    for n_acc in range(T):
+        c_ref = CoastlineGDNCache()
+        c_ref[0] = conv_hist[:, -3:, :]
+        c_ref[1] = state_ref
+        c_ref.set_snapshots(conv_hist, snaps_ref, step_len=T, n_keep=3)
+        c_ref.rollback(n_acc)
+
+        c_zc = CoastlineGDNCache()
+        c_zc[0] = conv_hist[:, -3:, :]
+        c_zc[1] = state_zc
+        c_zc.set_replay_snapshots(conv_hist, init_state, (q, k, v, g, beta), step_len=T, n_keep=3)
+        c_zc.rollback(n_acc)
+
+        mx.eval(c_ref[0], c_ref[1], c_zc[0], c_zc[1])
+        assert float(mx.max(mx.abs(c_zc[0].astype(mx.float32) - c_ref[0].astype(mx.float32))).item()) == 0.0
+        assert float(mx.max(mx.abs(c_zc[1] - c_ref[1])).item()) < 1e-4
+        assert c_zc.replay_args is None and c_zc.pre_ssm is None

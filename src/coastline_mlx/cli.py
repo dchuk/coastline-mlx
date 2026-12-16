@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -184,14 +185,40 @@ def build_parser() -> argparse.ArgumentParser:
         dest="warmup",
         action="store_false",
         default=True,
-        help="Skip boot Metal shader pre-warming on Qwen4",
+        help="Skip boot Metal shader pre-warming (Inkling, Qwen4, Loyal)",
     )
     p_serve.add_argument(
         "--session-cache",
         dest="session_cache",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable multi-turn HotSession prefix KV/GDN/PLE caching on Qwen4 (default: enabled)",
+        help="Enable multi-turn HotSession prefix KV/GDN/PLE caching across all models (default: enabled)",
+    )
+    p_serve.add_argument(
+        "--cache-dir",
+        type=str,
+        default=None,
+        help="SSD Warm Start cache directory (default: $COASTLINE_CACHE_DIR or ~/.cache/coastline-mlx/warm)",
+    )
+    p_serve.add_argument(
+        "--disk-cache",
+        dest="disk_cache",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Persist Warm Start session checkpoints to SSD across restarts (default: enabled)",
+    )
+    p_serve.add_argument(
+        "--max-disk-gb",
+        type=float,
+        default=4.0,
+        help="Max SSD Warm Start cache size in GB (default: 4.0)",
+    )
+    p_serve.add_argument(
+        "--rad1",
+        dest="rad1",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable RAD-1 multi-source prompt/session lookup & adaptive speculation (default: enabled)",
     )
 
     # 2. chat
@@ -420,6 +447,15 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         verbose=True,
     )
     served_name = args.served_model_name or str(args.model)
+    disk_cache_dir = (
+        (
+            args.cache_dir
+            or os.environ.get("COASTLINE_CACHE_DIR")
+            or str(Path.home() / ".cache" / "coastline-mlx" / "warm")
+        )
+        if (args.session_cache and args.disk_cache)
+        else None
+    )
     engine = CoastlineEngine(
         model,
         tokenizer,
@@ -435,18 +471,27 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         mtp_k_max=args.mtp_k_max,
         default_max_tokens=args.default_max_tokens,
         session_cache=args.session_cache,
+        disk_cache_dir=disk_cache_dir,
+        max_disk_gb=args.max_disk_gb,
+        enable_rad1=args.rad1,
     )
-    if args.warmup and (engine.is_qwen4 or engine.is_loyal):
+    if args.warmup and (engine.is_inkling2 or engine.is_qwen4 or engine.is_loyal):
         w = engine.warmup()
         print(
             f"[Coastline Server] Boot Metal shader warmup complete in {w['total_ms']:.0f} ms "
             f"(pp={w['prefill_ms']:.0f}ms, dec={w['decode_ms']:.0f}ms, dflash={w['dflash_ms']:.0f}ms)"
         )
+    spec_label = (
+        "dflash"
+        if engine.is_dflash
+        else ("dspark" if engine.is_dspark else ("mtp" if drafter is not None else "off"))
+    )
     print(
         f"[Coastline Server] Serving {served_name} on http://{args.host}:{args.port}/v1 "
-        f"(speculative={'dflash' if engine.is_dflash else ('on' if drafter is not None else 'off')}, "
+        f"(speculative={spec_label}, rad1={'on' if engine.enable_rad1 else 'off'}, "
         f"kv={getattr(model, 'kv_quant', 'bf16')}, "
         f"session_cache={'on' if engine._session_pool is not None else 'off'}, "
+        f"disk_cache={'on' if engine._disk_cache is not None else 'off'}, "
         f"active RAM={_get_active_gb():.2f} GB)"
     )
     run_server(engine, host=args.host, port=args.port)

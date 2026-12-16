@@ -54,6 +54,8 @@ from coastline_mlx.inkling2.model import (
 )
 from coastline_mlx.inkling2.speculator import (
     CoastlineInkling2Drafter,
+    Inkling2DraftCacheHandle,
+    Inkling2DraftCacheSnapshot,
     Inkling2SpecStats,
     Inkling2StreamStep,
     load_coastline_inkling2_drafter,
@@ -106,6 +108,8 @@ __all__ = [
     "resolve_inkling2_weight_path",
     "load_coastline_inkling2",
     "CoastlineInkling2Drafter",
+    "Inkling2DraftCacheHandle",
+    "Inkling2DraftCacheSnapshot",
     "Inkling2StreamStep",
     "Inkling2SpecStats",
     "load_coastline_inkling2_drafter",

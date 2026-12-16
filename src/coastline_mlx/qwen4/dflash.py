@@ -39,6 +39,12 @@ from coastline_mlx.mtp import (
     _compute_filtered_probs,
     _eval_prefill_cache,
 )
+from coastline_mlx.rad1 import (
+    CrossRequestSessionIndex,
+    EmpiricalSpecController,
+    StatefulPromptLookup,
+    propose_free_lookup,
+)
 
 DFLASH_DEFAULT_REPO_ID: str = "RadixArk/Qwen4-35B-A3B-Dflash2"
 
@@ -1399,9 +1405,12 @@ class DFlashSpecStats:
     prompt_sec: float = 0.0
     generation_sec: float = 0.0
     dflash_cycles: int = 0
+    lookup_cycles: int = 0
     l1_fallback_steps: int = 0
     total_drafted: int = 0
     total_accepted_draft: int = 0
+    lookup_drafted: int = 0
+    lookup_accepted: int = 0
     draft_ms: float = 0.0
     verify_ms: float = 0.0
     rollback_ms: float = 0.0
@@ -1451,10 +1460,13 @@ class DFlashSpecStats:
             "verify_ms": round(self.verify_ms, 2),
             "rollback_ms": round(self.rollback_ms, 3),
             "dflash_cycles": self.dflash_cycles,
+            "lookup_cycles": self.lookup_cycles,
             "l1_fallback_steps": self.l1_fallback_steps,
             "total_cycles": self.total_cycles,
             "total_drafted": self.total_drafted,
             "total_accepted_draft": self.total_accepted_draft,
+            "lookup_drafted": self.lookup_drafted,
+            "lookup_accepted": self.lookup_accepted,
             "active_memory_gb": round(self.active_memory_gb, 3),
             "peak_memory_gb": round(self.peak_memory_gb, 3),
         }
@@ -1719,9 +1731,12 @@ def speculative_stream_generate_qwen4_dflash(
     eos_token_ids: Optional[Set[int]] = None,
     prefill_step_size: int = 512,
     adaptive_l1: bool = True,
+    enable_rad1: bool = True,
+    session_index: Optional[CrossRequestSessionIndex] = None,
     cache: Optional[Any] = None,
     ring: Optional[DFlashKvRing] = None,
     prefix_len: int = 0,
+    checkpoint_offsets: Optional[Sequence[int]] = None,
     cache_state_out: Optional[Dict[str, Any]] = None,
     stats_out: Optional[DFlashSpecStats] = None,
 ) -> Generator[StreamStep, None, None]:
@@ -1771,6 +1786,7 @@ def speculative_stream_generate_qwen4_dflash(
     pending_verify: Optional[Tuple[List[int], Optional[mx.array], int]] = None
     post_prefill_snap: Optional[Any] = None
     post_prefill_ring_snap: Optional[Any] = None
+    extra_checkpoints: List[Tuple[Any, Optional[Any]]] = []
 
     def _flush_deferred_taps() -> None:
         nonlocal deferred_tap_tokens
@@ -1796,6 +1812,8 @@ def speculative_stream_generate_qwen4_dflash(
             if post_prefill_snap is not None:
                 cache_state_out["post_prefill_snap"] = post_prefill_snap
                 cache_state_out["post_prefill_ring_snap"] = post_prefill_ring_snap
+            if extra_checkpoints:
+                cache_state_out["extra_checkpoints"] = list(extra_checkpoints)
 
     if int(max_tokens) <= 0:
         _record_cache_state()
@@ -1809,15 +1827,26 @@ def speculative_stream_generate_qwen4_dflash(
 
     t_gen_start = 0.0
     try:
-        # 1. Chunked suffix prefill capturing target taps ONLY for trailing <= max_ctx_tokens.
+        # 1. Chunked suffix prefill capturing target taps ONLY for trailing <= max_ctx_tokens,
+        # honoring any Warm Start `checkpoint_offsets` (e.g. system+tools boundary or periodic marks).
         t_prefill_start = time.perf_counter()
         step_size = max(int(prefill_step_size), 1)
         tap_start_global = max(eff_prefix, total_prompt - dflash_ring.max_ctx_tokens)
+        cp_set = {
+            int(off)
+            for off in (checkpoint_offsets or ())
+            if eff_prefix < int(off) < total_prompt
+        }
+        cp_sorted = sorted(cp_set)
 
         pos = eff_prefix
         last_hidden: Optional[mx.array] = None
         while pos < total_prompt:
             end = min(pos + step_size, total_prompt)
+            for cp_off in cp_sorted:
+                if pos < cp_off < end:
+                    end = cp_off
+                    break
             chunk = prompt_arr[pos:end]
             need_taps = end > tap_start_global
 
@@ -1841,6 +1870,18 @@ def speculative_stream_generate_qwen4_dflash(
 
             if end < total_prompt:
                 _materialize_target_cache(target_cache)
+                if (
+                    end in cp_set
+                    and cache_state_out is not None
+                    and hasattr(target_cache, "layer_caches")
+                    and hasattr(target_cache, "ple_cache")
+                ):
+                    from coastline_mlx.qwen4.session import snapshot_qwen4_cache
+
+                    dflash_ring.materialize()
+                    extra_checkpoints.append(
+                        (snapshot_qwen4_cache(target_cache), dflash_ring.snapshot())
+                    )
                 mx.clear_cache()
             else:
                 last_hidden = h_chunk[:, -1:, :]
@@ -1881,13 +1922,57 @@ def speculative_stream_generate_qwen4_dflash(
             return
 
         controller = DFlashAdaptiveController(first_token=first_tok, enabled=adaptive_l1)
+        prompt_lookup = StatefulPromptLookup(min_ngram=2, max_ngram=4) if enable_rad1 else None
+        rad1_ctrl = (
+            EmpiricalSpecController(
+                # Qwen4 B>=2 exits B=1 hc_fuse/moe_9slot_split_v2 into batched MoE (~2.0-2.45x of B=1).
+                prior_width_ratios={2: 2.00, 3: 2.10, 4: 2.18, 5: 2.25, 6: 2.32, 7: 2.38, 8: 2.45},
+                prior_slope=0.08,
+                prior_neural_draft_ratio=0.31,
+                neural_prior_accept=0.75,
+                lookup_prior_accept=0.84,
+                max_pause_steps=8,
+                min_gain_margin=1.05,
+            )
+            if enable_rad1
+            else None
+        )
+        context_tokens: List[int] = [int(x) for x in prompt_arr.tolist()] + [int(first_tok)]
         cur_tok = first_tok
 
-        # 2. Main speculative decode loop (`DFlash2 L=8` <-> adaptive `L=1`).
+        # 2. Main speculative decode loop (RAD-1 Lookup + `DFlash2 L=8` <-> adaptive `L=1`).
         while gen_count < int(max_tokens):
             remaining = int(max_tokens) - gen_count
+            active_props = min(num_props, max(remaining - 1, 0))
 
-            if remaining == 1 or not controller.use_dflash:
+            # 2a. RAD-1: check zero-cost StatefulPromptLookup + CrossRequestSessionIndex FIRST
+            # (can accelerate copied code/JSON even while DFlash2 is paused in L=1 fallback!).
+            lookup_draft_toks: Optional[List[int]] = None
+            if (
+                enable_rad1
+                and active_props > 0
+                and prompt_lookup is not None
+                and rad1_ctrl is not None
+            ):
+                rad1_ctrl.judge_shadow_proposals(context_tokens)
+                lk_draft, continuing = propose_free_lookup(
+                    prompt_lookup,
+                    session_index,
+                    context_tokens,
+                    active_props,
+                    fresh_min_ngram=4,
+                )
+                use_lk, k_lk = rad1_ctrl.should_prefer_lookup(
+                    lk_draft,
+                    continuing_copy=continuing,
+                    max_lookup_k=active_props,
+                    max_neural_k=active_props if controller.use_dflash else 0,
+                    min_fresh_len=4,
+                )
+                if use_lk and k_lk > 0:
+                    lookup_draft_toks = lk_draft[:k_lk]
+
+            if remaining == 1 or (lookup_draft_toks is None and not controller.use_dflash):
                 # Single-token L=1 step (final token or adaptive L=1 fallback).
                 t_step0 = time.perf_counter()
                 h_1, taps_1 = _unpack_forward_hidden(
@@ -1908,10 +1993,14 @@ def speculative_stream_generate_qwen4_dflash(
                     rng=rng,
                     extra_eval=taps_1,
                 )
-                stats.verify_ms += (time.perf_counter() - t_step0) * 1000.0
+                step_elapsed = time.perf_counter() - t_step0
+                stats.verify_ms += step_elapsed * 1000.0
+                if rad1_ctrl is not None:
+                    rad1_ctrl.record_plain_step(step_elapsed)
 
                 # `cur_tok` is already committed in `target_cache` before yielding `next_tok`.
                 ingested_gen_tokens.append(cur_tok)
+                context_tokens.append(int(next_tok))
                 if taps_1 is not None:
                     deferred_taps.append(taps_1)
                     deferred_tap_tokens += 1
@@ -1933,7 +2022,7 @@ def speculative_stream_generate_qwen4_dflash(
                 switched = (
                     (not hit_stop)
                     and (remaining > 1)
-                    and controller.observe_l1([next_tok], time.perf_counter() - t_step0)
+                    and controller.observe_l1([next_tok], step_elapsed)
                 )
                 if hit_stop or switched or deferred_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS:
                     _flush_deferred_taps()
@@ -1950,17 +2039,27 @@ def speculative_stream_generate_qwen4_dflash(
                 _flush_deferred_taps()
 
             t_step0 = time.perf_counter()
-            path = drafter.propose_block(
-                model,
-                cur_tok,
-                dflash_ring,
-                temp=temp,
-                rng=rng,
-            )
-            stats.draft_ms += (time.perf_counter() - t_step0) * 1000.0
+            draft_source = "lookup" if lookup_draft_toks is not None else "neural"
+            draft_elapsed = 0.0
+            if lookup_draft_toks is not None:
+                draft_toks = lookup_draft_toks
+                cand_ids_for_ver = [[d] for d in draft_toks]
+                q_rows_for_ver = [[1.0] for _ in draft_toks]
+            else:
+                path = drafter.propose_block(
+                    model,
+                    cur_tok,
+                    dflash_ring,
+                    temp=temp,
+                    rng=rng,
+                )
+                draft_elapsed = time.perf_counter() - t_step0
+                stats.draft_ms += draft_elapsed * 1000.0
+                draft_toks = path.tokens[:active_props]
+                cand_ids_for_ver = path.candidate_ids[:active_props]
+                q_rows_for_ver = path.q_rows[:active_props]
 
-            active_props = min(num_props, remaining - 1)
-            draft_toks = path.tokens[:active_props]
+            eff_props = len(draft_toks)
             verify_toks = [cur_tok, *draft_toks]
 
             t_v0 = time.perf_counter()
@@ -1990,20 +2089,35 @@ def speculative_stream_generate_qwen4_dflash(
                     verify_logits,
                     verify_taps,
                     draft_toks,
-                    path.candidate_ids[:active_props],
-                    path.q_rows[:active_props],
+                    cand_ids_for_ver,
+                    q_rows_for_ver,
                     temp=temp,
                     top_p=top_p,
                     top_k=top_k,
                     rng=rng,
                 )
-            stats.verify_ms += (time.perf_counter() - t_v0) * 1000.0
+            ver_elapsed = time.perf_counter() - t_v0
+            stats.verify_ms += ver_elapsed * 1000.0
 
             stats.dflash_cycles += 1
-            stats.total_drafted += active_props
+            stats.total_drafted += eff_props
             stats.total_accepted_draft += n_accepted
+            if draft_source == "lookup":
+                stats.lookup_cycles += 1
+                stats.lookup_drafted += eff_props
+                stats.lookup_accepted += n_accepted
             if n_accepted < len(stats.accepted_hist):
                 stats.accepted_hist[n_accepted] += 1
+
+            if rad1_ctrl is not None:
+                rad1_ctrl.record_verify_step(
+                    width=len(verify_toks),
+                    verify_sec=ver_elapsed,
+                    source=draft_source,
+                    drafted=eff_props,
+                    accepted=n_accepted,
+                    draft_sec=draft_elapsed,
+                )
 
             # Yield accepted drafts + bonus/fix BEFORE committing rollback so mid-block EOS
             # or consumer `break` / `gen.close()` commits ONLY `keep = emitted_drafts + 1` tokens!
@@ -2016,6 +2130,7 @@ def speculative_stream_generate_qwen4_dflash(
                 d_tok = draft_toks[idx_d]
                 gen_count += 1
                 step_emitted.append(d_tok)
+                context_tokens.append(int(d_tok))
                 stats.generation_tokens = gen_count
                 stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
                 yield StreamStep(
@@ -2035,6 +2150,7 @@ def speculative_stream_generate_qwen4_dflash(
             if not stop:
                 gen_count += 1
                 step_emitted.append(bonus_or_fix)
+                context_tokens.append(int(bonus_or_fix))
                 stats.generation_tokens = gen_count
                 stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
                 yield StreamStep(
@@ -2058,11 +2174,32 @@ def speculative_stream_generate_qwen4_dflash(
             pending_verify = None
             stats.rollback_ms += (time.perf_counter() - t_rb0) * 1000.0
 
-            switched = (not stop) and controller.observe_dflash(
-                step_emitted, time.perf_counter() - t_step0
-            )
-            if switched:
-                dflash_ring.materialize()
+            if draft_source == "neural":
+                switched = (not stop) and controller.observe_dflash(
+                    step_emitted, time.perf_counter() - t_step0
+                )
+                if (
+                    not switched
+                    and not stop
+                    and enable_rad1
+                    and controller.enabled
+                    and rad1_ctrl is not None
+                    and rad1_ctrl.reach["neural"].consecutive_zeros >= 3
+                ):
+                    controller._switch_to_l1(backoff_probe=True)
+                    switched = True
+                if switched:
+                    dflash_ring.materialize()
+            else:
+                # Keep code/tool state flags on controller synchronized during lookup rounds
+                if not stop and controller.enabled:
+                    for t_id in step_emitted:
+                        if t_id == TOOL_CALL_OPEN_ID:
+                            controller.in_tool_call = True
+                        elif t_id == TOOL_CALL_CLOSE_ID:
+                            controller.in_tool_call = False
+                        elif (not controller.in_tool_call) and (t_id in CODE_FENCE_IDS):
+                            controller.in_code_fence = not controller.in_code_fence
 
             cur_tok = bonus_or_fix
             if stop:

@@ -239,6 +239,8 @@ class CoastlineGDNCache(ArraysCache):
         super().__init__(size=2, left_padding=left_padding)
         self.conv_history: Optional[mx.array] = None
         self.ssm_snapshots: Optional[mx.array] = None
+        self.pre_ssm: Optional[mx.array] = None
+        self.replay_args: Optional[Tuple[mx.array, mx.array, mx.array, mx.array, mx.array]] = None
         self._snap_len: int = 0
         self._conv_keep: int = 3
 
@@ -247,6 +249,8 @@ class CoastlineGDNCache(ArraysCache):
         obj = super().from_state(state)
         obj.conv_history = None
         obj.ssm_snapshots = None
+        obj.pre_ssm = None
+        obj.replay_args = None
         obj._snap_len = 0
         obj._conv_keep = 3
         return obj
@@ -260,12 +264,32 @@ class CoastlineGDNCache(ArraysCache):
     ) -> None:
         self.conv_history = conv_history
         self.ssm_snapshots = ssm_snapshots
+        self.pre_ssm = None
+        self.replay_args = None
+        self._snap_len = int(step_len)
+        self._conv_keep = int(n_keep)
+
+    def set_replay_snapshots(
+        self,
+        conv_history: mx.array,
+        pre_ssm: Optional[mx.array],
+        replay_args: Tuple[mx.array, mx.array, mx.array, mx.array, mx.array],
+        step_len: int,
+        n_keep: int = 3,
+    ) -> None:
+        """Zero-copy GDN rollback state (0 extra FP32 snapshot bytes written during verify!)."""
+        self.conv_history = conv_history
+        self.ssm_snapshots = None
+        self.pre_ssm = pre_ssm
+        self.replay_args = replay_args
         self._snap_len = int(step_len)
         self._conv_keep = int(n_keep)
 
     def clear_snapshots(self) -> None:
         self.conv_history = None
         self.ssm_snapshots = None
+        self.pre_ssm = None
+        self.replay_args = None
         self._snap_len = 0
 
     def rollback(self, n_accepted: int) -> None:
@@ -291,12 +315,26 @@ class CoastlineGDNCache(ArraysCache):
             self.conv_history[:, idx + 1 : idx + 1 + self._conv_keep, :]
         )
         if idx < self._snap_len - 1:
-            if self.ssm_snapshots is None:
-                raise RuntimeError(
-                    f"Missing ssm_snapshots for rollback to n_accepted={idx} "
-                    f"(snap_len={self._snap_len})"
+            if self.replay_args is not None:
+                keep = idx + 1
+                q_r, k_r, v_r, g_r, b_r = self.replay_args
+                _, rewound = mlx_lm_gated_delta_kernel(
+                    q_r[:, :keep],
+                    k_r[:, :keep],
+                    v_r[:, :keep],
+                    g_r[:, :keep],
+                    b_r[:, :keep],
+                    state=self.pre_ssm,
+                    mask=None,
                 )
-            self[1] = mx.contiguous(self.ssm_snapshots[idx])
+                self[1] = rewound
+            elif self.ssm_snapshots is not None:
+                self[1] = mx.contiguous(self.ssm_snapshots[idx])
+            else:
+                raise RuntimeError(
+                    f"Missing ssm_snapshots/replay_args for rollback to n_accepted={idx} "
+                    f"(snap_len={self._snap_len})."
+                )
 
         # Drop temporary verify snapshots immediately so Metal frees peak RAM right away
         self.clear_snapshots()

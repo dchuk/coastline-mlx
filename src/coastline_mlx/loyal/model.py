@@ -463,12 +463,16 @@ class LoyalGatedDeltaNet(nn.Module):
                 head_v_dim=self.head_v_dim,
             )
             cache[0] = conv_input[:, -n_keep:, :]
-            y, state_out, state_snaps = fused_gated_delta_with_snapshots(
-                q_in, k_in, v, g, beta, state=state
+            # Zero-copy GDN rollback: skip writing (L-1)*144 MB of FP32 state snapshots every verify!
+            # Hold `state` ref + tiny `(q_in, k_in, v, g, beta)` and replay lazily only on rejection.
+            y, state_out = mlx_lm_gated_delta_kernel(
+                q_in, k_in, v, g, beta, state=state, mask=None
             )
             cache[1] = state_out
             if isinstance(cache, CoastlineGDNCache):
-                cache.set_snapshots(conv_input, state_snaps, step_len=L, n_keep=n_keep)
+                cache.set_replay_snapshots(
+                    conv_input, state, (q_in, k_in, v, g, beta), step_len=L, n_keep=n_keep
+                )
         elif L == 1 and mask is None:
             q_in, k_in, v, g, beta, new_conv = fused_gdn_pre_delta_decode(
                 mixed_qkv,

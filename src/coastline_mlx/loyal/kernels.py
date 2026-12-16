@@ -620,10 +620,116 @@ _MMA_HEADER = """
 using namespace metal;
 """
 
-# Fused tiled `t2b` simdgroup_matrix (MMA) GEMMs for short/medium prefill (`6 <= L <= 72`):
+# Fused tiled `t2b` simdgroup_matrix (MMA) GEMMs for short/medium prefill & B=6..8 verify (`6 <= L <= 72`):
 # Unpacks 2-bit ternary weights directly into padded Threadgroup SRAM (0 bytes of FP16
-# weights written to DRAM -> 4.08x faster at L=8..16, 2.28x faster at L=32, 1.11x at L=64,
-# and 0.00e+00 bit-exact vs FP32 reference!).
+# weights written to DRAM -> 1.42x faster at L=8 via MMA_64x8, 4.08x at L=16, 2.28x at L=32,
+# 1.11x at L=64, and 0.00e+00 bit-exact vs FP32 reference!).
+_KERNEL_T2B_MMA_64x8_NT = mx.fast.metal_kernel(
+    name="loyal_t2b_mma_64x8_nt",
+    input_names=["q_u4", "d_f16", "x_f16"],
+    output_names=["out"],
+    header=_MMA_HEADER,
+    source="""
+        uint tid   = thread_position_in_threadgroup.x; // 0..63 (2 SGs)
+        uint lane  = tid & 31u;
+        uint sg    = tid >> 5;                         // 0..1 (owns 32 rows x 8 tokens)
+        uint n_blk = threadgroup_position_in_grid.x;
+        uint m_blk = threadgroup_position_in_grid.y;   // 64 rows = 2 M32 tiles
+        uint tile0 = m_blk * 2u;
+        if (tile0 >= (uint)M32) return;
+        uint n0 = n_blk * 8u;
+        uint L_u = (uint)x_f16_shape[0];
+        if (n0 >= L_u) return;
+
+        threadgroup half sX[8 * 36];    // 576 B
+        threadgroup half sWT[32 * 68];  // 4352 B (K=32 x M=64, stride=68 -> 0 bank conflicts)
+
+        const half2 bias = half2(1025.0h);
+        simdgroup_float8x8 C[4];
+        for (int j = 0; j < 4; ++j)
+            C[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        uint w_tile  = tile0 + sg;
+        bool w_valid = w_tile < (uint)M32;
+        uint w_col   = sg * 32u + lane;
+        device const uint4* q_tile_base = (device const uint4*)q_u4 + (ulong)w_tile * (ulong)NB * 128ul + (ulong)lane;
+        device const half*  d_tile_base = d_f16 + (ulong)w_tile * (ulong)NB * 32ul + (ulong)lane;
+
+        bool do_x   = tid < 32u;
+        uint x_tok  = tid >> 2;
+        uint x_qtr  = tid & 3u;
+        bool x_v    = do_x && ((n0 + x_tok) < L_u);
+        ulong K_u   = (ulong)NB * 256ul;
+        ulong x_off = (ulong)(n0 + x_tok) * K_u + (ulong)x_qtr * 8ul;
+        threadgroup uint4* sx_dst = (threadgroup uint4*)(sX + x_tok * 36u + x_qtr * 8u);
+
+        #define STORE_P8(PK_SH, K_ROW) { \
+            half2 h_ = (as_type<half2>(((PK_SH) & 0x00030003u) | 0x64006400u) - bias) * d2; \
+            sWT[((K_ROW) + 0u) * 68u + w_col] = h_.x; \
+            sWT[((K_ROW) + 1u) * 68u + w_col] = h_.y; \
+        }
+        #define UNPACK_W32_8(P0, P1) { \
+            uint p0_ = (P0), p1_ = (P1); \
+            STORE_P8(p0_,        0u) STORE_P8(p0_ >>  2u,  2u) STORE_P8(p0_ >>  4u,  4u) STORE_P8(p0_ >>  6u,  6u) \
+            STORE_P8(p0_ >>  8u, 8u) STORE_P8(p0_ >> 10u, 10u) STORE_P8(p0_ >> 12u, 12u) STORE_P8(p0_ >> 14u, 14u) \
+            STORE_P8(p1_,       16u) STORE_P8(p1_ >>  2u, 18u) STORE_P8(p1_ >>  4u, 20u) STORE_P8(p1_ >>  6u, 22u) \
+            STORE_P8(p1_ >>  8u,24u) STORE_P8(p1_ >> 10u, 26u) STORE_P8(p1_ >> 12u, 28u) STORE_P8(p1_ >> 14u, 30u) \
+        }
+        #define MMA_8() { \
+            for (uint ks = 0u; ks < 32u; ks += 8u) { \
+                simdgroup_half8x8 A0, B[4]; \
+                simdgroup_load(A0, sX + ks, 36ul); \
+                for (uint j = 0u; j < 4u; ++j) \
+                    simdgroup_load(B[j], sWT + ks * 68u + (sg * 32u + j * 8u), 68ul); \
+                for (uint j = 0u; j < 4u; ++j) \
+                    simdgroup_multiply_accumulate(C[j], A0, B[j], C[j]); \
+            } \
+        }
+
+        for (int ib = 0; ib < NB; ++ib) {
+            half2 d2 = w_valid ? half2(d_tile_base[(ulong)ib * 32ul]) : half2(0.0h);
+            device const uint4* q_ib = q_tile_base + (ulong)ib * 128ul;
+            ulong k_ib = (ulong)ib * 256ul;
+            for (uint g = 0u; g < 4u; ++g) {
+                uint4 qv = w_valid ? q_ib[g * 32u] : uint4(0u);
+                ulong k_g = k_ib + (ulong)(g * 64u);
+                if (do_x) *sx_dst = x_v ? *((device const uint4*)(x_f16 + x_off + k_g)) : uint4(0u);
+                UNPACK_W32_8(qv.x, qv.y)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                MMA_8()
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (do_x) *sx_dst = x_v ? *((device const uint4*)(x_f16 + x_off + k_g + 32ul)) : uint4(0u);
+                UNPACK_W32_8(qv.z, qv.w)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                MMA_8()
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        #undef STORE_P8
+        #undef UNPACK_W32_8
+        #undef MMA_8
+
+        threadgroup float* myC = (threadgroup float*)sWT + sg * 128u;
+        ulong M_u = (ulong)(M32 * 32);
+        uint m_base0 = tile0 * 32u + sg * 32u;
+        for (uint bj = 0u; bj < 2u; ++bj) {
+            simdgroup_store(C[bj*2u+0u], myC + 0u, 16ul);
+            simdgroup_store(C[bj*2u+1u], myC + 8u, 16ul);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            uint mb_ = m_base0 + bj * 16u;
+            for (uint r = 0u; r < 8u; r += 2u) {
+                uint lr = r + (lane >> 4);
+                uint lc = lane & 15u;
+                if ((n0 + lr) < L_u && (mb_ + lc) < (uint)M_u) {
+                    out[(ulong)(n0 + lr) * M_u + (ulong)(mb_ + lc)] = T_OUT(myC[lr * 16u + lc]);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    """,
+)
+
 _KERNEL_T2B_MMA_64x16_NT = mx.fast.metal_kernel(
     name="loyal_t2b_mma_64x16_nt",
     input_names=["q_u4", "d_f16", "x_f16"],
@@ -1261,11 +1367,21 @@ def t2b_linear(
 
     x2 = x_rot_f16.reshape(n_tok, k)
 
-    # Short/medium prefill (6 <= N <= 72, or exact_fp16 2 <= N <= 72): fused tiled simdgroup_matrix MMA!
-    # Eliminates the 97.2 GB FP16 weight dequant round-trip (4.08x faster at L=8..16, 2.28x at L=32, 1.11x at L=64).
+    # Short/medium prefill & B=6..8 verify (6 <= N <= 72, or exact_fp16 2 <= N <= 72):
+    # fused tiled simdgroup_matrix MMA (zero FP16 weight DRAM round-trip, 0.00e+00 parity).
     if 2 <= n_tok <= 72:
         gm = (m32 + 1) // 2
-        if n_tok <= 16:
+        if n_tok <= 8:
+            gn = (n_tok + 7) // 8
+            y = _KERNEL_T2B_MMA_64x8_NT(
+                inputs=[q_u4, d_f16, x2],
+                template=[("M32", m32), ("NB", nb), ("T_OUT", out_dtype)],
+                grid=(gn * 64, gm, 1),
+                threadgroup=(64, 1, 1),
+                output_shapes=[(n_tok, m)],
+                output_dtypes=[out_dtype],
+            )[0]
+        elif n_tok <= 16:
             gn = (n_tok + 15) // 16
             y = _KERNEL_T2B_MMA_64x16_NT(
                 inputs=[q_u4, d_f16, x2],
@@ -2663,6 +2779,10 @@ def q3k_q4nib_lm_head_gemv(
             output_dtypes=[mx.float32],
         )[0]
         return out.reshape(*orig_shape[:-1], vocab)
+    if 6 <= n_tok <= 8:
+        p1 = q3k_q4nib_lm_head_gemv(x_f16[:4], q4_u4, sc_u3, d_f16, nsg=nsg)
+        p2 = q3k_q4nib_lm_head_gemv(x_f16[4:], q4_u4, sc_u3, d_f16, nsg=nsg)
+        return mx.concatenate([p1, p2], axis=0).reshape(*orig_shape[:-1], vocab)
 
     out = _KERNEL_Q3K_Q4NIB_GEMV(
         inputs=[q4_u4, sc_u3, d_f16, x_f16],
