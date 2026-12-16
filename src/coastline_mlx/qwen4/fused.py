@@ -16,10 +16,18 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import mlx.core as mx
+from mlx_lm.models.gated_delta import gated_delta_kernel as _mlx_lm_gated_delta_kernel
 
+from coastline_mlx.kernels.gdn_deferred import (
+    MAX_DEFERRED_REPLAY,
+    can_use_deferred_gdn_kernel,
+    deferred_gdn_enabled,
+    fused_gated_delta_deferred_step,
+    replay_gated_delta_state,
+)
 from coastline_mlx.qwen4.basis import _FWHT_POW2_HEADER
 
 
@@ -501,3 +509,206 @@ def fused_qsa_gate_rht4096(attn: mx.array, gate: mx.array, signs_4096: mx.array)
         output_shapes=[(1, 1, 4096)],
         output_dtypes=[mx.float32],
     )[0]
+
+
+# ==============================================================================
+# 3. Deferred In-Register Fused GDN Rollback Helpers for Qwen4-35B-A3B
+#    (Hv=32, Hk=16, Dk=128, Dv=128, scalar g [B, T, Hv], hk = hv // 2 == hv >> 1)
+# ==============================================================================
+
+
+def get_qwen4_gdn_ssm_and_pending(
+    layer_cache: Any,
+) -> Tuple[Optional[mx.array], Optional[Tuple[mx.array, mx.array, mx.array, mx.array]]]:
+    """Read `(base_ssm, pending_replay)` from a Qwen4 GDN layer cache WITHOUT flushing."""
+    if layer_cache is None:
+        return None, None
+    if hasattr(layer_cache, "get_ssm_and_pending"):
+        return layer_cache.get_ssm_and_pending()
+    return layer_cache[1], getattr(layer_cache, "_pending_replay", None)
+
+
+def set_qwen4_gdn_ssm_state(
+    layer_cache: Any,
+    state: Optional[mx.array],
+    *,
+    clear_pending: bool = True,
+) -> None:
+    """Write SSM state slot directly on a Qwen4 GDN layer cache (`CoastlineGDNCache` or `ArraysCache`)."""
+    if layer_cache is None:
+        return
+    if hasattr(layer_cache, "set_ssm_state"):
+        layer_cache.set_ssm_state(state, clear_pending=clear_pending)
+    else:
+        layer_cache[1] = state
+        if clear_pending:
+            layer_cache._pending_replay = None
+
+
+def flush_qwen4_gdn_layer(layer_cache: Any) -> bool:
+    """Materialize any deferred replay on a single Qwen4 GDN layer cache."""
+    if layer_cache is None:
+        return False
+    if hasattr(layer_cache, "flush_deferred"):
+        return bool(layer_cache.flush_deferred())
+    pending = getattr(layer_cache, "_pending_replay", None)
+    if pending is None:
+        return False
+    k_rep, v_rep, g_rep, beta_rep = pending
+    layer_cache[1] = replay_gated_delta_state(
+        k_rep, v_rep, g_rep, beta_rep, state_in=layer_cache[1]
+    )
+    layer_cache._pending_replay = None
+    return True
+
+
+def flush_qwen4_cache_deferred(cache: Any) -> int:
+    """Materialize any deferred GDN replay across all linear layers of a `CoastlineQwen4Cache`."""
+    if cache is None:
+        return 0
+    layers = cache.layer_caches if hasattr(cache, "layer_caches") else cache
+    flushed = 0
+    for c in layers:
+        if flush_qwen4_gdn_layer(c):
+            flushed += 1
+    return flushed
+
+
+def qwen4_gdn_step_or_deferred(
+    q_in: mx.array,
+    k_in: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    layer_cache: Any,
+    *,
+    t1_f4_fn: Optional[Callable[..., Tuple[mx.array, mx.array]]] = None,
+) -> Tuple[mx.array, mx.array, mx.array, Optional[Tuple[mx.array, mx.array, mx.array, mx.array]]]:
+    """Run Qwen4 GDN recurrence, fusing any pending deferred replay in registers.
+
+    Matches `fused_gated_delta_t1_f4` and `mlx_lm.models.gated_delta.gated_delta_kernel`
+    (`Hv=32, Hk=16, Dk=128, Dv=128`, scalar `g [B, T, Hv]`, grouped `hk = hv // 2`).
+
+    Returns:
+        `(out, new_state, base_ssm, pending_prefix)` where `(base_ssm, pending_prefix)`
+        can be stored directly in `snap_out["pre_ssm"]` / `snap_out["pending_prefix"]`.
+    """
+    state, pending = get_qwen4_gdn_ssm_and_pending(layer_cache)
+    if state is None:
+        B, _, _, Dk = q_in.shape
+        Hv, Dv = v.shape[2:]
+        state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
+
+    if pending is not None:
+        out, new_state = fused_gated_delta_deferred_step(
+            q_in, k_in, v, g, beta, state, *pending
+        )
+    elif t1_f4_fn is not None:
+        out, new_state = t1_f4_fn(q_in, k_in, v, g, beta, state)
+    else:
+        out, new_state = _mlx_lm_gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+
+    return out, new_state, state, pending
+
+
+def qwen4_gdn_rollback_layer(
+    layer_cache: Any,
+    snap: Dict[str, Any],
+    keep: int,
+    verify_len: int,
+) -> None:
+    """Roll back one Qwen4 GDN layer's SSM state using deferred in-register replay.
+
+    `keep` is the count of kept tokens from the verify block (`0 <= keep <= verify_len`).
+    On `0 < keep < verify_len` (and `total_keep <= MAX_DEFERRED_REPLAY`), leaves the
+    base SSM untouched at `snap["pre_ssm"]` (0 DRAM state write!) and stashes only
+    the tiny pending replay inputs on `layer_cache._pending_replay`.
+    """
+    keep = int(keep)
+    verify_len = int(verify_len)
+    if keep >= verify_len:
+        if hasattr(layer_cache, "set_ssm_state"):
+            layer_cache.set_ssm_state(layer_cache.raw_ssm_state, clear_pending=True)
+        else:
+            layer_cache._pending_replay = None
+        return
+
+    pre_ssm = snap["pre_ssm"]
+    pending_prefix = snap.get("pending_prefix")
+
+    if keep == 0:
+        if pending_prefix is not None:
+            if deferred_gdn_enabled() and can_use_deferred_gdn_kernel(int(pending_prefix[0].shape[-1])):
+                set_qwen4_gdn_ssm_state(layer_cache, pre_ssm, clear_pending=False)
+                layer_cache._pending_replay = pending_prefix
+            else:
+                rewound = replay_gated_delta_state(*pending_prefix, state_in=pre_ssm)
+                set_qwen4_gdn_ssm_state(layer_cache, rewound, clear_pending=True)
+        else:
+            set_qwen4_gdn_ssm_state(layer_cache, pre_ssm, clear_pending=True)
+        return
+
+    replay_args = snap.get("replay_args")
+    if replay_args is not None:
+        if len(replay_args) == 5:
+            _q_r, k_r, v_r, g_r, b_r = replay_args
+        else:
+            k_r, v_r, g_r, b_r = replay_args
+
+        if pending_prefix is not None:
+            kp, vp, gp, bp = pending_prefix
+            k_tot = mx.concatenate([kp, k_r[:, :keep]], axis=1)
+            v_tot = mx.concatenate([vp, v_r[:, :keep]], axis=1)
+            g_tot = mx.concatenate([gp, g_r[:, :keep]], axis=1)
+            b_tot = mx.concatenate([bp, b_r[:, :keep]], axis=1)
+        else:
+            k_tot = k_r[:, :keep]
+            v_tot = v_r[:, :keep]
+            g_tot = g_r[:, :keep]
+            b_tot = b_r[:, :keep]
+
+        total_keep = int(k_tot.shape[1])
+        head_k_dim = int(k_tot.shape[-1])
+        if (
+            deferred_gdn_enabled()
+            and total_keep <= MAX_DEFERRED_REPLAY
+            and can_use_deferred_gdn_kernel(head_k_dim)
+        ):
+            set_qwen4_gdn_ssm_state(layer_cache, pre_ssm, clear_pending=False)
+            layer_cache._pending_replay = (
+                mx.contiguous(k_tot),
+                mx.contiguous(v_tot),
+                mx.contiguous(g_tot),
+                mx.contiguous(b_tot),
+            )
+        else:
+            rewound = replay_gated_delta_state(k_tot, v_tot, g_tot, b_tot, state_in=pre_ssm)
+            set_qwen4_gdn_ssm_state(layer_cache, rewound, clear_pending=True)
+        return
+
+    ssm_snaps = snap.get("ssm_snaps")
+    if ssm_snaps is None:
+        raise RuntimeError(
+            f"Missing GDN ssm_snaps/replay_args at keep={keep}, verify_len={verify_len}."
+        )
+    set_qwen4_gdn_ssm_state(layer_cache, mx.contiguous(ssm_snaps[keep - 1]), clear_pending=True)
+
+
+__all__ = [
+    "MAX_DEFERRED_REPLAY",
+    "deferred_gdn_enabled",
+    "flush_qwen4_cache_deferred",
+    "flush_qwen4_gdn_layer",
+    "fused_gated_delta_deferred_step",
+    "fused_gdn_norm_sigmoid_rht4096",
+    "fused_hc_epilogue_rht8192_mix",
+    "fused_hc_mid_rht256_silu_rht256",
+    "fused_hc_prologue_8192",
+    "fused_hc_residual_inject_8192",
+    "fused_qsa_gate_rht4096",
+    "get_qwen4_gdn_ssm_and_pending",
+    "qwen4_gdn_rollback_layer",
+    "qwen4_gdn_step_or_deferred",
+    "replay_gated_delta_state",
+    "set_qwen4_gdn_ssm_state",
+]

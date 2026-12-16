@@ -268,7 +268,7 @@ def _soa_tile_fma_snippet(bpw_int: int, lut_mode: str, u_expr: str, col_expr: st
 
 
 @functools.lru_cache(maxsize=None)
-def _get_gemv_soa_kernel(bpw_int: int, lut_mode: str, split_k: int, num_sg: int, mt_per_sg: int = 1):
+def _get_gemv_soa_kernel(bpw_int: int, lut_mode: str, split_k: int, num_sg: int, mt_per_sg: int = 1, pack6: bool = False):
     """Coalesced lane-disjoint SoA GEMV kernel (`l1_8k` / `tg_32k_4bank` / `paired`, `split_k`, `num_sg`, `mt_per_sg`).
 
     - `num_sg` SIMD-groups per TG: each SG handles `mt_per_sg` distinct M-tiles (`num_sg * mt_per_sg * 16` rows per TG)
@@ -307,7 +307,49 @@ def _get_gemv_soa_kernel(bpw_int: int, lut_mode: str, split_k: int, num_sg: int,
         uint bank = lane & 3u;
         """
 
-    if bpw_int == 200:
+    if bpw_int == 200 and lut_mode == "tg8k":
+        def _t200_up(u_expr: str, up_expr: str, col_expr: str) -> str:
+            return f"""{{
+                uint _w26 = ((({up_expr}) & 0x3FFu) << 16) | ({u_expr});
+                float4 _xv0 = *reinterpret_cast<const device float4*>(x_row + ({col_expr}));
+                float4 _xv1 = *reinterpret_cast<const device float4*>(x_row + ({col_expr}) + 4u);
+                acc0 = metal::fma(float2(float(tg_lut[(_w26 >> 14) & 0xFFFu]), float(tg_lut[(_w26 >> 12) & 0xFFFu])), _xv0.xy, acc0);
+                acc1 = metal::fma(float2(float(tg_lut[(_w26 >> 10) & 0xFFFu]), float(tg_lut[(_w26 >>  8) & 0xFFFu])), _xv0.zw, acc1);
+                acc0 = metal::fma(float2(float(tg_lut[(_w26 >>  6) & 0xFFFu]), float(tg_lut[(_w26 >>  4) & 0xFFFu])), _xv1.xy, acc0);
+                acc1 = metal::fma(float2(float(tg_lut[(_w26 >>  2) & 0xFFFu]), float(tg_lut[ _w26        & 0xFFFu])), _xv1.zw, acc1);
+            }}"""
+        inner_body = f"""
+            ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+            const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 2ul) * 32ul + ulong(lane);
+            uint4 c0 = p4[0];
+            uint4 c1 = p4[32];
+            uint k0 = kb * 256u + local_c0;
+            uint _p0 = metal::simd_shuffle(c0.x, ushort(prev_lane));
+            uint _p1 = metal::simd_shuffle(c0.y, ushort(prev_lane));
+            uint _p2 = metal::simd_shuffle(c0.z, ushort(prev_lane));
+            uint _p3 = metal::simd_shuffle(c0.w, ushort(prev_lane));
+            uint _p4 = metal::simd_shuffle(c1.x, ushort(prev_lane));
+            uint _p5 = metal::simd_shuffle(c1.y, ushort(prev_lane));
+            uint _p6 = metal::simd_shuffle(c1.z, ushort(prev_lane));
+            uint _p7 = metal::simd_shuffle(c1.w, ushort(prev_lane));
+            {_t200_up("c0.x >> 16",     "_p0 >> 16", "k0 +   0u")}
+            {_t200_up("c0.x & 0xFFFFu", "_p0",       "k0 +  16u")}
+            {_t200_up("c0.y >> 16",     "_p1 >> 16", "k0 +  32u")}
+            {_t200_up("c0.y & 0xFFFFu", "_p1",       "k0 +  48u")}
+            {_t200_up("c0.z >> 16",     "_p2 >> 16", "k0 +  64u")}
+            {_t200_up("c0.z & 0xFFFFu", "_p2",       "k0 +  80u")}
+            {_t200_up("c0.w >> 16",     "_p3 >> 16", "k0 +  96u")}
+            {_t200_up("c0.w & 0xFFFFu", "_p3",       "k0 + 112u")}
+            {_t200_up("c1.x >> 16",     "_p4 >> 16", "k0 + 128u")}
+            {_t200_up("c1.x & 0xFFFFu", "_p4",       "k0 + 144u")}
+            {_t200_up("c1.y >> 16",     "_p5 >> 16", "k0 + 160u")}
+            {_t200_up("c1.y & 0xFFFFu", "_p5",       "k0 + 176u")}
+            {_t200_up("c1.z >> 16",     "_p6 >> 16", "k0 + 192u")}
+            {_t200_up("c1.z & 0xFFFFu", "_p6",       "k0 + 208u")}
+            {_t200_up("c1.w >> 16",     "_p7 >> 16", "k0 + 224u")}
+            {_t200_up("c1.w & 0xFFFFu", "_p7",       "k0 + 240u")}
+        """
+    elif bpw_int == 200:
         inner_body = f"""
             ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
             const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 2ul) * 32ul + ulong(lane);
@@ -330,6 +372,53 @@ def _get_gemv_soa_kernel(bpw_int: int, lut_mode: str, split_k: int, num_sg: int,
             {_soa_tile_fma_snippet(200, lut_mode, "c1.z & 0xFFFFu",  "k0 + 208u")}
             {_soa_tile_fma_snippet(200, lut_mode, "c1.w >> 16",      "k0 + 224u")}
             {_soa_tile_fma_snippet(200, lut_mode, "c1.w & 0xFFFFu",  "k0 + 240u")}
+        """
+    elif lut_mode == "tg8k" and pack6:
+        def _t300_up(u_expr: str, up_expr: str, col_expr: str) -> str:
+            return f"""{{
+                uint _u = ({u_expr});
+                uint _up = ({up_expr});
+                float4 _xv0 = *reinterpret_cast<const device float4*>(x_row + ({col_expr}));
+                float4 _xv1 = *reinterpret_cast<const device float4*>(x_row + ({col_expr}) + 4u);
+                acc0 = metal::fma(float2(float(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]),
+                                         float(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)])), _xv0.xy, acc0);
+                acc1 = metal::fma(float2(float(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]),
+                                         float(tg_lut[(_u >> 12) & 0xFFFu])), _xv0.zw, acc1);
+                acc0 = metal::fma(float2(float(tg_lut[(_u >>  9) & 0xFFFu]),
+                                         float(tg_lut[(_u >>  6) & 0xFFFu])), _xv1.xy, acc0);
+                acc1 = metal::fma(float2(float(tg_lut[(_u >>  3) & 0xFFFu]),
+                                         float(tg_lut[ _u        & 0xFFFu])), _xv1.zw, acc1);
+            }}"""
+        inner_body = f"""
+            ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+            const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 3ul) * 32ul + ulong(lane);
+            uint4 c0 = p4[0];
+            uint4 c1 = p4[32];
+            uint4 c2 = p4[64];
+            uint k0 = kb * 256u + local_c0;
+            // Packed 3x9-bit prev-lane shuffles upfront: 6 shuffles per 256-col superblock instead of 16 (bit-exact!)
+            uint _p0 = metal::simd_shuffle(((c0.x >> 8) & 0x1FFu) | (((c0.y >> 16) & 0x1FFu) << 9) | ((((c0.y & 1u) << 8) | (c0.z >> 24)) << 18), ushort(prev_lane));
+            uint _p1 = metal::simd_shuffle((c0.z & 0x1FFu) | (((c0.w >> 8) & 0x1FFu) << 9) | (((c1.x >> 16) & 0x1FFu) << 18), ushort(prev_lane));
+            uint _p2 = metal::simd_shuffle((((c1.x & 1u) << 8) | (c1.y >> 24)) | ((c1.y & 0x1FFu) << 9) | (((c1.z >> 8) & 0x1FFu) << 18), ushort(prev_lane));
+            uint _p3 = metal::simd_shuffle(((c1.w >> 16) & 0x1FFu) | ((((c1.w & 1u) << 8) | (c2.x >> 24)) << 9) | ((c2.x & 0x1FFu) << 18), ushort(prev_lane));
+            uint _p4 = metal::simd_shuffle(((c2.y >> 8) & 0x1FFu) | (((c2.z >> 16) & 0x1FFu) << 9) | ((((c2.z & 1u) << 8) | (c2.w >> 24)) << 18), ushort(prev_lane));
+            uint _p5 = metal::simd_shuffle(c2.w & 0x1FFu, ushort(prev_lane));
+            {_t300_up("c0.x >> 8",                              "_p0",       "k0 +   0u")}
+            {_t300_up("((c0.x & 0xFFu) << 16) | (c0.y >> 16)",  "_p0 >> 9",  "k0 +  16u")}
+            {_t300_up("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", "_p0 >> 18", "k0 +  32u")}
+            {_t300_up("c0.z & 0xFFFFFFu",                       "_p1",       "k0 +  48u")}
+            {_t300_up("c0.w >> 8",                              "_p1 >> 9",  "k0 +  64u")}
+            {_t300_up("((c0.w & 0xFFu) << 16) | (c1.x >> 16)",  "_p1 >> 18", "k0 +  80u")}
+            {_t300_up("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", "_p2",       "k0 +  96u")}
+            {_t300_up("c1.y & 0xFFFFFFu",                       "_p2 >> 9",  "k0 + 112u")}
+            {_t300_up("c1.z >> 8",                              "_p2 >> 18", "k0 + 128u")}
+            {_t300_up("((c1.z & 0xFFu) << 16) | (c1.w >> 16)",  "_p3",       "k0 + 144u")}
+            {_t300_up("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", "_p3 >> 9",  "k0 + 160u")}
+            {_t300_up("c2.x & 0xFFFFFFu",                       "_p3 >> 18", "k0 + 176u")}
+            {_t300_up("c2.y >> 8",                              "_p4",       "k0 + 192u")}
+            {_t300_up("((c2.y & 0xFFu) << 16) | (c2.z >> 16)",  "_p4 >> 9",  "k0 + 208u")}
+            {_t300_up("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", "_p4 >> 18", "k0 + 224u")}
+            {_t300_up("c2.w & 0xFFFFFFu",                       "_p5",       "k0 + 240u")}
         """
     else:
         inner_body = f"""
@@ -412,7 +501,7 @@ def _get_gemv_soa_kernel(bpw_int: int, lut_mode: str, split_k: int, num_sg: int,
         }}
     """
     return mx.fast.metal_kernel(
-        name=f"qwen4_gemv_soa_{bpw_int}_{lut_mode}_sk{split_k}_sg{num_sg}_mt{mt_per_sg}",
+        name=f"qwen4_gemv_soa_{bpw_int}_{lut_mode}_sk{split_k}_sg{num_sg}_mt{mt_per_sg}{'_p6' if pack6 else ''}",
         input_names=["x", "soa", "lut", "row_alpha"],
         output_names=["out"],
         source=source,
@@ -444,7 +533,8 @@ def cquant_gemv_soa(
     sk = min(split_k, kb_total)
     if sk not in (1, 2, 4):
         sk = 1
-    k = _get_gemv_soa_kernel(bpw_int, lut_mode, sk, num_sg, mt_per_sg)
+    use_pack6 = (bpw_int == 300 and lut_mode == "tg8k" and m >= 32768)
+    k = _get_gemv_soa_kernel(bpw_int, lut_mode, sk, num_sg, mt_per_sg, use_pack6)
     tiles_per_tg = num_sg * mt_per_sg
     n_tg_x = (mt + tiles_per_tg - 1) // tiles_per_tg
     out_shape = (sk, m) if sk > 1 else (m,)
@@ -1011,56 +1101,60 @@ def cquant_moe_indexed_down_2d_soa(
 
 
 @functools.lru_cache(maxsize=None)
-def _get_gemm_small_b_soa_kernel(bpw_int: int, batch_b: int, num_sg: int):
-    """Weight-stationary coalesced lane-disjoint SoA GEMM for 2 <= B <= 8 (reads weights ONCE!)."""
-    assert bpw_int in (200, 300) and 2 <= batch_b <= 8
+def _get_gemm_small_b_sgmm_soa_kernel(bpw_int: int, num_sg: int, mt_per_sg: int = 1, split_k: int = 1):
+    """Fused TG8K SoA decode -> hardware simdgroup_half8x8 MMA (FP32 acc) for 2 <= B <= 8 (reads weights ONCE!)."""
+    assert bpw_int in (200, 300)
+    assert split_k in (1, 2, 4)
+    assert mt_per_sg in (1, 2, 4)
+    n_threads = num_sg * 32
+    tiles_per_tg = num_sg * mt_per_sg
 
-    def _tile_b(u_expr: str, col_expr: str) -> str:
+    def _tile_sgmm(u_expr: str, k_off: int) -> str:
         if bpw_int == 200:
             dec = f"""
                 uint _u = ({u_expr});
                 uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
                 uint _w26 = ((_up & 0x3FFu) << 16) | _u;
-                float _w0 = float(lut[(_w26 >> 14) & 0xFFFu]);
-                float _w1 = float(lut[(_w26 >> 12) & 0xFFFu]);
-                float _w2 = float(lut[(_w26 >> 10) & 0xFFFu]);
-                float _w3 = float(lut[(_w26 >>  8) & 0xFFFu]);
-                float _w4 = float(lut[(_w26 >>  6) & 0xFFFu]);
-                float _w5 = float(lut[(_w26 >>  4) & 0xFFFu]);
-                float _w6 = float(lut[(_w26 >>  2) & 0xFFFu]);
-                float _w7 = float(lut[ _w26        & 0xFFFu]);
+                threadgroup half* _wp = w_sg + local_r * 16u + local_c0;
+                _wp[0] = tg_lut[(_w26 >> 14) & 0xFFFu];
+                _wp[1] = tg_lut[(_w26 >> 12) & 0xFFFu];
+                _wp[2] = tg_lut[(_w26 >> 10) & 0xFFFu];
+                _wp[3] = tg_lut[(_w26 >>  8) & 0xFFFu];
+                _wp[4] = tg_lut[(_w26 >>  6) & 0xFFFu];
+                _wp[5] = tg_lut[(_w26 >>  4) & 0xFFFu];
+                _wp[6] = tg_lut[(_w26 >>  2) & 0xFFFu];
+                _wp[7] = tg_lut[ _w26        & 0xFFFu];
             """
         else:
             dec = f"""
                 uint _u = ({u_expr});
                 uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
-                ulong _w33 = (ulong(_up & 0x1FFu) << 24) | ulong(_u);
-                float _w0 = float(lut[uint((_w33 >> 21) & 0xFFFul)]);
-                float _w1 = float(lut[uint((_w33 >> 18) & 0xFFFul)]);
-                float _w2 = float(lut[uint((_w33 >> 15) & 0xFFFul)]);
-                float _w3 = float(lut[uint((_w33 >> 12) & 0xFFFul)]);
-                float _w4 = float(lut[uint((_w33 >>  9) & 0xFFFul)]);
-                float _w5 = float(lut[uint((_w33 >>  6) & 0xFFFul)]);
-                float _w6 = float(lut[uint((_w33 >>  3) & 0xFFFul)]);
-                float _w7 = float(lut[uint( _w33        & 0xFFFul)]);
+                threadgroup half* _wp = w_sg + local_r * 16u + local_c0;
+                _wp[0] = tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)];
+                _wp[1] = tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)];
+                _wp[2] = tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)];
+                _wp[3] = tg_lut[(_u >> 12) & 0xFFFu];
+                _wp[4] = tg_lut[(_u >>  9) & 0xFFFu];
+                _wp[5] = tg_lut[(_u >>  6) & 0xFFFu];
+                _wp[6] = tg_lut[(_u >>  3) & 0xFFFu];
+                _wp[7] = tg_lut[ _u        & 0xFFFu];
             """
         return f"""{{
             {dec}
-            uint _c = ({col_expr});
-            MLX_MTL_PRAGMA_UNROLL
-            for (uint _b = 0u; _b < {batch_b}u; ++_b) {{
-                const device float* _xr = x + ulong(_b) * ulong(n_cols) + _c;
-                float4 _xv0 = *reinterpret_cast<const device float4*>(_xr);
-                float4 _xv1 = *reinterpret_cast<const device float4*>(_xr + 4u);
-                acc[_b] = metal::fma(_w0, _xv0.x, acc[_b]);
-                acc[_b] = metal::fma(_w1, _xv0.y, acc[_b]);
-                acc[_b] = metal::fma(_w2, _xv0.z, acc[_b]);
-                acc[_b] = metal::fma(_w3, _xv0.w, acc[_b]);
-                acc[_b] = metal::fma(_w4, _xv1.x, acc[_b]);
-                acc[_b] = metal::fma(_w5, _xv1.y, acc[_b]);
-                acc[_b] = metal::fma(_w6, _xv1.z, acc[_b]);
-                acc[_b] = metal::fma(_w7, _xv1.w, acc[_b]);
-            }}
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            metal::simdgroup_half8x8 wb00, wb01, wb10, wb11, xa0, xa1;
+            metal::simdgroup_load(wb00, w_sg + 0u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb01, w_sg + 8u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb10, w_sg + 128u, 16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb11, w_sg + 136u, 16ul, ulong2(0, 0), true);
+            const device half* _xbase = x + ulong(kb * 256u + {k_off}u);
+            metal::simdgroup_load(xa0, _xbase, ulong(n_cols));
+            metal::simdgroup_load(xa1, _xbase + 8ul, ulong(n_cols));
+            metal::simdgroup_multiply_accumulate(acc0, xa0, wb00, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa0, wb10, acc1);
+            metal::simdgroup_multiply_accumulate(acc0, xa1, wb01, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa1, wb11, acc1);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
         }}"""
 
     if bpw_int == 200:
@@ -1069,23 +1163,14 @@ def _get_gemm_small_b_soa_kernel(bpw_int: int, batch_b: int, num_sg: int):
             const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 2ul) * 32ul + ulong(lane);
             uint4 c0 = p4[0];
             uint4 c1 = p4[32];
-            uint k0 = kb * 256u + local_c0;
-            {_tile_b("c0.x >> 16",     "k0 +   0u")}
-            {_tile_b("c0.x & 0xFFFFu", "k0 +  16u")}
-            {_tile_b("c0.y >> 16",     "k0 +  32u")}
-            {_tile_b("c0.y & 0xFFFFu", "k0 +  48u")}
-            {_tile_b("c0.z >> 16",     "k0 +  64u")}
-            {_tile_b("c0.z & 0xFFFFu", "k0 +  80u")}
-            {_tile_b("c0.w >> 16",     "k0 +  96u")}
-            {_tile_b("c0.w & 0xFFFFu", "k0 + 112u")}
-            {_tile_b("c1.x >> 16",     "k0 + 128u")}
-            {_tile_b("c1.x & 0xFFFFu", "k0 + 144u")}
-            {_tile_b("c1.y >> 16",     "k0 + 160u")}
-            {_tile_b("c1.y & 0xFFFFu", "k0 + 176u")}
-            {_tile_b("c1.z >> 16",     "k0 + 192u")}
-            {_tile_b("c1.z & 0xFFFFu", "k0 + 208u")}
-            {_tile_b("c1.w >> 16",     "k0 + 224u")}
-            {_tile_b("c1.w & 0xFFFFu", "k0 + 240u")}
+            {_tile_sgmm("c0.x >> 16", 0)}     {_tile_sgmm("c0.x & 0xFFFFu", 16)}
+            {_tile_sgmm("c0.y >> 16", 32)}    {_tile_sgmm("c0.y & 0xFFFFu", 48)}
+            {_tile_sgmm("c0.z >> 16", 64)}    {_tile_sgmm("c0.z & 0xFFFFu", 80)}
+            {_tile_sgmm("c0.w >> 16", 96)}    {_tile_sgmm("c0.w & 0xFFFFu", 112)}
+            {_tile_sgmm("c1.x >> 16", 128)}   {_tile_sgmm("c1.x & 0xFFFFu", 144)}
+            {_tile_sgmm("c1.y >> 16", 160)}   {_tile_sgmm("c1.y & 0xFFFFu", 176)}
+            {_tile_sgmm("c1.z >> 16", 192)}   {_tile_sgmm("c1.z & 0xFFFFu", 208)}
+            {_tile_sgmm("c1.w >> 16", 224)}   {_tile_sgmm("c1.w & 0xFFFFu", 240)}
         """
     else:
         inner = f"""
@@ -1094,64 +1179,111 @@ def _get_gemm_small_b_soa_kernel(bpw_int: int, batch_b: int, num_sg: int):
             uint4 c0 = p4[0];
             uint4 c1 = p4[32];
             uint4 c2 = p4[64];
-            uint k0 = kb * 256u + local_c0;
-            {_tile_b("c0.x >> 8",                              "k0 +   0u")}
-            {_tile_b("((c0.x & 0xFFu) << 16) | (c0.y >> 16)",  "k0 +  16u")}
-            {_tile_b("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", "k0 +  32u")}
-            {_tile_b("c0.z & 0xFFFFFFu",                       "k0 +  48u")}
-            {_tile_b("c0.w >> 8",                              "k0 +  64u")}
-            {_tile_b("((c0.w & 0xFFu) << 16) | (c1.x >> 16)",  "k0 +  80u")}
-            {_tile_b("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", "k0 +  96u")}
-            {_tile_b("c1.y & 0xFFFFFFu",                       "k0 + 112u")}
-            {_tile_b("c1.z >> 8",                              "k0 + 128u")}
-            {_tile_b("((c1.z & 0xFFu) << 16) | (c1.w >> 16)",  "k0 + 144u")}
-            {_tile_b("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", "k0 + 160u")}
-            {_tile_b("c2.x & 0xFFFFFFu",                       "k0 + 176u")}
-            {_tile_b("c2.y >> 8",                              "k0 + 192u")}
-            {_tile_b("((c2.y & 0xFFu) << 16) | (c2.z >> 16)",  "k0 + 208u")}
-            {_tile_b("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", "k0 + 224u")}
-            {_tile_b("c2.w & 0xFFFFFFu",                       "k0 + 240u")}
+            {_tile_sgmm("c0.x >> 8", 0)}
+            {_tile_sgmm("((c0.x & 0xFFu) << 16) | (c0.y >> 16)", 16)}
+            {_tile_sgmm("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", 32)}
+            {_tile_sgmm("c0.z & 0xFFFFFFu", 48)}
+            {_tile_sgmm("c0.w >> 8", 64)}
+            {_tile_sgmm("((c0.w & 0xFFu) << 16) | (c1.x >> 16)", 80)}
+            {_tile_sgmm("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", 96)}
+            {_tile_sgmm("c1.y & 0xFFFFFFu", 112)}
+            {_tile_sgmm("c1.z >> 8", 128)}
+            {_tile_sgmm("((c1.z & 0xFFu) << 16) | (c1.w >> 16)", 144)}
+            {_tile_sgmm("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", 160)}
+            {_tile_sgmm("c2.x & 0xFFFFFFu", 176)}
+            {_tile_sgmm("c2.y >> 8", 192)}
+            {_tile_sgmm("((c2.y & 0xFFu) << 16) | (c2.z >> 16)", 208)}
+            {_tile_sgmm("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", 224)}
+            {_tile_sgmm("c2.w & 0xFFFFFFu", 240)}
         """
+
+    out_offset = (
+        "(ulong(sk) * ulong(batch_b) + ulong(_br)) * ulong(m_rows) + ulong(_row)"
+        if split_k > 1
+        else "ulong(_br) * ulong(m_rows) + ulong(_row)"
+    )
 
     source = f"""
         uint tid = thread_position_in_threadgroup.x;
         uint sg = tid >> 5;
         uint lane = tid & 31u;
         uint prev_lane = (lane + 31u) & 31u;
-        uint m_tile = threadgroup_position_in_grid.x * {num_sg}u + sg;
+        uint chunk = threadgroup_position_in_grid.x;
+        uint sk = threadgroup_position_in_grid.y;
         uint m_tiles_total = uint(soa_shape[0]);
         uint kb_total = uint(soa_shape[1]);
-        if (m_tile >= m_tiles_total) return;
+        uint batch_b = b_param[0];
+
+        threadgroup uint4 tg_u4[512]; // 8 KB LUT
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        threadgroup half w_tg[{num_sg}][256];
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint kb_per = (kb_total + {split_k}u - 1u) / {split_k}u;
+        uint kb_start = sk * kb_per;
+        uint kb_end = min(kb_start + kb_per, kb_total);
 
         uint n_cols = kb_total * 256u;
+        uint m_rows = m_tiles_total * 16u;
         uint local_r = lane >> 1;
         uint local_c0 = (lane & 1u) << 3;
-        float acc[{batch_b}];
-        MLX_MTL_PRAGMA_UNROLL
-        for (uint _b = 0u; _b < {batch_b}u; ++_b) acc[_b] = 0.0f;
+        threadgroup half* w_sg = w_tg[sg];
+        threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(w_sg);
 
-        for (uint kb = 0u; kb < kb_total; ++kb) {{
-            {inner}
-        }}
+        for (uint mi = 0u; mi < {mt_per_sg}u; ++mi) {{
+            uint m_tile = chunk * {tiles_per_tg}u + mi * {num_sg}u + sg;
+            if (m_tile >= m_tiles_total) break;
 
-        uint row = m_tile * 16u + local_r;
-        uint m_rows = m_tiles_total * 16u;
-        float alpha = float(row_alpha[row]);
-        MLX_MTL_PRAGMA_UNROLL
-        for (uint _b = 0u; _b < {batch_b}u; ++_b) {{
-            acc[_b] += metal::simd_shuffle_xor(acc[_b], ushort(1));
-            if ((lane & 1u) == 0u) {{
-                out[ulong(_b) * ulong(m_rows) + ulong(row)] = acc[_b] * alpha;
+            metal::simdgroup_float8x8 acc0 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            metal::simdgroup_float8x8 acc1 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            for (uint kb = kb_start; kb < kb_end; ++kb) {{
+                {inner}
             }}
+
+            metal::simdgroup_store(acc0, c_sg, 8ul);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            for (uint _i = lane; _i < 64u; _i += 32u) {{
+                uint _br = _i >> 3;
+                if (_br < batch_b) {{
+                    uint _row = m_tile * 16u + (_i & 7u);
+                    out[{out_offset}] = c_sg[_i] * float(row_alpha[_row]);
+                }}
+            }}
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            metal::simdgroup_store(acc1, c_sg, 8ul);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            for (uint _i = lane; _i < 64u; _i += 32u) {{
+                uint _br = _i >> 3;
+                if (_br < batch_b) {{
+                    uint _row = m_tile * 16u + 8u + (_i & 7u);
+                    out[{out_offset}] = c_sg[_i] * float(row_alpha[_row]);
+                }}
+            }}
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
         }}
     """
     return mx.fast.metal_kernel(
-        name=f"qwen4_gemm_smallb_{bpw_int}_b{batch_b}_sg{num_sg}",
-        input_names=["x", "soa", "lut", "row_alpha"],
+        name=f"qwen4_gemm_smallb_sgmm_{bpw_int}_sg{num_sg}_mt{mt_per_sg}_sk{split_k}",
+        input_names=["x", "soa", "lut", "row_alpha", "b_param"],
         output_names=["out"],
         source=source,
+        header="#include <metal_simdgroup_matrix>\n",
         ensure_row_contiguous=True,
     )
+
+
+_SMALL_B_PARAM_CACHE: Dict[int, mx.array] = {}
+
+
+def _get_small_b_param(b: int) -> mx.array:
+    arr = _SMALL_B_PARAM_CACHE.get(b)
+    if arr is None:
+        arr = mx.array([b], dtype=mx.uint32)
+        _SMALL_B_PARAM_CACHE[b] = arr
+    return arr
 
 
 def cquant_gemm_small_b_soa(
@@ -1164,24 +1296,44 @@ def cquant_gemm_small_b_soa(
     bpw: float,
     num_sg: int = 2,
 ) -> mx.array:
-    """Weight-stationary SoA GEMM for 2 <= B <= 8 -> FP32 `(*batch, m)`."""
+    """Weight-stationary TG8K + hardware simdgroup_half8x8 MMA GEMM for 2 <= B <= 8 -> FP32 `(*batch, m)`."""
     orig_shape = x_rot.shape
     b = x_rot.size // n
     assert 2 <= b <= 8
-    x2 = x_rot.reshape(b, n).astype(mx.float32)
+    x_h = x_rot.reshape(b, n).astype(mx.float16)
+    if b < 8:
+        x_h = mx.pad(x_h, [(0, 8 - b), (0, 0)])
     lut_h = lut if lut.dtype == mx.float16 else lut.astype(mx.float16)
     ra_h = row_alpha if row_alpha.dtype == mx.float16 else row_alpha.astype(mx.float16)
     bpw_int = int(round(float(bpw) * 100))
     mt = m // 16
-    k = _get_gemm_small_b_soa_kernel(bpw_int, b, num_sg)
-    n_tg_x = (mt + num_sg - 1) // num_sg
+    kb_total = n // 256
+    # Balance GPU core utilization (split_k for small-M tall-K like HC_down 256x8192)
+    # against 8 KB LUT amortization (mt_per_sg=4 ONLY for tiny-K like HC_up 8192x256).
+    # For kb_total >= 4 (GDN, QSA, LM Head), mt_per_sg=1 maximizes TG wave occupancy.
+    if mt <= 32 and kb_total >= 16:
+        eff_sg, mt_per_sg, sk = 2, 1, 4
+    elif mt <= 16:
+        eff_sg, mt_per_sg, sk = 1, 1, 2 if kb_total >= 4 else 1
+    elif mt >= 128 and kb_total <= 2:
+        eff_sg, mt_per_sg, sk = 4, 4, 1
+    elif mt >= 128:
+        eff_sg, mt_per_sg, sk = 4, 1, 1
+    else:
+        eff_sg, mt_per_sg, sk = max(2, min(int(num_sg), 4)), 1, 1
+    k = _get_gemm_small_b_sgmm_soa_kernel(bpw_int, eff_sg, mt_per_sg, sk)
+    tiles_per_tg = eff_sg * mt_per_sg
+    n_tg_x = (mt + tiles_per_tg - 1) // tiles_per_tg
+    out_shape = (sk, b, m) if sk > 1 else (b, m)
     out = k(
-        inputs=[x2, soa, lut_h, ra_h],
-        grid=(n_tg_x * num_sg * 32, 1, 1),
-        threadgroup=(num_sg * 32, 1, 1),
-        output_shapes=[(b, m)],
+        inputs=[x_h, soa, lut_h, ra_h, _get_small_b_param(b)],
+        grid=(n_tg_x * eff_sg * 32, sk, 1),
+        threadgroup=(eff_sg * 32, 1, 1),
+        output_shapes=[out_shape],
         output_dtypes=[mx.float32],
     )[0]
+    if sk > 1:
+        out = mx.sum(out, axis=0)
     return out.reshape(*orig_shape[:-1], m)
 
 
@@ -1222,3 +1374,1148 @@ def cquant_linear_rot(
     y_raw = mx.matmul(x_bf16, q_mat.T).astype(mx.float32)
     y_rot = y_raw * row_alpha.astype(mx.float32)
     return y_rot.reshape(*orig_shape[:-1], m)
+
+
+# ==============================================================================
+# 6. Hybrid Grouped MoE Prefill Kernels (Small Register-Pure 1..4 + Fused SGMM8)
+# ==============================================================================
+
+_MOE_SGMM_HEADER = """
+#include <metal_simdgroup_matrix>
+"""
+
+
+_MOE_PF_SMALL_HEADER = """
+template <uint B>
+inline void moe_pf_tile_200(
+    uint u, uint prev_lane, const threadgroup half* tg_lut,
+    const device half* x_base, uint n_cols, uint c_off, thread float (&acc)[B])
+{
+    uint up = metal::simd_shuffle(u, ushort(prev_lane));
+    uint w26 = ((up & 0x3FFu) << 16) | u;
+    float w0 = float(tg_lut[(w26 >> 14) & 0xFFFu]);
+    float w1 = float(tg_lut[(w26 >> 12) & 0xFFFu]);
+    float w2 = float(tg_lut[(w26 >> 10) & 0xFFFu]);
+    float w3 = float(tg_lut[(w26 >>  8) & 0xFFFu]);
+    float w4 = float(tg_lut[(w26 >>  6) & 0xFFFu]);
+    float w5 = float(tg_lut[(w26 >>  4) & 0xFFFu]);
+    float w6 = float(tg_lut[(w26 >>  2) & 0xFFFu]);
+    float w7 = float(tg_lut[ w26        & 0xFFFu]);
+    MLX_MTL_PRAGMA_UNROLL
+    for (uint b = 0u; b < B; ++b) {
+        const device half* xr = x_base + ulong(b) * ulong(n_cols) + c_off;
+        float4 v0 = float4(*reinterpret_cast<const device half4*>(xr));
+        float4 v1 = float4(*reinterpret_cast<const device half4*>(xr + 4u));
+        acc[b] = metal::fma(w0, v0.x, acc[b]); acc[b] = metal::fma(w1, v0.y, acc[b]);
+        acc[b] = metal::fma(w2, v0.z, acc[b]); acc[b] = metal::fma(w3, v0.w, acc[b]);
+        acc[b] = metal::fma(w4, v1.x, acc[b]); acc[b] = metal::fma(w5, v1.y, acc[b]);
+        acc[b] = metal::fma(w6, v1.z, acc[b]); acc[b] = metal::fma(w7, v1.w, acc[b]);
+    }
+}
+
+template <uint B>
+inline void moe_pf_run_200(
+    const device uint32_t* src_soa, ulong exp_mt_base, uint kb_total,
+    uint lane, uint prev_lane, uint local_c0,
+    const threadgroup half* tg_lut, const device half* x_base, uint n_cols,
+    device float* dst, uint t_off, uint m_rows, uint row, float alpha)
+{
+    float acc[B];
+    MLX_MTL_PRAGMA_UNROLL
+    for (uint b = 0u; b < B; ++b) acc[b] = 0.0f;
+    for (uint kb = 0u; kb < kb_total; ++kb) {
+        ulong blk = exp_mt_base + ulong(kb);
+        const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
+        uint4 c0 = p4[0]; uint4 c1 = p4[32];
+        uint k0 = kb * 256u + local_c0;
+        moe_pf_tile_200<B>(c0.x >> 16,     prev_lane, tg_lut, x_base, n_cols, k0 +   0u, acc);
+        moe_pf_tile_200<B>(c0.x & 0xFFFFu, prev_lane, tg_lut, x_base, n_cols, k0 +  16u, acc);
+        moe_pf_tile_200<B>(c0.y >> 16,     prev_lane, tg_lut, x_base, n_cols, k0 +  32u, acc);
+        moe_pf_tile_200<B>(c0.y & 0xFFFFu, prev_lane, tg_lut, x_base, n_cols, k0 +  48u, acc);
+        moe_pf_tile_200<B>(c0.z >> 16,     prev_lane, tg_lut, x_base, n_cols, k0 +  64u, acc);
+        moe_pf_tile_200<B>(c0.z & 0xFFFFu, prev_lane, tg_lut, x_base, n_cols, k0 +  80u, acc);
+        moe_pf_tile_200<B>(c0.w >> 16,     prev_lane, tg_lut, x_base, n_cols, k0 +  96u, acc);
+        moe_pf_tile_200<B>(c0.w & 0xFFFFu, prev_lane, tg_lut, x_base, n_cols, k0 + 112u, acc);
+        moe_pf_tile_200<B>(c1.x >> 16,     prev_lane, tg_lut, x_base, n_cols, k0 + 128u, acc);
+        moe_pf_tile_200<B>(c1.x & 0xFFFFu, prev_lane, tg_lut, x_base, n_cols, k0 + 144u, acc);
+        moe_pf_tile_200<B>(c1.y >> 16,     prev_lane, tg_lut, x_base, n_cols, k0 + 160u, acc);
+        moe_pf_tile_200<B>(c1.y & 0xFFFFu, prev_lane, tg_lut, x_base, n_cols, k0 + 176u, acc);
+        moe_pf_tile_200<B>(c1.z >> 16,     prev_lane, tg_lut, x_base, n_cols, k0 + 192u, acc);
+        moe_pf_tile_200<B>(c1.z & 0xFFFFu, prev_lane, tg_lut, x_base, n_cols, k0 + 208u, acc);
+        moe_pf_tile_200<B>(c1.w >> 16,     prev_lane, tg_lut, x_base, n_cols, k0 + 224u, acc);
+        moe_pf_tile_200<B>(c1.w & 0xFFFFu, prev_lane, tg_lut, x_base, n_cols, k0 + 240u, acc);
+    }
+    MLX_MTL_PRAGMA_UNROLL
+    for (uint b = 0u; b < B; ++b) {
+        acc[b] += metal::simd_shuffle_xor(acc[b], ushort(1));
+        if ((lane & 1u) == 0u) dst[ulong(t_off + b) * ulong(m_rows) + ulong(row)] = acc[b] * alpha;
+    }
+}
+
+template <uint B>
+inline void moe_pf_tile_300(
+    uint u, uint prev_lane, const threadgroup half* tg_lut,
+    const device half* x_base, uint n_cols, uint c_off, thread float (&acc)[B])
+{
+    uint up = metal::simd_shuffle(u, ushort(prev_lane));
+    float w0 = float(tg_lut[((up & 0x1FFu) << 3) | (u >> 21)]);
+    float w1 = float(tg_lut[((up & 0x3Fu) << 6) | ((u >> 18) & 0x3Fu)]);
+    float w2 = float(tg_lut[((up & 0x7u) << 9) | ((u >> 15) & 0x1FFu)]);
+    float w3 = float(tg_lut[(u >> 12) & 0xFFFu]);
+    float w4 = float(tg_lut[(u >>  9) & 0xFFFu]);
+    float w5 = float(tg_lut[(u >>  6) & 0xFFFu]);
+    float w6 = float(tg_lut[(u >>  3) & 0xFFFu]);
+    float w7 = float(tg_lut[ u        & 0xFFFu]);
+    MLX_MTL_PRAGMA_UNROLL
+    for (uint b = 0u; b < B; ++b) {
+        const device half* xr = x_base + ulong(b) * ulong(n_cols) + c_off;
+        float4 v0 = float4(*reinterpret_cast<const device half4*>(xr));
+        float4 v1 = float4(*reinterpret_cast<const device half4*>(xr + 4u));
+        acc[b] = metal::fma(w0, v0.x, acc[b]); acc[b] = metal::fma(w1, v0.y, acc[b]);
+        acc[b] = metal::fma(w2, v0.z, acc[b]); acc[b] = metal::fma(w3, v0.w, acc[b]);
+        acc[b] = metal::fma(w4, v1.x, acc[b]); acc[b] = metal::fma(w5, v1.y, acc[b]);
+        acc[b] = metal::fma(w6, v1.z, acc[b]); acc[b] = metal::fma(w7, v1.w, acc[b]);
+    }
+}
+
+template <uint B>
+inline void moe_pf_run_300(
+    const device uint32_t* down_soa, ulong exp_mt_base, uint kb_total,
+    uint lane, uint prev_lane, uint local_c0,
+    const threadgroup half* tg_lut, const device half* x_base, uint n_cols,
+    device float* d_out, uint t_off, uint m_rows, uint row, float alpha)
+{
+    float acc[B];
+    MLX_MTL_PRAGMA_UNROLL
+    for (uint b = 0u; b < B; ++b) acc[b] = 0.0f;
+    for (uint kb = 0u; kb < kb_total; ++kb) {
+        ulong blk = exp_mt_base + ulong(kb);
+        const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
+        uint4 c0 = p4[0]; uint4 c1 = p4[32]; uint4 c2 = p4[64];
+        uint k0 = kb * 256u + local_c0;
+        moe_pf_tile_300<B>(c0.x >> 8,                              prev_lane, tg_lut, x_base, n_cols, k0 +   0u, acc);
+        moe_pf_tile_300<B>(((c0.x & 0xFFu) << 16) | (c0.y >> 16),  prev_lane, tg_lut, x_base, n_cols, k0 +  16u, acc);
+        moe_pf_tile_300<B>(((c0.y & 0xFFFFu) << 8) | (c0.z >> 24), prev_lane, tg_lut, x_base, n_cols, k0 +  32u, acc);
+        moe_pf_tile_300<B>(c0.z & 0xFFFFFFu,                       prev_lane, tg_lut, x_base, n_cols, k0 +  48u, acc);
+        moe_pf_tile_300<B>(c0.w >> 8,                              prev_lane, tg_lut, x_base, n_cols, k0 +  64u, acc);
+        moe_pf_tile_300<B>(((c0.w & 0xFFu) << 16) | (c1.x >> 16),  prev_lane, tg_lut, x_base, n_cols, k0 +  80u, acc);
+        moe_pf_tile_300<B>(((c1.x & 0xFFFFu) << 8) | (c1.y >> 24), prev_lane, tg_lut, x_base, n_cols, k0 +  96u, acc);
+        moe_pf_tile_300<B>(c1.y & 0xFFFFFFu,                       prev_lane, tg_lut, x_base, n_cols, k0 + 112u, acc);
+        moe_pf_tile_300<B>(c1.z >> 8,                              prev_lane, tg_lut, x_base, n_cols, k0 + 128u, acc);
+        moe_pf_tile_300<B>(((c1.z & 0xFFu) << 16) | (c1.w >> 16),  prev_lane, tg_lut, x_base, n_cols, k0 + 144u, acc);
+        moe_pf_tile_300<B>(((c1.w & 0xFFFFu) << 8) | (c2.x >> 24), prev_lane, tg_lut, x_base, n_cols, k0 + 160u, acc);
+        moe_pf_tile_300<B>(c2.x & 0xFFFFFFu,                       prev_lane, tg_lut, x_base, n_cols, k0 + 176u, acc);
+        moe_pf_tile_300<B>(c2.y >> 8,                              prev_lane, tg_lut, x_base, n_cols, k0 + 192u, acc);
+        moe_pf_tile_300<B>(((c2.y & 0xFFu) << 16) | (c2.z >> 16),  prev_lane, tg_lut, x_base, n_cols, k0 + 208u, acc);
+        moe_pf_tile_300<B>(((c2.z & 0xFFFFu) << 8) | (c2.w >> 24), prev_lane, tg_lut, x_base, n_cols, k0 + 224u, acc);
+        moe_pf_tile_300<B>(c2.w & 0xFFFFFFu,                       prev_lane, tg_lut, x_base, n_cols, k0 + 240u, acc);
+    }
+    MLX_MTL_PRAGMA_UNROLL
+    for (uint b = 0u; b < B; ++b) {
+        acc[b] += metal::simd_shuffle_xor(acc[b], ushort(1));
+        if ((lane & 1u) == 0u) d_out[ulong(t_off + b) * ulong(m_rows) + ulong(row)] = acc[b] * alpha;
+    }
+}
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_prefill_small_reg_gu_kernel(num_sg: int = 4, mt_per_sg: int = 1):
+    """Weight-stationary TG8K 2-bit Gate+Up for 1..4 tokens/expert (zero dense weight expansion, pure registers)."""
+    n_threads = num_sg * 32
+    tiles_per_tg = num_sg * mt_per_sg
+    src = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint chunk = threadgroup_position_in_grid.x;
+        uint g_gu = threadgroup_position_in_grid.y;
+        uint n_tiles = uint(tile_e_shape[0]);
+        bool is_up = (g_gu >= n_tiles);
+        uint g = is_up ? (g_gu - n_tiles) : g_gu;
+        uint e_idx = uint(tile_e[g]);
+        uint t_off = tile_off[g];
+        uint t_len = uint(tile_len[g]);
+
+        uint mt_total = uint(gate_soa_shape[1]);
+        uint kb_total = uint(gate_soa_shape[2]);
+        uint m_rows = mt_total * 16u;
+        uint n_cols = kb_total * 256u;
+
+        uint cid = uint(is_up ? up_cid[e_idx] : gate_cid[e_idx]);
+        threadgroup uint4 tg_u4[512];
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        const device uint4* s4 = reinterpret_cast<const device uint4*>((is_up ? up_luts : gate_luts) + ulong(cid) * 4096ul);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        const device uint32_t* src_soa = is_up ? up_soa : gate_soa;
+        const device half* src_alpha = (is_up ? up_alpha : gate_alpha) + ulong(e_idx) * ulong(m_rows);
+        const device half* x_base = x_sorted + ulong(t_off) * ulong(n_cols);
+        device float* dst = is_up ? u_out : g_out;
+
+        for (uint mi = 0u; mi < {mt_per_sg}u; ++mi) {{
+            uint m_tile = chunk * {tiles_per_tg}u + mi * {num_sg}u + sg;
+            if (m_tile >= mt_total) break;
+            uint row = m_tile * 16u + local_r;
+            float alpha = float(src_alpha[row]);
+            ulong exp_mt_base = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total);
+            if (t_len == 1u) moe_pf_run_200<1>(src_soa, exp_mt_base, kb_total, lane, prev_lane, local_c0, tg_lut, x_base, n_cols, dst, t_off, m_rows, row, alpha);
+            else if (t_len == 2u) moe_pf_run_200<2>(src_soa, exp_mt_base, kb_total, lane, prev_lane, local_c0, tg_lut, x_base, n_cols, dst, t_off, m_rows, row, alpha);
+            else if (t_len == 3u) moe_pf_run_200<3>(src_soa, exp_mt_base, kb_total, lane, prev_lane, local_c0, tg_lut, x_base, n_cols, dst, t_off, m_rows, row, alpha);
+            else moe_pf_run_200<4>(src_soa, exp_mt_base, kb_total, lane, prev_lane, local_c0, tg_lut, x_base, n_cols, dst, t_off, m_rows, row, alpha);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_moe_pf_small_gu_sg{num_sg}_mt{mt_per_sg}",
+        input_names=[
+            "x_sorted", "tile_e", "tile_off", "tile_len",
+            "gate_soa", "gate_luts", "gate_alpha", "gate_cid",
+            "up_soa", "up_luts", "up_alpha", "up_cid",
+        ],
+        output_names=["g_out", "u_out"],
+        source=src,
+        header=_MOE_PF_SMALL_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_prefill_small_reg_dn_kernel(num_sg: int = 4, mt_per_sg: int = 2):
+    """Weight-stationary TG8K 3-bit Down for 1..4 tokens/expert (zero dense weight expansion, pure registers)."""
+    n_threads = num_sg * 32
+    tiles_per_tg = num_sg * mt_per_sg
+    src = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint chunk = threadgroup_position_in_grid.x;
+        uint g = threadgroup_position_in_grid.y;
+        uint e_idx = uint(tile_e[g]);
+        uint t_off = tile_off[g];
+        uint t_len = uint(tile_len[g]);
+
+        uint mt_total = uint(down_soa_shape[1]);
+        uint kb_total = uint(down_soa_shape[2]);
+        uint m_rows = mt_total * 16u;
+        uint n_cols = kb_total * 256u;
+
+        uint cid = uint(down_cid[e_idx]);
+        threadgroup uint4 tg_u4[512];
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(down_luts + ulong(cid) * 4096ul);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        const device half* src_alpha = down_alpha + ulong(e_idx) * ulong(m_rows);
+        const device half* x_base = mid_sorted + ulong(t_off) * ulong(n_cols);
+
+        for (uint mi = 0u; mi < {mt_per_sg}u; ++mi) {{
+            uint m_tile = chunk * {tiles_per_tg}u + mi * {num_sg}u + sg;
+            if (m_tile >= mt_total) break;
+            uint row = m_tile * 16u + local_r;
+            float alpha = float(src_alpha[row]);
+            ulong exp_mt_base = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total);
+            if (t_len == 1u) moe_pf_run_300<1>(down_soa, exp_mt_base, kb_total, lane, prev_lane, local_c0, tg_lut, x_base, n_cols, d_out, t_off, m_rows, row, alpha);
+            else if (t_len == 2u) moe_pf_run_300<2>(down_soa, exp_mt_base, kb_total, lane, prev_lane, local_c0, tg_lut, x_base, n_cols, d_out, t_off, m_rows, row, alpha);
+            else if (t_len == 3u) moe_pf_run_300<3>(down_soa, exp_mt_base, kb_total, lane, prev_lane, local_c0, tg_lut, x_base, n_cols, d_out, t_off, m_rows, row, alpha);
+            else moe_pf_run_300<4>(down_soa, exp_mt_base, kb_total, lane, prev_lane, local_c0, tg_lut, x_base, n_cols, d_out, t_off, m_rows, row, alpha);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_moe_pf_small_dn_sg{num_sg}_mt{mt_per_sg}",
+        input_names=["mid_sorted", "tile_e", "tile_off", "tile_len", "down_soa", "down_luts", "down_alpha", "down_cid"],
+        output_names=["d_out"],
+        source=src,
+        header=_MOE_PF_SMALL_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_prefill_sgmm8_gu_kernel(num_sg: int = 4, mt_per_sg: int = 1):
+    """Fused TG8K 2-bit decode -> simdgroup_half8x8 GEMM (FP32 acc) for moderate expert tiles (<= 8 rows/tile)."""
+    n_threads = num_sg * 32
+    tiles_per_tg = num_sg * mt_per_sg
+
+    def _tile_sgmm(u_expr: str, k_off: int) -> str:
+        return f"""{{
+            uint _u = ({u_expr});
+            uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+            uint _w26 = ((_up & 0x3FFu) << 16) | _u;
+            threadgroup half* _wp = w_sg + local_r * 16u + local_c0;
+            _wp[0] = tg_lut[(_w26 >> 14) & 0xFFFu];
+            _wp[1] = tg_lut[(_w26 >> 12) & 0xFFFu];
+            _wp[2] = tg_lut[(_w26 >> 10) & 0xFFFu];
+            _wp[3] = tg_lut[(_w26 >>  8) & 0xFFFu];
+            _wp[4] = tg_lut[(_w26 >>  6) & 0xFFFu];
+            _wp[5] = tg_lut[(_w26 >>  4) & 0xFFFu];
+            _wp[6] = tg_lut[(_w26 >>  2) & 0xFFFu];
+            _wp[7] = tg_lut[ _w26        & 0xFFFu];
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            metal::simdgroup_half8x8 wb00, wb01, wb10, wb11, xa0, xa1;
+            metal::simdgroup_load(wb00, w_sg + 0u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb01, w_sg + 8u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb10, w_sg + 128u, 16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb11, w_sg + 136u, 16ul, ulong2(0, 0), true);
+            const device half* _xbase = x_sorted + ulong(t_off) * ulong(n_cols) + ulong(kb * 256u + {k_off}u);
+            metal::simdgroup_load(xa0, _xbase, ulong(n_cols));
+            metal::simdgroup_load(xa1, _xbase + 8ul, ulong(n_cols));
+            metal::simdgroup_multiply_accumulate(acc0, xa0, wb00, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa0, wb10, acc1);
+            metal::simdgroup_multiply_accumulate(acc0, xa1, wb01, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa1, wb11, acc1);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }}"""
+
+    src = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint chunk = threadgroup_position_in_grid.x;
+        uint g_gu = threadgroup_position_in_grid.y;
+        uint n_tiles = uint(tile_e_shape[0]);
+        bool is_up = (g_gu >= n_tiles);
+        uint g = is_up ? (g_gu - n_tiles) : g_gu;
+        uint e_idx = uint(tile_e[g]);
+        uint t_off = tile_off[g];
+        uint t_len = uint(tile_len[g]);
+
+        uint mt_total = uint(gate_soa_shape[1]);
+        uint kb_total = uint(gate_soa_shape[2]);
+        uint m_rows = mt_total * 16u;
+        uint n_cols = kb_total * 256u;
+
+        uint cid = uint(is_up ? up_cid[e_idx] : gate_cid[e_idx]);
+        threadgroup uint4 tg_u4[512];
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        threadgroup half w_tg[{num_sg}][256];
+        const device uint4* s4 = reinterpret_cast<const device uint4*>((is_up ? up_luts : gate_luts) + ulong(cid) * 4096ul);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        threadgroup half* w_sg = w_tg[sg];
+        threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(w_sg);
+        const device uint32_t* src_soa = is_up ? up_soa : gate_soa;
+        const device half* src_alpha = (is_up ? up_alpha : gate_alpha) + ulong(e_idx) * ulong(m_rows);
+        device float* dst = is_up ? u_out : g_out;
+
+        for (uint mi = 0u; mi < {mt_per_sg}u; ++mi) {{
+            uint m_tile = chunk * {tiles_per_tg}u + mi * {num_sg}u + sg;
+            if (m_tile >= mt_total) break;
+            metal::simdgroup_float8x8 acc0 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            metal::simdgroup_float8x8 acc1 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            ulong exp_mt_base = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total);
+            for (uint kb = 0u; kb < kb_total; ++kb) {{
+                ulong blk = exp_mt_base + ulong(kb);
+                const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
+                uint4 c0 = p4[0];
+                uint4 c1 = p4[32];
+                {_tile_sgmm("c0.x >> 16", 0)}     {_tile_sgmm("c0.x & 0xFFFFu", 16)}
+                {_tile_sgmm("c0.y >> 16", 32)}    {_tile_sgmm("c0.y & 0xFFFFu", 48)}
+                {_tile_sgmm("c0.z >> 16", 64)}    {_tile_sgmm("c0.z & 0xFFFFu", 80)}
+                {_tile_sgmm("c0.w >> 16", 96)}    {_tile_sgmm("c0.w & 0xFFFFu", 112)}
+                {_tile_sgmm("c1.x >> 16", 128)}   {_tile_sgmm("c1.x & 0xFFFFu", 144)}
+                {_tile_sgmm("c1.y >> 16", 160)}   {_tile_sgmm("c1.y & 0xFFFFu", 176)}
+                {_tile_sgmm("c1.z >> 16", 192)}   {_tile_sgmm("c1.z & 0xFFFFu", 208)}
+                {_tile_sgmm("c1.w >> 16", 224)}   {_tile_sgmm("c1.w & 0xFFFFu", 240)}
+            }}
+            metal::simdgroup_store(acc0, c_sg, 8ul);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            for (uint _i = lane; _i < 64u; _i += 32u) {{
+                uint _br = _i >> 3;
+                if (_br < t_len) {{
+                    uint _row = m_tile * 16u + (_i & 7u);
+                    dst[ulong(t_off + _br) * ulong(m_rows) + ulong(_row)] = c_sg[_i] * float(src_alpha[_row]);
+                }}
+            }}
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            metal::simdgroup_store(acc1, c_sg, 8ul);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            for (uint _i = lane; _i < 64u; _i += 32u) {{
+                uint _br = _i >> 3;
+                if (_br < t_len) {{
+                    uint _row = m_tile * 16u + 8u + (_i & 7u);
+                    dst[ulong(t_off + _br) * ulong(m_rows) + ulong(_row)] = c_sg[_i] * float(src_alpha[_row]);
+                }}
+            }}
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_moe_pf_sgmm8_gu_sg{num_sg}_mt{mt_per_sg}",
+        input_names=[
+            "x_sorted", "tile_e", "tile_off", "tile_len",
+            "gate_soa", "gate_luts", "gate_alpha", "gate_cid",
+            "up_soa", "up_luts", "up_alpha", "up_cid",
+        ],
+        output_names=["g_out", "u_out"],
+        source=src,
+        header=_MOE_SGMM_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_prefill_sgmm8_dn_kernel(num_sg: int = 4, mt_per_sg: int = 2):
+    """Fused TG8K 3-bit decode -> simdgroup_half8x8 GEMM (FP32 acc) for moderate Down expert tiles (<= 8 rows/tile)."""
+    n_threads = num_sg * 32
+    tiles_per_tg = num_sg * mt_per_sg
+
+    def _tile_sgmm(u_expr: str, k_off: int) -> str:
+        return f"""{{
+            uint _u = ({u_expr});
+            uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+            threadgroup half* _wp = w_sg + local_r * 16u + local_c0;
+            _wp[0] = tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)];
+            _wp[1] = tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)];
+            _wp[2] = tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)];
+            _wp[3] = tg_lut[(_u >> 12) & 0xFFFu];
+            _wp[4] = tg_lut[(_u >>  9) & 0xFFFu];
+            _wp[5] = tg_lut[(_u >>  6) & 0xFFFu];
+            _wp[6] = tg_lut[(_u >>  3) & 0xFFFu];
+            _wp[7] = tg_lut[ _u        & 0xFFFu];
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            metal::simdgroup_half8x8 wb00, wb01, wb10, wb11, xa0, xa1;
+            metal::simdgroup_load(wb00, w_sg + 0u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb01, w_sg + 8u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb10, w_sg + 128u, 16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb11, w_sg + 136u, 16ul, ulong2(0, 0), true);
+            const device half* _xbase = mid_sorted + ulong(t_off) * ulong(n_cols) + ulong(kb * 256u + {k_off}u);
+            metal::simdgroup_load(xa0, _xbase, ulong(n_cols));
+            metal::simdgroup_load(xa1, _xbase + 8ul, ulong(n_cols));
+            metal::simdgroup_multiply_accumulate(acc0, xa0, wb00, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa0, wb10, acc1);
+            metal::simdgroup_multiply_accumulate(acc0, xa1, wb01, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa1, wb11, acc1);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }}"""
+
+    src = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint chunk = threadgroup_position_in_grid.x;
+        uint g = threadgroup_position_in_grid.y;
+        uint e_idx = uint(tile_e[g]);
+        uint t_off = tile_off[g];
+        uint t_len = uint(tile_len[g]);
+
+        uint mt_total = uint(down_soa_shape[1]);
+        uint kb_total = uint(down_soa_shape[2]);
+        uint m_rows = mt_total * 16u;
+        uint n_cols = kb_total * 256u;
+
+        uint cid = uint(down_cid[e_idx]);
+        threadgroup uint4 tg_u4[512];
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        threadgroup half w_tg[{num_sg}][256];
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(down_luts + ulong(cid) * 4096ul);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        threadgroup half* w_sg = w_tg[sg];
+        threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(w_sg);
+        const device half* src_alpha = down_alpha + ulong(e_idx) * ulong(m_rows);
+
+        for (uint mi = 0u; mi < {mt_per_sg}u; ++mi) {{
+            uint m_tile = chunk * {tiles_per_tg}u + mi * {num_sg}u + sg;
+            if (m_tile >= mt_total) break;
+            metal::simdgroup_float8x8 acc0 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            metal::simdgroup_float8x8 acc1 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            ulong exp_mt_base = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total);
+            for (uint kb = 0u; kb < kb_total; ++kb) {{
+                ulong blk = exp_mt_base + ulong(kb);
+                const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
+                uint4 c0 = p4[0];
+                uint4 c1 = p4[32];
+                uint4 c2 = p4[64];
+                {_tile_sgmm("c0.x >> 8", 0)}
+                {_tile_sgmm("((c0.x & 0xFFu) << 16) | (c0.y >> 16)", 16)}
+                {_tile_sgmm("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", 32)}
+                {_tile_sgmm("c0.z & 0xFFFFFFu", 48)}
+                {_tile_sgmm("c0.w >> 8", 64)}
+                {_tile_sgmm("((c0.w & 0xFFu) << 16) | (c1.x >> 16)", 80)}
+                {_tile_sgmm("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", 96)}
+                {_tile_sgmm("c1.y & 0xFFFFFFu", 112)}
+                {_tile_sgmm("c1.z >> 8", 128)}
+                {_tile_sgmm("((c1.z & 0xFFu) << 16) | (c1.w >> 16)", 144)}
+                {_tile_sgmm("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", 160)}
+                {_tile_sgmm("c2.x & 0xFFFFFFu", 176)}
+                {_tile_sgmm("c2.y >> 8", 192)}
+                {_tile_sgmm("((c2.y & 0xFFu) << 16) | (c2.z >> 16)", 208)}
+                {_tile_sgmm("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", 224)}
+                {_tile_sgmm("c2.w & 0xFFFFFFu", 240)}
+            }}
+            metal::simdgroup_store(acc0, c_sg, 8ul);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            for (uint _i = lane; _i < 64u; _i += 32u) {{
+                uint _br = _i >> 3;
+                if (_br < t_len) {{
+                    uint _row = m_tile * 16u + (_i & 7u);
+                    d_out[ulong(t_off + _br) * ulong(m_rows) + ulong(_row)] = c_sg[_i] * float(src_alpha[_row]);
+                }}
+            }}
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            metal::simdgroup_store(acc1, c_sg, 8ul);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            for (uint _i = lane; _i < 64u; _i += 32u) {{
+                uint _br = _i >> 3;
+                if (_br < t_len) {{
+                    uint _row = m_tile * 16u + 8u + (_i & 7u);
+                    d_out[ulong(t_off + _br) * ulong(m_rows) + ulong(_row)] = c_sg[_i] * float(src_alpha[_row]);
+                }}
+            }}
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_moe_pf_sgmm8_dn_sg{num_sg}_mt{mt_per_sg}",
+        input_names=["mid_sorted", "tile_e", "tile_off", "tile_len", "down_soa", "down_luts", "down_alpha", "down_cid"],
+        output_names=["d_out"],
+        source=src,
+        header=_MOE_SGMM_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def cquant_moe_prefill_small_reg_gate_up_soa(
+    x_sorted: mx.array,
+    tile_e: mx.array,
+    tile_off: mx.array,
+    tile_len: mx.array,
+    gate_soa: mx.array,
+    gate_luts: mx.array,
+    gate_alpha: mx.array,
+    gate_cid: mx.array,
+    up_soa: mx.array,
+    up_luts: mx.array,
+    up_alpha: mx.array,
+    up_cid: mx.array,
+    num_sg: int = 4,
+    mt_per_sg: int = 1,
+) -> Tuple[mx.array, mx.array]:
+    """Single-launch 2-bit Gate+Up for small expert groups (1..4 tokens/tile) with zero dense weight unpack."""
+    p_rows = int(x_sorted.shape[0])
+    mt_total = int(gate_soa.shape[1])
+    m_rows = mt_total * 16
+    g_tiles = int(tile_e.shape[0])
+    gx = (mt_total + num_sg * mt_per_sg - 1) // (num_sg * mt_per_sg)
+    k = _get_moe_prefill_small_reg_gu_kernel(num_sg, mt_per_sg)
+    return k(
+        inputs=[
+            x_sorted, tile_e, tile_off, tile_len,
+            gate_soa, gate_luts, gate_alpha, gate_cid,
+            up_soa, up_luts, up_alpha, up_cid,
+        ],
+        grid=(gx * num_sg * 32, 2 * g_tiles, 1),
+        threadgroup=(num_sg * 32, 1, 1),
+        output_shapes=[(p_rows, m_rows), (p_rows, m_rows)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+
+
+def cquant_moe_prefill_small_reg_down_soa(
+    mid_sorted: mx.array,
+    tile_e: mx.array,
+    tile_off: mx.array,
+    tile_len: mx.array,
+    down_soa: mx.array,
+    down_luts: mx.array,
+    down_alpha: mx.array,
+    down_cid: mx.array,
+    num_sg: int = 4,
+    mt_per_sg: int = 2,
+) -> mx.array:
+    """Single-launch 3-bit Down for small expert groups (1..4 tokens/tile) with zero dense weight unpack."""
+    p_rows = int(mid_sorted.shape[0])
+    mt_total = int(down_soa.shape[1])
+    m_rows = mt_total * 16
+    g_tiles = int(tile_e.shape[0])
+    gx = (mt_total + num_sg * mt_per_sg - 1) // (num_sg * mt_per_sg)
+    k = _get_moe_prefill_small_reg_dn_kernel(num_sg, mt_per_sg)
+    return k(
+        inputs=[mid_sorted, tile_e, tile_off, tile_len, down_soa, down_luts, down_alpha, down_cid],
+        grid=(gx * num_sg * 32, g_tiles, 1),
+        threadgroup=(num_sg * 32, 1, 1),
+        output_shapes=[(p_rows, m_rows)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def cquant_moe_prefill_sgmm8_gate_up_soa(
+    x_sorted_padded: mx.array,
+    p_rows: int,
+    tile_e: mx.array,
+    tile_off: mx.array,
+    tile_len: mx.array,
+    gate_soa: mx.array,
+    gate_luts: mx.array,
+    gate_alpha: mx.array,
+    gate_cid: mx.array,
+    up_soa: mx.array,
+    up_luts: mx.array,
+    up_alpha: mx.array,
+    up_cid: mx.array,
+    num_sg: int = 4,
+    mt_per_sg: int = 1,
+) -> Tuple[mx.array, mx.array]:
+    """Fused TG8K 2-bit decode -> simdgroup_half8x8 Gate+Up for moderate expert tiles (<= 8 rows/tile)."""
+    mt_total = int(gate_soa.shape[1])
+    m_rows = mt_total * 16
+    g_tiles = int(tile_e.shape[0])
+    gx = (mt_total + num_sg * mt_per_sg - 1) // (num_sg * mt_per_sg)
+    k = _get_moe_prefill_sgmm8_gu_kernel(num_sg, mt_per_sg)
+    return k(
+        inputs=[
+            x_sorted_padded, tile_e, tile_off, tile_len,
+            gate_soa, gate_luts, gate_alpha, gate_cid,
+            up_soa, up_luts, up_alpha, up_cid,
+        ],
+        grid=(gx * num_sg * 32, 2 * g_tiles, 1),
+        threadgroup=(num_sg * 32, 1, 1),
+        output_shapes=[(p_rows, m_rows), (p_rows, m_rows)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+
+
+def cquant_moe_prefill_sgmm8_down_soa(
+    mid_sorted_padded: mx.array,
+    p_rows: int,
+    tile_e: mx.array,
+    tile_off: mx.array,
+    tile_len: mx.array,
+    down_soa: mx.array,
+    down_luts: mx.array,
+    down_alpha: mx.array,
+    down_cid: mx.array,
+    num_sg: int = 4,
+    mt_per_sg: int = 2,
+) -> mx.array:
+    """Fused TG8K 3-bit decode -> simdgroup_half8x8 Down for moderate expert tiles (<= 8 rows/tile)."""
+    mt_total = int(down_soa.shape[1])
+    m_rows = mt_total * 16
+    g_tiles = int(tile_e.shape[0])
+    gx = (mt_total + num_sg * mt_per_sg - 1) // (num_sg * mt_per_sg)
+    k = _get_moe_prefill_sgmm8_dn_kernel(num_sg, mt_per_sg)
+    return k(
+        inputs=[mid_sorted_padded, tile_e, tile_off, tile_len, down_soa, down_luts, down_alpha, down_cid],
+        grid=(gx * num_sg * 32, g_tiles, 1),
+        threadgroup=(num_sg * 32, 1, 1),
+        output_shapes=[(p_rows, m_rows)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+# ==============================================================================
+# 7. Zero-Sync Pure-GPU Small-B (2 <= N_tok <= 8) MoE Kernels (for DFlash2 Verify)
+# ==============================================================================
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_smallb_bucket_kernel():
+    """1-TG (256 threads) zero-sync GPU router bucketing for 2 <= N_tok <= 8, top_k=8, 256 experts."""
+    src = """
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint n_tok = uint(top_idx_shape[0]);
+        uint total_pairs = n_tok * 8u;
+
+        threadgroup uint16_t s_idx[64];
+        threadgroup uint sg_slot_sums[8];
+        threadgroup uint sg_slot_offs[8];
+        threadgroup uint sg_row_sums[8];
+        threadgroup uint sg_row_offs[8];
+
+        if (tid < total_pairs) {
+            s_idx[tid] = uint16_t(top_idx[tid]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint8_t my_pairs[8];
+        uint8_t my_toks[8];
+        uint cnt = 0u;
+        for (uint i = 0u; i < total_pairs; ++i) {
+            if (uint(s_idx[i]) == tid && cnt < 8u) {
+                my_pairs[cnt] = uint8_t(i);
+                my_toks[cnt] = uint8_t(i >> 3);
+                cnt += 1u;
+            }
+        }
+
+        uint active = (cnt > 0u) ? 1u : 0u;
+        uint slot_excl = metal::simd_prefix_exclusive_sum(active);
+        uint slot_tot = metal::simd_sum(active);
+        uint row_excl = metal::simd_prefix_exclusive_sum(cnt);
+        uint row_tot = metal::simd_sum(cnt);
+        if (lane == 0u) {
+            sg_slot_sums[sg] = slot_tot;
+            sg_row_sums[sg] = row_tot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            uint sv = (lane < 8u) ? sg_slot_sums[lane] : 0u;
+            uint so = metal::simd_prefix_exclusive_sum(sv);
+            uint rv = (lane < 8u) ? sg_row_sums[lane] : 0u;
+            uint ro = metal::simd_prefix_exclusive_sum(rv);
+            if (lane < 8u) {
+                sg_slot_offs[lane] = so;
+                sg_row_offs[lane] = ro;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint slot = sg_slot_offs[sg] + slot_excl;
+        uint row_off = sg_row_offs[sg] + row_excl;
+        if (tid == 0u) {
+            n_active_out[0] = sg_slot_offs[7] + sg_slot_sums[7];
+        }
+        if (active != 0u) {
+            slot_e[slot] = uint16_t(tid);
+            slot_off[slot] = uint16_t(row_off);
+            slot_cnt[slot] = uint16_t(cnt);
+            for (uint k = 0u; k < cnt; ++k) {
+                uint r = row_off + k;
+                sorted_tok[r] = my_toks[k];
+                tok_row_map[my_pairs[k]] = uint8_t(r);
+            }
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_moe_smallb_bucket_256",
+        input_names=["top_idx"],
+        output_names=["n_active_out", "slot_e", "slot_off", "slot_cnt", "sorted_tok", "tok_row_map"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_smallb_gu_kernel(num_sg: int = 4, mt_per_sg: int = 1):
+    """Lean 8KB-TGEM, low-register zero-sync pure-GPU 2-bit Gate+Up for 2 <= N_tok <= 8.
+
+    At N_tok<=8, E=256, top_k=8: ~88% of active experts have t_len==1 and ~11% have t_len==2.
+    Using a dedicated upfront-shuffle float2-dual-acc B=1 fast path and a paired B=2 loop for
+    t_len>=2 keeps TGEM strictly at 8 KB (LUT only) and maximizes occupancy on Apple G13/M-series.
+    """
+    n_threads = num_sg * 32
+    tiles_per_tg = num_sg * mt_per_sg
+
+    def _t200_b1(u: str, up: str, k: str) -> str:
+        return f"""{{
+            uint _w = ((({up}) & 0x3FFu) << 16) | ({u});
+            float4 _a = float4(*reinterpret_cast<const device half4*>(x0 + {k}));
+            float4 _b = float4(*reinterpret_cast<const device half4*>(x0 + {k} + 4u));
+            acc0 = metal::fma(float2(float(tg_lut[(_w >> 14) & 0xFFFu]), float(tg_lut[(_w >> 12) & 0xFFFu])), _a.xy, acc0);
+            acc1 = metal::fma(float2(float(tg_lut[(_w >> 10) & 0xFFFu]), float(tg_lut[(_w >>  8) & 0xFFFu])), _a.zw, acc1);
+            acc0 = metal::fma(float2(float(tg_lut[(_w >>  6) & 0xFFFu]), float(tg_lut[(_w >>  4) & 0xFFFu])), _b.xy, acc0);
+            acc1 = metal::fma(float2(float(tg_lut[(_w >>  2) & 0xFFFu]), float(tg_lut[ _w        & 0xFFFu])), _b.zw, acc1);
+        }}"""
+
+    def _t200_b2(u: str, up: str, k: str) -> str:
+        return f"""{{
+            uint _w = ((({up}) & 0x3FFu) << 16) | ({u});
+            float2 w01 = float2(float(tg_lut[(_w >> 14) & 0xFFFu]), float(tg_lut[(_w >> 12) & 0xFFFu]));
+            float2 w23 = float2(float(tg_lut[(_w >> 10) & 0xFFFu]), float(tg_lut[(_w >>  8) & 0xFFFu]));
+            float2 w45 = float2(float(tg_lut[(_w >>  6) & 0xFFFu]), float(tg_lut[(_w >>  4) & 0xFFFu]));
+            float2 w67 = float2(float(tg_lut[(_w >>  2) & 0xFFFu]), float(tg_lut[ _w        & 0xFFFu]));
+            float4 a0 = float4(*reinterpret_cast<const device half4*>(x0 + {k}));
+            float4 b0 = float4(*reinterpret_cast<const device half4*>(x0 + {k} + 4u));
+            acc0 = metal::fma(w01, a0.xy, acc0); acc0 = metal::fma(w23, a0.zw, acc0);
+            acc0 = metal::fma(w45, b0.xy, acc0); acc0 = metal::fma(w67, b0.zw, acc0);
+            float4 a1 = float4(*reinterpret_cast<const device half4*>(x1 + {k}));
+            float4 b1 = float4(*reinterpret_cast<const device half4*>(x1 + {k} + 4u));
+            acc1 = metal::fma(w01, a1.xy, acc1); acc1 = metal::fma(w23, a1.zw, acc1);
+            acc1 = metal::fma(w45, b1.xy, acc1); acc1 = metal::fma(w67, b1.zw, acc1);
+        }}"""
+
+    def _body(fn) -> str:
+        return "\n".join([
+            fn("c0.x >> 16",     "_p0 >> 16", "k0 +   0u"),
+            fn("c0.x & 0xFFFFu", "_p0",       "k0 +  16u"),
+            fn("c0.y >> 16",     "_p1 >> 16", "k0 +  32u"),
+            fn("c0.y & 0xFFFFu", "_p1",       "k0 +  48u"),
+            fn("c0.z >> 16",     "_p2 >> 16", "k0 +  64u"),
+            fn("c0.z & 0xFFFFu", "_p2",       "k0 +  80u"),
+            fn("c0.w >> 16",     "_p3 >> 16", "k0 +  96u"),
+            fn("c0.w & 0xFFFFu", "_p3",       "k0 + 112u"),
+            fn("c1.x >> 16",     "_p4 >> 16", "k0 + 128u"),
+            fn("c1.x & 0xFFFFu", "_p4",       "k0 + 144u"),
+            fn("c1.y >> 16",     "_p5 >> 16", "k0 + 160u"),
+            fn("c1.y & 0xFFFFu", "_p5",       "k0 + 176u"),
+            fn("c1.z >> 16",     "_p6 >> 16", "k0 + 192u"),
+            fn("c1.z & 0xFFFFu", "_p6",       "k0 + 208u"),
+            fn("c1.w >> 16",     "_p7 >> 16", "k0 + 224u"),
+            fn("c1.w & 0xFFFFu", "_p7",       "k0 + 240u"),
+        ])
+
+    src = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint chunk = threadgroup_position_in_grid.x;
+        uint g_gu = threadgroup_position_in_grid.y;
+        uint max_slots = uint(slot_e_shape[0]);
+        bool is_up = (g_gu >= max_slots);
+        uint g = is_up ? (g_gu - max_slots) : g_gu;
+        if (g >= n_active_buf[0]) return;
+
+        uint e_idx = uint(slot_e[g]);
+        uint t_off = uint(slot_off[g]);
+        uint t_len = uint(slot_cnt[g]);
+
+        uint mt_total = uint(gate_soa_shape[1]);
+        uint kb_total = uint(gate_soa_shape[2]);
+        uint m_rows = mt_total * 16u;
+        uint n_cols = kb_total * 256u;
+
+        uint cid = uint(is_up ? up_cid[e_idx] : gate_cid[e_idx]);
+        threadgroup uint4 tg_u4[512]; // 8 KB LUT ONLY
+        const threadgroup half* tg_lut = reinterpret_cast<const threadgroup half*>(tg_u4);
+        const device uint4* s4 = reinterpret_cast<const device uint4*>((is_up ? up_luts : gate_luts) + ulong(cid) * 4096ul);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        const device uint32_t* src_soa = is_up ? up_soa : gate_soa;
+        const device half* src_alpha = (is_up ? up_alpha : gate_alpha) + ulong(e_idx) * ulong(m_rows);
+        device float* dst = is_up ? u_out : g_out;
+
+        for (uint mi = 0u; mi < {mt_per_sg}u; ++mi) {{
+            uint m_tile = chunk * {tiles_per_tg}u + mi * {num_sg}u + sg;
+            if (m_tile >= mt_total) break;
+            uint row = m_tile * 16u + local_r;
+            float alpha = float(src_alpha[row]);
+            ulong exp_mt_base = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total);
+            if (t_len == 1u) {{
+                const device half* x0 = x_all + ulong(sorted_tok[t_off]) * ulong(n_cols);
+                float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                for (uint kb = 0u; kb < kb_total; ++kb) {{
+                    ulong blk = exp_mt_base + ulong(kb);
+                    const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
+                    uint4 c0 = p4[0]; uint4 c1 = p4[32];
+                    uint _p0 = metal::simd_shuffle(c0.x, ushort(prev_lane));
+                    uint _p1 = metal::simd_shuffle(c0.y, ushort(prev_lane));
+                    uint _p2 = metal::simd_shuffle(c0.z, ushort(prev_lane));
+                    uint _p3 = metal::simd_shuffle(c0.w, ushort(prev_lane));
+                    uint _p4 = metal::simd_shuffle(c1.x, ushort(prev_lane));
+                    uint _p5 = metal::simd_shuffle(c1.y, ushort(prev_lane));
+                    uint _p6 = metal::simd_shuffle(c1.z, ushort(prev_lane));
+                    uint _p7 = metal::simd_shuffle(c1.w, ushort(prev_lane));
+                    uint k0 = kb * 256u + local_c0;
+                    {_body(_t200_b1)}
+                }}
+                float2 as = acc0 + acc1; float s = as.x + as.y;
+                s += metal::simd_shuffle_xor(s, ushort(1));
+                if ((lane & 1u) == 0u) dst[ulong(t_off) * ulong(m_rows) + ulong(row)] = s * alpha;
+            }} else {{
+                for (uint bo = 0u; bo < t_len; bo += 2u) {{
+                    uint b0 = t_off + bo;
+                    uint b1 = (bo + 1u < t_len) ? (t_off + bo + 1u) : b0;
+                    const device half* x0 = x_all + ulong(sorted_tok[b0]) * ulong(n_cols);
+                    const device half* x1 = x_all + ulong(sorted_tok[b1]) * ulong(n_cols);
+                    float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                    for (uint kb = 0u; kb < kb_total; ++kb) {{
+                        ulong blk = exp_mt_base + ulong(kb);
+                        const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
+                        uint4 c0 = p4[0]; uint4 c1 = p4[32];
+                        uint _p0 = metal::simd_shuffle(c0.x, ushort(prev_lane));
+                        uint _p1 = metal::simd_shuffle(c0.y, ushort(prev_lane));
+                        uint _p2 = metal::simd_shuffle(c0.z, ushort(prev_lane));
+                        uint _p3 = metal::simd_shuffle(c0.w, ushort(prev_lane));
+                        uint _p4 = metal::simd_shuffle(c1.x, ushort(prev_lane));
+                        uint _p5 = metal::simd_shuffle(c1.y, ushort(prev_lane));
+                        uint _p6 = metal::simd_shuffle(c1.z, ushort(prev_lane));
+                        uint _p7 = metal::simd_shuffle(c1.w, ushort(prev_lane));
+                        uint k0 = kb * 256u + local_c0;
+                        {_body(_t200_b2)}
+                    }}
+                    float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                    if ((lane & 1u) == 0u) dst[ulong(b0) * ulong(m_rows) + ulong(row)] = s0 * alpha;
+                    if (bo + 1u < t_len) {{
+                        float s1 = acc1.x + acc1.y; s1 += metal::simd_shuffle_xor(s1, ushort(1));
+                        if ((lane & 1u) == 0u) dst[ulong(b1) * ulong(m_rows) + ulong(row)] = s1 * alpha;
+                    }}
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_moe_smallb_gpu_gu_lean_sg{num_sg}_mt{mt_per_sg}",
+        input_names=[
+            "x_all", "n_active_buf", "slot_e", "slot_off", "slot_cnt", "sorted_tok",
+            "gate_soa", "gate_luts", "gate_alpha", "gate_cid",
+            "up_soa", "up_luts", "up_alpha", "up_cid",
+        ],
+        output_names=["g_out", "u_out"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_smallb_dn_kernel(num_sg: int = 2, mt_per_sg: int = 1):
+    """Lean 8KB-TGEM, low-register zero-sync pure-GPU 3-bit Down for 2 <= N_tok <= 8."""
+    n_threads = num_sg * 32
+    tiles_per_tg = num_sg * mt_per_sg
+
+    def _t300_b1(u: str, k: str) -> str:
+        return f"""{{
+            uint _u = ({u});
+            uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+            float4 _a = float4(*reinterpret_cast<const device half4*>(x0 + {k}));
+            float4 _b = float4(*reinterpret_cast<const device half4*>(x0 + {k} + 4u));
+            acc0 = metal::fma(float2(float(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]), float(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)])), _a.xy, acc0);
+            acc1 = metal::fma(float2(float(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]), float(tg_lut[(_u >> 12) & 0xFFFu])), _a.zw, acc1);
+            acc0 = metal::fma(float2(float(tg_lut[(_u >>  9) & 0xFFFu]), float(tg_lut[(_u >>  6) & 0xFFFu])), _b.xy, acc0);
+            acc1 = metal::fma(float2(float(tg_lut[(_u >>  3) & 0xFFFu]), float(tg_lut[ _u        & 0xFFFu])), _b.zw, acc1);
+        }}"""
+
+    def _t300_b2(u: str, k: str) -> str:
+        return f"""{{
+            uint _u = ({u});
+            uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+            float2 w01 = float2(float(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]), float(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)]));
+            float2 w23 = float2(float(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]), float(tg_lut[(_u >> 12) & 0xFFFu]));
+            float2 w45 = float2(float(tg_lut[(_u >>  9) & 0xFFFu]), float(tg_lut[(_u >>  6) & 0xFFFu]));
+            float2 w67 = float2(float(tg_lut[(_u >>  3) & 0xFFFu]), float(tg_lut[ _u        & 0xFFFu]));
+            float4 a0 = float4(*reinterpret_cast<const device half4*>(x0 + {k}));
+            float4 b0 = float4(*reinterpret_cast<const device half4*>(x0 + {k} + 4u));
+            acc0 = metal::fma(w01, a0.xy, acc0); acc0 = metal::fma(w23, a0.zw, acc0);
+            acc0 = metal::fma(w45, b0.xy, acc0); acc0 = metal::fma(w67, b0.zw, acc0);
+            float4 a1 = float4(*reinterpret_cast<const device half4*>(x1 + {k}));
+            float4 b1 = float4(*reinterpret_cast<const device half4*>(x1 + {k} + 4u));
+            acc1 = metal::fma(w01, a1.xy, acc1); acc1 = metal::fma(w23, a1.zw, acc1);
+            acc1 = metal::fma(w45, b1.xy, acc1); acc1 = metal::fma(w67, b1.zw, acc1);
+        }}"""
+
+    def _body(fn) -> str:
+        return "\n".join([
+            fn("c0.x >> 8",                              "k0 +   0u"),
+            fn("((c0.x & 0xFFu) << 16) | (c0.y >> 16)",  "k0 +  16u"),
+            fn("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", "k0 +  32u"),
+            fn("c0.z & 0xFFFFFFu",                       "k0 +  48u"),
+            fn("c0.w >> 8",                              "k0 +  64u"),
+            fn("((c0.w & 0xFFu) << 16) | (c1.x >> 16)",  "k0 +  80u"),
+            fn("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", "k0 +  96u"),
+            fn("c1.y & 0xFFFFFFu",                       "k0 + 112u"),
+            fn("c1.z >> 8",                              "k0 + 128u"),
+            fn("((c1.z & 0xFFu) << 16) | (c1.w >> 16)",  "k0 + 144u"),
+            fn("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", "k0 + 160u"),
+            fn("c2.x & 0xFFFFFFu",                       "k0 + 176u"),
+            fn("c2.y >> 8",                              "k0 + 192u"),
+            fn("((c2.y & 0xFFu) << 16) | (c2.z >> 16)",  "k0 + 208u"),
+            fn("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", "k0 + 224u"),
+            fn("c2.w & 0xFFFFFFu",                       "k0 + 240u"),
+        ])
+
+    src = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint chunk = threadgroup_position_in_grid.x;
+        uint g = threadgroup_position_in_grid.y;
+        if (g >= n_active_buf[0]) return;
+
+        uint e_idx = uint(slot_e[g]);
+        uint t_off = uint(slot_off[g]);
+        uint t_len = uint(slot_cnt[g]);
+
+        uint mt_total = uint(down_soa_shape[1]);
+        uint kb_total = uint(down_soa_shape[2]);
+        uint m_rows = mt_total * 16u;
+        uint n_cols = kb_total * 256u;
+
+        uint cid = uint(down_cid[e_idx]);
+        threadgroup uint4 tg_u4[512]; // 8 KB LUT ONLY
+        const threadgroup half* tg_lut = reinterpret_cast<const threadgroup half*>(tg_u4);
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(down_luts + ulong(cid) * 4096ul);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        const device half* src_alpha = down_alpha + ulong(e_idx) * ulong(m_rows);
+        const device half* x_base = mid_sorted + ulong(t_off) * ulong(n_cols);
+
+        for (uint mi = 0u; mi < {mt_per_sg}u; ++mi) {{
+            uint m_tile = chunk * {tiles_per_tg}u + mi * {num_sg}u + sg;
+            if (m_tile >= mt_total) break;
+            uint row = m_tile * 16u + local_r;
+            float alpha = float(src_alpha[row]);
+            ulong exp_mt_base = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total);
+            if (t_len == 1u) {{
+                const device half* x0 = x_base;
+                float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                for (uint kb = 0u; kb < kb_total; ++kb) {{
+                    ulong blk = exp_mt_base + ulong(kb);
+                    const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
+                    uint4 c0 = p4[0]; uint4 c1 = p4[32]; uint4 c2 = p4[64];
+                    uint k0 = kb * 256u + local_c0;
+                    {_body(_t300_b1)}
+                }}
+                float2 as = acc0 + acc1; float s = as.x + as.y;
+                s += metal::simd_shuffle_xor(s, ushort(1));
+                if ((lane & 1u) == 0u) d_out[ulong(t_off) * ulong(m_rows) + ulong(row)] = s * alpha;
+            }} else {{
+                for (uint bo = 0u; bo < t_len; bo += 2u) {{
+                    const device half* x0 = x_base + ulong(bo) * ulong(n_cols);
+                    const device half* x1 = x_base + ulong((bo + 1u < t_len) ? (bo + 1u) : bo) * ulong(n_cols);
+                    float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                    for (uint kb = 0u; kb < kb_total; ++kb) {{
+                        ulong blk = exp_mt_base + ulong(kb);
+                        const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
+                        uint4 c0 = p4[0]; uint4 c1 = p4[32]; uint4 c2 = p4[64];
+                        uint k0 = kb * 256u + local_c0;
+                        {_body(_t300_b2)}
+                    }}
+                    float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                    if ((lane & 1u) == 0u) d_out[ulong(t_off + bo) * ulong(m_rows) + ulong(row)] = s0 * alpha;
+                    if (bo + 1u < t_len) {{
+                        float s1 = acc1.x + acc1.y; s1 += metal::simd_shuffle_xor(s1, ushort(1));
+                        if ((lane & 1u) == 0u) d_out[ulong(t_off + bo + 1u) * ulong(m_rows) + ulong(row)] = s1 * alpha;
+                    }}
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_moe_smallb_gpu_dn_lean_sg{num_sg}_mt{mt_per_sg}",
+        input_names=[
+            "mid_sorted", "n_active_buf", "slot_e", "slot_off", "slot_cnt",
+            "down_soa", "down_luts", "down_alpha", "down_cid",
+        ],
+        output_names=["d_out"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_smallb_reduce_kernel():
+    """Deterministic weighted top-8 reduction `(N_tok * 8, H) -> (N_tok, H)` with zero atomics."""
+    src = """
+        uint col = thread_position_in_grid.x;
+        uint tok = thread_position_in_grid.y;
+        uint m_rows = uint(d_out_shape[1]);
+        if (col >= m_rows) return;
+        float acc = 0.0f;
+        uint base_r = tok * 8u;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint r = 0u; r < 8u; ++r) {
+            uint row = uint(tok_row_map[base_r + r]);
+            float w = top_val[base_r + r];
+            acc = metal::fma(d_out[ulong(row) * ulong(m_rows) + ulong(col)], w, acc);
+        }
+        out[ulong(tok) * ulong(m_rows) + ulong(col)] = acc;
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_moe_smallb_reduce_k8",
+        input_names=["d_out", "tok_row_map", "top_val"],
+        output_names=["out"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def cquant_moe_small_b_gpu_soa(
+    x_rot_h: mx.array,
+    top_idx: mx.array,
+    top_val: mx.array,
+    signs_i_left: mx.array,
+    signs_i_right: mx.array,
+    gate_soa: mx.array,
+    gate_luts: mx.array,
+    gate_alpha: mx.array,
+    gate_cid: mx.array,
+    up_soa: mx.array,
+    up_luts: mx.array,
+    up_alpha: mx.array,
+    up_cid: mx.array,
+    down_soa: mx.array,
+    down_luts: mx.array,
+    down_alpha: mx.array,
+    down_cid: mx.array,
+) -> mx.array:
+    """Zero-sync, 100%-deterministic pure-GPU routed MoE for `2 <= N_tok <= 8, top_k=8, 256 experts`."""
+    from coastline_mlx.qwen4.basis import fused_moe_rht512_swiglu_rht512
+
+    n_tok = int(x_rot_h.shape[0])
+    assert 2 <= n_tok <= 8 and int(top_idx.shape[1]) == 8 and int(gate_soa.shape[0]) == 256
+    p_rows = n_tok * 8
+    max_slots = p_rows  # at most N_tok * 8 unique active experts
+    mt_gu = int(gate_soa.shape[1])
+    m_gu = mt_gu * 16
+    mt_dn = int(down_soa.shape[1])
+    m_dn = mt_dn * 16
+
+    # 1. 1-TG pure-GPU expert bucketing (zero CPU sync!)
+    kb = _get_moe_smallb_bucket_kernel()
+    n_active_buf, slot_e, slot_off, slot_cnt, sorted_tok, tok_row_map = kb(
+        inputs=[top_idx.astype(mx.int32)],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1,), (max_slots,), (max_slots,), (max_slots,), (p_rows,), (p_rows,)],
+        output_dtypes=[mx.uint32, mx.uint16, mx.uint16, mx.uint16, mx.uint8, mx.uint8],
+    )
+
+    # 2. Lean 8KB-TGEM Gate + Up (`B=1` fast path + `B=2` paired loop)
+    gu_sg, gu_mt = 4, 1
+    gx_gu = (mt_gu + gu_sg * gu_mt - 1) // (gu_sg * gu_mt)
+    k_gu = _get_moe_smallb_gu_kernel(gu_sg, gu_mt)
+    g_rot, u_rot = k_gu(
+        inputs=[
+            x_rot_h, n_active_buf, slot_e, slot_off, slot_cnt, sorted_tok,
+            gate_soa, gate_luts, gate_alpha, gate_cid,
+            up_soa, up_luts, up_alpha, up_cid,
+        ],
+        grid=(gx_gu * gu_sg * 32, 2 * max_slots, 1),
+        threadgroup=(gu_sg * 32, 1, 1),
+        output_shapes=[(p_rows, m_gu), (p_rows, m_gu)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+
+    # 3. Fused RHT-512 + SwiGLU + RHT-512 over exact `p_rows` (<= 64 rows, zero padding!)
+    mid_rot = fused_moe_rht512_swiglu_rht512(g_rot, u_rot, signs_i_left, signs_i_right, out_dtype=mx.float16)
+
+    # 4. Lean 8KB-TGEM 3-bit Down (`B=1` fast path + `B=2` paired loop)
+    dn_sg, dn_mt = 2, 1
+    gx_dn = (mt_dn + dn_sg * dn_mt - 1) // (dn_sg * dn_mt)
+    k_dn = _get_moe_smallb_dn_kernel(dn_sg, dn_mt)
+    d_out = k_dn(
+        inputs=[
+            mid_rot, n_active_buf, slot_e, slot_off, slot_cnt,
+            down_soa, down_luts, down_alpha, down_cid,
+        ],
+        grid=(gx_dn * dn_sg * 32, max_slots, 1),
+        threadgroup=(dn_sg * 32, 1, 1),
+        output_shapes=[(p_rows, m_dn)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+    # 5. Deterministic weighted top-8 reduce (zero atomics!)
+    k_red = _get_moe_smallb_reduce_kernel()
+    return k_red(
+        inputs=[d_out, tok_row_map, top_val.reshape(p_rows).astype(mx.float32)],
+        grid=(m_dn, n_tok, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(n_tok, m_dn)],
+        output_dtypes=[mx.float32],
+    )[0]
