@@ -653,3 +653,69 @@ def test_load_drafter_hf_symlink_to_extensionless_blob(tmp_path: Path):
     # Resolved extensionless blob path directly must also succeed via explicit format="safetensors"
     drafter_blob = load_coastline_inkling2_drafter(blob_file, verbose=False)
     assert drafter_blob.fuse_alpha.shape == (4, 4)
+
+
+def test_inkling2_zero_sync_gpu_moe_prefill_parity(monkeypatch):
+    """Verify T>=384 zero-sync GPU 128-expert MoE matches stock chunked gather_mm bit-for-bit."""
+    from coastline_mlx.inkling2.model import (
+        CoastlineInkling2Config,
+        CoastlineInkling2Layer,
+        CoastlineVariableMoEProj,
+    )
+
+    rng = np.random.default_rng(707)
+    cfg = CoastlineInkling2Config()  # real 128 routed experts matching fused_sigmoid_topk8_router
+    luts = mx.array(rng.standard_normal((16, 4096)).astype(np.float16) * 0.2)
+
+    def _make_arena(out_dim: int, in_dim: int) -> CoastlineVariableMoEProj:
+        chunks, offs, rids, cids = [], [], [], []
+        cur = 0
+        for e in range(cfg.n_routed_experts):
+            rid = e % len(CANONICAL_RATES)
+            bpb = BYTES_PER_BLOCK[rid]
+            arr = rng.integers(0, 256, size=((out_dim // 16) * (in_dim // 16) * bpb,), dtype=np.uint8)
+            chunks.append(arr)
+            offs.append(cur)
+            cur += arr.size
+            rids.append(rid)
+            cids.append(rid)
+        return CoastlineVariableMoEProj(
+            arena=mx.array(np.concatenate(chunks), dtype=mx.uint8),
+            offsets=mx.array(offs, dtype=mx.uint32),
+            rates=mx.array(rids, dtype=mx.uint8),
+            cids=mx.array(cids, dtype=mx.uint8),
+            luts=luts,
+            row_alpha=mx.array(rng.uniform(0.5, 1.5, size=(cfg.n_routed_experts, out_dim)).astype(np.float16)),
+            pass_row_alpha=None,
+            out_dim=out_dim,
+            in_dim=in_dim,
+        )
+
+    lyr = CoastlineInkling2Layer.__new__(CoastlineInkling2Layer)
+    lyr.cfg = cfg
+    lyr.router_w = mx.array(rng.standard_normal((cfg.n_routed_experts, 2304)).astype(np.float16) * 0.1).astype(mx.bfloat16)
+    lyr.router_b = mx.array(rng.standard_normal((cfg.n_routed_experts,)).astype(np.float32) * 0.05)
+    lyr._all_experts = mx.arange(cfg.n_routed_experts, dtype=mx.uint32)
+    lyr._low_mem_prefill = False
+    lyr.moe_gate = _make_arena(1152, 2304)
+    lyr.moe_up = _make_arena(1152, 2304)
+    lyr.moe_down = _make_arena(2304, 1152)
+    lyr.moe_mid_signs = mx.array(rng.choice([-1.0, 1.0], size=(1152,)).astype(np.float32))
+
+    T = 384
+    m_raw = mx.array(rng.standard_normal((T, 2304)).astype(np.float16) * 0.2).astype(mx.bfloat16)
+    m_mix = mx.array(rng.standard_normal((T, 2304)).astype(np.float16) * 0.2).astype(mx.bfloat16)
+
+    monkeypatch.setenv("COASTLINE_INKLING_G13_PREFILL", "0")
+    ref_out, ref_rw = lyr._run_moe_down_rot(m_raw, m_mix, pass_id=0)
+
+    monkeypatch.setenv("COASTLINE_INKLING_G13_PREFILL", "1")
+    lyr._low_mem_prefill = False
+    gpu_out, gpu_rw = lyr._run_moe_down_rot(m_raw, m_mix, pass_id=0)
+    lyr._low_mem_prefill = True
+    low_out, low_rw = lyr._run_moe_down_rot(m_raw, m_mix, pass_id=0)
+
+    mx.eval(ref_out, ref_rw, gpu_out, gpu_rw, low_out, low_rw)
+    assert float(mx.max(mx.abs(ref_rw - gpu_rw)).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_out - gpu_out)).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_out - low_out)).item()) == 0.0

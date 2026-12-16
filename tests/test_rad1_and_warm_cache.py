@@ -431,3 +431,130 @@ def test_server_zero_wait_prefill_and_system_checkpoints(tmp_path):
     assert r_pf_raw.status_code == 200
     pf_raw = r_pf_raw.json()
     assert pf_raw["total_cached_tokens"] == pf_raw["prompt_tokens"]
+
+
+def test_prefill_progress_callbacks_and_inkling_prefill_sync(capsys, tmp_path):
+    """Verify monotonic prefill_progress_cb, formatted ETA logs, and Inkling _prefill_sync capture_taps kwarg."""
+    from test_mtp_and_server import _DummyTokenizer, _build_mini_drafter, _build_mini_hybrid_model
+    from coastline_mlx.inkling2.speculator import CoastlineInkling2Drafter, Inkling2DraftCacheHandle
+    from coastline_mlx.mtp import speculative_stream_generate, stream_generate_tokens
+    from coastline_mlx.server import CoastlineEngine
+
+    model = _build_mini_hybrid_model(seed=6161)
+    drafter = _build_mini_drafter(seed=6162)
+    prompt = [5 + (i % 40) for i in range(40)]
+
+    # 1. Plain & MTP chunked prefill callbacks report strictly monotonic progress up to len(prompt)
+    ev_plain: list[tuple[int, int, float]] = []
+    _ = list(
+        stream_generate_tokens(
+            model,
+            prompt,
+            max_tokens=2,
+            temp=0.0,
+            prefill_step_size=12,
+            prefill_progress_cb=lambda d, t, e: ev_plain.append((d, t, e)),
+        )
+    )
+    assert len(ev_plain) >= 3
+    assert [d for d, _, _ in ev_plain] == sorted(d for d, _, _ in ev_plain)
+    assert ev_plain[-1][0] == len(prompt) and ev_plain[-1][1] == len(prompt)
+
+    ev_spec: list[tuple[int, int, float]] = []
+    _ = list(
+        speculative_stream_generate(
+            model,
+            drafter,
+            prompt,
+            max_tokens=2,
+            num_draft_tokens=2,
+            temp=0.0,
+            prefill_step_size=12,
+            shortlist_size=0,
+            prefill_progress_cb=lambda d, t, e: ev_spec.append((d, t, e)),
+        )
+    )
+    assert len(ev_spec) >= 3
+    assert ev_spec[-1][0] == len(prompt) and ev_spec[-1][1] == len(prompt)
+
+    # 2. Progress logger formats intermediate chunks and suppresses small prompts or final done==total
+    cb = CoastlineEngine._make_prefill_progress_cb(min_total=1024)
+    cb(512, 512, 1.0)     # below min_total -> silent
+    cb(1024, 4096, 8.0)   # intermediate -> logged
+    cb(4096, 4096, 32.0)  # done == total -> silent (TTFT line covers completion)
+    out = capsys.readouterr().out
+    assert "[Coastline Prefill] 1024/4096 tok (25%) | 128.0 tok/s | elapsed 8.0s | ETA ~24s" in out
+    assert "4096/4096" not in out
+
+    # 3. Regression guard: Inkling _prefill_sync MUST pass capture_taps=True (not collect_taps)
+    from coastline_mlx.inkling2.model import (
+        CoastlineInkling2Cache,
+        CoastlineInkling2Config,
+        CoastlineInkling2Model,
+    )
+
+    class _FakeInklingModel(CoastlineInkling2Model):
+        def __init__(self):
+            self.calls = []
+            self.config = CoastlineInkling2Config()
+
+        @property
+        def state(self):
+            return []
+
+        def make_cache(self):
+            return CoastlineInkling2Cache(self.config)
+
+        def forward_hidden(self, input_ids, cache=None, *, capture_taps=False, last_only=False):
+            t_len = int(input_ids.shape[-1])
+            self.calls.append((t_len, capture_taps, last_only))
+            if cache is not None:
+                for kv in cache.kv:
+                    kv.offset += t_len
+            h = mx.zeros((1 if last_only else t_len, 4), dtype=mx.bfloat16)
+            taps = mx.zeros((4, t_len, 4), dtype=mx.bfloat16) if capture_taps else None
+            return h, taps
+
+    class _FakeDraftLayer:
+        def __init__(self):
+            self.offset = 0
+            self.k = mx.zeros((1, 1, 1, 4), dtype=mx.bfloat16)
+            self.v = mx.zeros((1, 1, 1, 4), dtype=mx.bfloat16)
+
+        @property
+        def state(self):
+            return [self.k, self.v]
+
+        def snapshot(self):
+            return (self.offset, self.k, self.v)
+
+    class _FakeInklingDrafter(CoastlineInkling2Drafter):
+        def __init__(self):
+            pass
+
+        @property
+        def state(self):
+            return []
+
+        def make_cache(self):
+            return [_FakeDraftLayer()]
+
+        def ingest_context_taps(self, taps, layers):
+            layers[0].offset += int(taps.shape[1])
+            return taps[:, -1:, :]
+
+    fake_m = _FakeInklingModel()
+    fake_d = _FakeInklingDrafter()
+    eng = CoastlineEngine(
+        fake_m,
+        _DummyTokenizer(),
+        eos_token_ids={2},
+        model_id="test-inkling",
+        drafter=fake_d,
+        session_cache=True,
+        disk_cache_dir="",
+    )
+    res = eng._prefill_sync([10, 11, 12, 13, 14, 15], complete=True)
+    assert res["status"] == "ok"
+    assert res["prefilled_tokens"] == 5
+    assert fake_m.calls == [(5, True, True)]

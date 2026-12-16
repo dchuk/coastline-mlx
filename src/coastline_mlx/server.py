@@ -628,6 +628,35 @@ class CoastlineEngine:
             return [0]
         return [int(x) for x in ids]
 
+    def _prefill_chunk_size(self) -> int:
+        if self.is_loyal or self.is_inkling2:
+            try:
+                mem_gib = float(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
+            except Exception:
+                mem_gib = 16.0
+            return 1024 if mem_gib >= 20.0 else 512
+        return 512
+
+    @staticmethod
+    def _make_prefill_progress_cb(
+        *,
+        label: str = "Coastline Prefill",
+        min_total: int = 1024,
+    ) -> Callable[[int, int, float], None]:
+        def _on_progress(done: int, total: int, elapsed: float) -> None:
+            if total < min_total or done <= 0 or done >= total:
+                return
+            pct = 100.0 * done / max(total, 1)
+            tps = done / max(elapsed, 1e-6)
+            eta_s = max(total - done, 0) / max(tps, 1e-6)
+            print(
+                f"[{label}] {done}/{total} tok ({pct:.0f}%) | "
+                f"{tps:.1f} tok/s | elapsed {elapsed:.1f}s | ETA ~{eta_s:.0f}s",
+                flush=True,
+            )
+
+        return _on_progress
+
     def compute_checkpoint_offsets(
         self,
         prompt_ids: Sequence[int],
@@ -639,7 +668,7 @@ class CoastlineEngine:
         reasoning_effort: Optional[str] = None,
         preserve_thinking: Optional[bool] = None,
         chat_template_kwargs: Optional[Mapping[str, Any]] = None,
-        periodic_interval: int = 512,
+        periodic_interval: Optional[int] = None,
     ) -> List[int]:
         """Compute high-value Warm Start prefix checkpoint offsets for `prompt_ids`.
 
@@ -688,8 +717,8 @@ class CoastlineEngine:
                 except Exception:
                     pass
 
-        # 2. Periodic checkpoints for long prompts (spaced >=256 tokens from system boundary)
-        interval = max(256, int(periodic_interval))
+        # 2. Periodic checkpoints for long prompts (aligned with model chunk step, spaced >=256 from system boundary)
+        interval = max(256, int(periodic_interval if periodic_interval is not None else self._prefill_chunk_size()))
         off = interval
         added_periodic = 0
         while off <= max_cp and added_periodic < 4:
@@ -742,8 +771,16 @@ class CoastlineEngine:
         )
         t0 = time.perf_counter()
         prefix_len = int(acquired.prefix_len)
+        uncached_len = max(target_len - prefix_len, 0)
         had_error = False
         extra_checkpoints: List[Tuple[Any, Optional[Any]]] = []
+        progress_cb = self._make_prefill_progress_cb(label="Coastline /v1/prefill")
+        if target_len >= 256 or prefix_len > 0:
+            print(
+                f"[Coastline /v1/prefill] prompt={total_len} tok "
+                f"(cached={prefix_len} [{acquired.match_mode}], prefill={uncached_len})",
+                flush=True,
+            )
 
         try:
             if prefix_len < target_len:
@@ -755,15 +792,7 @@ class CoastlineEngine:
                     if prefix_len < int(off) < target_len
                 }
                 cp_sorted = sorted(cp_set)
-
-                if self.is_loyal:
-                    try:
-                        mem_gib = float(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) / (1024.0**3)
-                    except Exception:
-                        mem_gib = 16.0
-                    chunk_step = 1024 if mem_gib >= 20.0 else 512
-                else:
-                    chunk_step = 512
+                chunk_step = self._prefill_chunk_size()
 
                 arr = mx.array(target_ids, dtype=mx.int32)
                 pos = prefix_len
@@ -789,13 +818,19 @@ class CoastlineEngine:
                             acquired.ring, Inkling2DraftCacheHandle
                         ):
                             h_c, taps = self.model.forward_hidden(
-                                chunk[None, :], cache=acquired.cache, collect_taps=True
+                                chunk[None, :],
+                                cache=acquired.cache,
+                                capture_taps=True,
+                                last_only=True,
                             )
                             last_tap = self.drafter.ingest_context_taps(taps, acquired.ring.layers)
                             acquired.ring.last_tap = last_tap
-                            mx.eval(h_c, last_tap)
+                            acquired.ring.materialize()
+                            mx.eval(h_c)
                         else:
-                            h_c, _ = self.model.forward_hidden(chunk[None, :], cache=acquired.cache)
+                            h_c, _ = self.model.forward_hidden(
+                                chunk[None, :], cache=acquired.cache, last_only=True
+                            )
                             mx.eval(h_c)
                     elif self.is_qwen4:
                         if isinstance(self.drafter, CoastlineQwen4DFlashDrafter) and acquired.ring is not None:
@@ -838,6 +873,7 @@ class CoastlineEngine:
                         )
                         extra_checkpoints.append((cp_snap, cp_ring))
                     pos = end
+                    progress_cb(pos - prefix_len, uncached_len, time.perf_counter() - t0)
                 mx.synchronize()
         except Exception:
             had_error = True
@@ -854,6 +890,13 @@ class CoastlineEngine:
             mx.clear_cache()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if target_len >= 256 or prefix_len > 0:
+            tps = uncached_len / max(elapsed_ms / 1000.0, 1e-6)
+            print(
+                f"[Coastline /v1/prefill] done in {elapsed_ms / 1000.0:.2f}s "
+                f"(cached={prefix_len}, prefilled={uncached_len} tok, {tps:.1f} tok/s)",
+                flush=True,
+            )
         return {
             "status": "ok",
             "prompt_tokens": total_len,
@@ -915,6 +958,17 @@ class CoastlineEngine:
             )
             state_out = {}
         cached_tokens = int(acquired.prefix_len) if acquired is not None else 0
+        uncached_tokens = max(prompt_len - cached_tokens, 0)
+        match_mode = acquired.match_mode if acquired is not None else "disabled"
+        log_prefill = prompt_len >= 256 or cached_tokens > 0
+        t_req_start = time.perf_counter()
+        if log_prefill:
+            print(
+                f"[Coastline] prompt={prompt_len} tok "
+                f"(cached={cached_tokens} [{match_mode}], prefill={uncached_tokens})",
+                flush=True,
+            )
+        progress_cb = self._make_prefill_progress_cb()
 
         if self.is_inkling2:
             if isinstance(self.drafter, CoastlineInkling2Drafter):
@@ -942,6 +996,7 @@ class CoastlineEngine:
                     prefix_len=acquired.prefix_len if acquired is not None else 0,
                     cache_state_out=state_out,
                     checkpoint_offsets=checkpoint_offsets,
+                    prefill_progress_cb=progress_cb,
                     stats_out=istats,
                 )
             else:
@@ -957,6 +1012,7 @@ class CoastlineEngine:
                     prefix_len=acquired.prefix_len if acquired is not None else 0,
                     cache_state_out=state_out,
                     checkpoint_offsets=checkpoint_offsets,
+                    prefill_progress_cb=progress_cb,
                 )
         elif isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
             dstats = DFlashSpecStats()
@@ -977,6 +1033,7 @@ class CoastlineEngine:
                 prefix_len=acquired.prefix_len if acquired is not None else 0,
                 checkpoint_offsets=checkpoint_offsets,
                 cache_state_out=state_out,
+                prefill_progress_cb=progress_cb,
                 stats_out=dstats,
             )
         elif self.drafter is not None:
@@ -1004,6 +1061,7 @@ class CoastlineEngine:
                 prefix_len=acquired.prefix_len if acquired is not None else 0,
                 checkpoint_offsets=checkpoint_offsets,
                 cache_state_out=state_out,
+                prefill_progress_cb=progress_cb,
                 stats_out=stats,
             )
         else:
@@ -1020,6 +1078,7 @@ class CoastlineEngine:
                 prefix_len=acquired.prefix_len if acquired is not None else 0,
                 checkpoint_offsets=checkpoint_offsets,
                 cache_state_out=state_out,
+                prefill_progress_cb=progress_cb,
             )
 
         generated_ids: List[int] = []
@@ -1044,7 +1103,18 @@ class CoastlineEngine:
             stop_filter = _StopStringFilter(stop_strings)
 
         try:
+            logged_ttft = False
             for step in step_iter:
+                if log_prefill and not logged_ttft:
+                    logged_ttft = True
+                    ttft_s = max(time.perf_counter() - t_req_start, 1e-6)
+                    pp_tps = uncached_tokens / ttft_s
+                    print(
+                        f"[Coastline] TTFT {ttft_s:.2f}s "
+                        f"(prompt={prompt_len}, cached={cached_tokens}, "
+                        f"prefill={uncached_tokens} tok, {pp_tps:.1f} tok/s)",
+                        flush=True,
+                    )
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 last_tps = float(step.generation_tps)

@@ -28,7 +28,7 @@ import random
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Sequence, Set, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -1738,6 +1738,7 @@ def speculative_stream_generate_qwen4_dflash(
     prefix_len: int = 0,
     checkpoint_offsets: Optional[Sequence[int]] = None,
     cache_state_out: Optional[Dict[str, Any]] = None,
+    prefill_progress_cb: Optional[Callable[[int, int, float], None]] = None,
     stats_out: Optional[DFlashSpecStats] = None,
 ) -> Generator[StreamStep, None, None]:
     """Lossless DFlash2 block-diffusion speculative streaming generator for Coastline Qwen4.
@@ -1883,6 +1884,12 @@ def speculative_stream_generate_qwen4_dflash(
                         (snapshot_qwen4_cache(target_cache), dflash_ring.snapshot())
                     )
                 mx.clear_cache()
+                if prefill_progress_cb is not None:
+                    prefill_progress_cb(
+                        end - eff_prefix,
+                        total_prompt - eff_prefix,
+                        time.perf_counter() - t_prefill_start,
+                    )
             else:
                 last_hidden = h_chunk[:, -1:, :]
             pos = end
@@ -1906,6 +1913,12 @@ def speculative_stream_generate_qwen4_dflash(
 
         t_prefill_end = time.perf_counter()
         stats.prompt_sec = max(t_prefill_end - t_prefill_start, 1e-9)
+        if prefill_progress_cb is not None:
+            prefill_progress_cb(
+                total_prompt - eff_prefix,
+                total_prompt - eff_prefix,
+                t_prefill_end - t_prefill_start,
+            )
         t_gen_start = t_prefill_end
 
         gen_count = 1

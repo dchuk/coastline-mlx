@@ -650,6 +650,7 @@ def stream_generate_inkling2(
     cache_state_out: Optional[Dict[str, Any]] = None,
     checkpoint_offsets: Optional[Sequence[int]] = None,
     persist_prefix_fn: Optional[Callable[[Sequence[int], Any], Any]] = None,
+    prefill_progress_cb: Optional[Callable[[int, int, float], None]] = None,
 ) -> Generator[Inkling2StreamStep, None, None]:
     """Plain B = 1 single-token streaming generator for Inkling-2-Mini with HotSession & Warm Start support."""
     eos = eos_token_ids or {model.config.eos_token_id}
@@ -678,22 +679,44 @@ def stream_generate_inkling2(
 
     t_p0 = time.perf_counter()
     seg_ends = _plan_prefill_segments(eff_prefix, p_len, checkpoint_offsets)
+    total_uncached = p_len - eff_prefix
+    last_reported = 0
+
+    def _report_progress(done_abs: int) -> None:
+        nonlocal last_reported
+        if prefill_progress_cb is not None and done_abs > last_reported:
+            last_reported = done_abs
+            prefill_progress_cb(done_abs, total_uncached, time.perf_counter() - t_p0)
+
     cur_pos = eff_prefix
     logits = None
     for idx_seg, seg_end in enumerate(seg_ends):
         is_last = idx_seg == len(seg_ends) - 1
+        seg_base = cur_pos - eff_prefix
+        seg_cb = (
+            (lambda done, _tot, _el, _b=seg_base: _report_progress(_b + done))
+            if prefill_progress_cb is not None
+            else None
+        )
         chunk = pids[cur_pos:seg_end].reshape(1, -1)
-        logits = model(chunk, cache=cache, last_only=True)
-        cur_pos = seg_end
-        if not is_last:
+        if is_last:
+            logits = model(chunk, cache=cache, last_only=True, prefill_progress_cb=seg_cb)
+        else:
+            h_seg, _ = model.forward_hidden(
+                chunk, cache=cache, capture_taps=False, last_only=True, prefill_progress_cb=seg_cb
+            )
+            mx.eval(h_seg, *cache.state)
             from coastline_mlx.qwen4.session import snapshot_qwen4_cache
 
             cp_snap = snapshot_qwen4_cache(cache)
             extra_checkpoints.append((cp_snap, None))
+            _report_progress(seg_end - eff_prefix)
+        cur_pos = seg_end
 
     assert logits is not None
     tok = sample_inkling2_token(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
     mx.synchronize()
+    _report_progress(total_uncached)
     if cache_state_out is not None:
         from coastline_mlx.qwen4.session import snapshot_qwen4_cache
 
@@ -774,6 +797,7 @@ def speculative_stream_generate_inkling2(
     cache_state_out: Optional[Dict[str, Any]] = None,
     checkpoint_offsets: Optional[Sequence[int]] = None,
     persist_prefix_fn: Optional[Callable[[Sequence[int], Any], Any]] = None,
+    prefill_progress_cb: Optional[Callable[[int, int, float], None]] = None,
     stats_out: Optional[Inkling2SpecStats] = None,
 ) -> Generator[Inkling2StreamStep, None, None]:
     """Lossless 4-bit DSpark + RAD-1 speculative streaming generator with exact verification & HotSessionPool.
@@ -835,29 +859,51 @@ def speculative_stream_generate_inkling2(
     # 1) Prompt prefill with tap capture [5, 23, 41, 48] + optional Warm Start checkpoints
     t_p0 = time.perf_counter()
     seg_ends = _plan_prefill_segments(eff_prefix, p_len, checkpoint_offsets)
+    total_uncached = p_len - eff_prefix
+    last_reported = 0
+
+    def _report_progress(done_abs: int) -> None:
+        nonlocal last_reported
+        if prefill_progress_cb is not None and done_abs > last_reported:
+            last_reported = done_abs
+            prefill_progress_cb(done_abs, total_uncached, time.perf_counter() - t_p0)
+
     cur_pos = eff_prefix
     logits = None
     taps = None
     for idx_seg, seg_end in enumerate(seg_ends):
         is_last = idx_seg == len(seg_ends) - 1
+        seg_base = cur_pos - eff_prefix
+        seg_cb = (
+            (lambda done, _tot, _el, _b=seg_base: _report_progress(_b + done))
+            if prefill_progress_cb is not None
+            else None
+        )
         chunk = pids[cur_pos:seg_end].reshape(1, -1)
-        logits, seg_taps = model(chunk, cache=cache, last_only=True, capture_taps=True)
-        cur_pos = seg_end
-        if not is_last:
+        if is_last:
+            logits, seg_taps = model(
+                chunk, cache=cache, last_only=True, capture_taps=True, prefill_progress_cb=seg_cb
+            )
+            taps = seg_taps
+        else:
+            h_seg, seg_taps = model.forward_hidden(
+                chunk, cache=cache, capture_taps=True, last_only=True, prefill_progress_cb=seg_cb
+            )
             from coastline_mlx.qwen4.session import snapshot_qwen4_cache
 
-            mx.eval(seg_taps)
+            mx.eval(h_seg, seg_taps, *cache.state)
             _flush_pending_taps(seg_taps)
             cp_snap = snapshot_qwen4_cache(cache)
             cp_ring = draft_handle.snapshot()
             extra_checkpoints.append((cp_snap, cp_ring))
-        else:
-            taps = seg_taps
+            _report_progress(seg_end - eff_prefix)
+        cur_pos = seg_end
 
     assert logits is not None and taps is not None
     tok = sample_inkling2_token(logits[0, -1], temp=temp, top_p=top_p, top_k=top_k)
     mx.eval(taps)
     mx.synchronize()
+    _report_progress(total_uncached)
 
     pending_taps: Optional[mx.array] = taps  # [4, T_ctx, 2304]
     draft_handle.last_tap = taps[:, -1:, :]

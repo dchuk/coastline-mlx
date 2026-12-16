@@ -21,7 +21,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Sequence, Set, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -1000,6 +1000,7 @@ def speculative_stream_generate(
     prefix_len: int = 0,
     checkpoint_offsets: Optional[Sequence[int]] = None,
     cache_state_out: Optional[Dict[str, Any]] = None,
+    prefill_progress_cb: Optional[Callable[[int, int, float], None]] = None,
     stats_out: Optional[SpeculativeStats] = None,
 ) -> Generator[SpeculativeStep, None, None]:
     """Exact lossless speculative decoding using `CoastlineMTPDrafter` + `CoastlineQwen38Model`.
@@ -1184,6 +1185,12 @@ def speculative_stream_generate(
                 cp_ring = mtp_state.snapshot() if mtp_state is not None else None
                 extra_checkpoints.append((cp_snap, cp_ring))
             mx.clear_cache()
+        if prefill_progress_cb is not None:
+            prefill_progress_cb(
+                end - prefix_len,
+                total_prompt - prefix_len,
+                time.perf_counter() - t_prefill_start,
+            )
         pos = end
 
     if mtp_state is not None:
@@ -1784,6 +1791,7 @@ def stream_generate_tokens(
     prefix_len: int = 0,
     checkpoint_offsets: Optional[Sequence[int]] = None,
     cache_state_out: Optional[Dict[str, Any]] = None,
+    prefill_progress_cb: Optional[Callable[[int, int, float], None]] = None,
 ) -> Generator[StreamStep, None, None]:
     """Double-buffered streaming token generator using `mx.async_eval` pipelining."""
     prompt_arr = (
@@ -1860,6 +1868,8 @@ def stream_generate_tokens(
 
                 extra_checkpoints.append((snapshot_qwen4_cache(cache), None))
             mx.clear_cache()
+            if prefill_progress_cb is not None:
+                prefill_progress_cb(c_end, suffix_len, time.perf_counter() - t_prefill_start)
         last_start, last_end = chunks[-1]
         y = _decode_step(suffix_arr[last_start:last_end])
     else:
@@ -1879,6 +1889,8 @@ def stream_generate_tokens(
 
                 extra_checkpoints.append((snapshot_qwen4_cache(cache), None))
             mx.clear_cache()
+            if prefill_progress_cb is not None:
+                prefill_progress_cb(end, suffix_len, time.perf_counter() - t_prefill_start)
             pos = end
         y = _decode_step(suffix_arr[-1:])
     post_prefill_snap: Optional[Any] = None
@@ -1890,6 +1902,8 @@ def stream_generate_tokens(
         t_prefill_end = time.perf_counter()
         prefill_sec = max(t_prefill_end - t_prefill_start, 1e-9)
         prompt_tps = suffix_len / prefill_sec
+        if prefill_progress_cb is not None:
+            prefill_progress_cb(suffix_len, suffix_len, prefill_sec)
         t_gen_start = t_prefill_end
     else:
         mx.async_eval(y)
@@ -1913,6 +1927,8 @@ def stream_generate_tokens(
                 t_prefill_end = time.perf_counter()
                 prefill_sec = max(t_prefill_end - t_prefill_start, 1e-9)
                 prompt_tps = suffix_len / prefill_sec
+                if prefill_progress_cb is not None:
+                    prefill_progress_cb(suffix_len, suffix_len, prefill_sec)
                 t_gen_start = t_prefill_end
 
             tok_id = int(y.item())
