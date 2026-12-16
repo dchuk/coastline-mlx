@@ -1177,3 +1177,48 @@ def test_qwen4_auto_kv_quant_and_dflash_discovery(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(huggingface_hub, "snapshot_download", _raise_miss)
     assert hub._find_qwen4_dflash_source(empty_dir, allow_download=False) is None
     assert hub._find_qwen4_dflash_source(empty_dir, allow_download=True) == hub.DEFAULT_QWEN4_DFLASH_ID
+
+    # 5. End-to-end hub policy: >=20 GiB auto-downloads (with offline fallback); 16 GiB skips auto-download;
+    #    explicit --speculative on raises if download fails.
+    from types import SimpleNamespace
+
+    (empty_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+    dummy_model = SimpleNamespace(config=SimpleNamespace(eos_token_id=None))
+    dummy_tok = SimpleNamespace(eos_token_id=2, convert_tokens_to_ids=lambda _s: -1)
+    import transformers
+
+    monkeypatch.setattr(hub, "load_coastline_qwen4", lambda *a, **kw: (dummy_model, {}))
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: dummy_tok)
+
+    seen_dflash_calls: List[Any] = []
+
+    def _fake_load_dflash(src: Any, **kw: Any) -> Any:
+        seen_dflash_calls.append(src)
+        return "fake_drafter"
+
+    monkeypatch.setattr(hub, "load_qwen4_dflash", _fake_load_dflash)
+
+    # 32 GiB Mac -> auto-downloads default DFlash2 repo
+    monkeypatch.setattr(hub, "get_host_memory_gib", lambda: 32.0)
+    _, d32, _, _, _, _ = hub.load_model_and_tokenizer(empty_dir, speculative="auto", verbose=False)
+    assert d32 == "fake_drafter"
+    assert seen_dflash_calls == [hub.DEFAULT_QWEN4_DFLASH_ID]
+
+    # 16 GiB Mac -> skips uncached auto-download in `auto` mode to stay under <11 GB RAM
+    seen_dflash_calls.clear()
+    monkeypatch.setattr(hub, "get_host_memory_gib", lambda: 16.0)
+    _, d16, _, _, _, _ = hub.load_model_and_tokenizer(empty_dir, speculative="auto", verbose=False)
+    assert d16 is None and seen_dflash_calls == []
+
+    # Offline fallback on 32 GiB Mac in `auto` mode -> falls back cleanly to standalone
+    def _fail_offline(*a: Any, **kw: Any) -> Any:
+        raise OSError("offline")
+
+    monkeypatch.setattr(hub, "get_host_memory_gib", lambda: 32.0)
+    monkeypatch.setattr(hub, "load_qwen4_dflash", _fail_offline)
+    _, d_off, _, _, _, _ = hub.load_model_and_tokenizer(empty_dir, speculative="auto", verbose=False)
+    assert d_off is None
+
+    # Explicit `--speculative on` raises when download fails
+    with pytest.raises(OSError, match="offline"):
+        hub.load_model_and_tokenizer(empty_dir, speculative="on", verbose=False)

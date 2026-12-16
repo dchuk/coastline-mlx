@@ -77,7 +77,7 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
         "--dflash-dir",
         type=str,
         default=None,
-        help="Optional DFlash2 companion draft dir/repo for Qwen4 (auto-detected if bundled or cached locally)",
+        help="Override DFlash2 companion draft dir/repo for Qwen4 (auto-downloaded on >=20G Macs or used if cached)",
     )
     p.add_argument(
         "--no-dflash-q8",

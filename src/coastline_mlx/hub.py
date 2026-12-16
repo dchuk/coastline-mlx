@@ -23,6 +23,7 @@ from coastline_mlx.qwen4 import (
     DFLASH_DEFAULT_REPO_ID,
     CoastlineQwen4DFlashDrafter,
     CoastlineQwen4Model,
+    get_host_memory_gib,
     load_coastline_qwen4,
     load_qwen4_dflash,
     resolve_qwen4_weight_paths,
@@ -110,13 +111,14 @@ def _find_qwen4_dflash_source(
     override: Optional[str | Path] = None,
     allow_download: bool = False,
 ) -> Optional[str | Path]:
-    """Resolve Qwen4 DFlash2 source without surprise downloads in `auto` mode.
+    """Resolve Qwen4 DFlash2 source (local first, with optional HF download).
 
     Order:
       1. Explicit `--dflash-dir` override (local directory or HF repo ID).
       2. Bundled `dflash/` subdir inside `model_dir` (if config.json + *.safetensors present).
       3. Already-cached local Hugging Face snapshot of `DEFAULT_QWEN4_DFLASH_ID` (zero network).
-      4. If `allow_download=True` (`--speculative on`), return `DEFAULT_QWEN4_DFLASH_ID` to fetch.
+      4. If `allow_download=True` (`--speculative on`, or `--speculative auto` on >=20 GiB Macs),
+         return `DEFAULT_QWEN4_DFLASH_ID` to fetch from Hugging Face.
     """
     if override is not None:
         return override
@@ -229,13 +231,26 @@ def load_model_and_tokenizer(
             verbose=verbose,
         )
         if spec_mode != "off":
+            # Auto-download DFlash2 on >=20 GiB Macs in `auto` mode (16/18 GiB Macs keep strict
+            # <11 GB RAM budget unless bundled/cached or explicitly opted in via --speculative on / --dflash-dir).
+            allow_auto_dl = (spec_mode == "on") or (get_host_memory_gib() >= 20.0)
             df_src = _find_qwen4_dflash_source(
                 model_dir,
                 override=dflash_dir,
-                allow_download=(spec_mode == "on"),
+                allow_download=allow_auto_dl,
             )
             if df_src is not None:
-                drafter = load_qwen4_dflash(df_src, quantize_q8=dflash_q8, verbose=verbose)
+                is_implicit_auto = (dflash_dir is None) and (spec_mode == "auto")
+                try:
+                    drafter = load_qwen4_dflash(df_src, quantize_q8=dflash_q8, verbose=verbose)
+                except Exception as exc:
+                    if not is_implicit_auto:
+                        raise
+                    if verbose:
+                        print(
+                            f"[Coastline DFlash2] Auto-load skipped ({exc}); "
+                            "falling back to standalone decode."
+                        )
     else:
         weights_path = resolve_weights_path(model_dir, safetensors_path)
         model, manifest = load_coastline_27b_mlx(
