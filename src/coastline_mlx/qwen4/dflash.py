@@ -1,0 +1,2117 @@
+"""DFlash2 Companion Block-Diffusion Speculative Drafter for Coastline Qwen4.
+
+Loads `RadixArk/Qwen4-35B-A3B-Dflash2` (`DFlash2DraftModel`, 5-layer causal sliding-window
+block-diffusion transformer with K-tap grouped dynamic causal convolutions and low-rank
+bilinear `CandidateSelector`) and pairs it with `CoastlineQwen4Model` for 100% lossless
+greedy (`temp <= 0.0`) and exact Leviathan/Chen stochastic (`temp > 0.0`) speculative
+decoding with adaptive `L=1` fallback.
+
+Verified `RadixArk/Qwen4-35B-A3B-Dflash2` weight contract:
+  - Shared target `embed_tokens` and `lm_head` (supplied at runtime by `CoastlineQwen4Model`).
+  - Target tap layers `[19, 23, 27, 31, 35]` concatenated along the feature axis -> `[1, N, 10240]`.
+  - Default tap reduction: `"post_next_hc_mix"` (mixed single stream entering layer `k + 1`).
+  - Standard (non-zero-centered) RMSNorm weights on all draft norms (`hidden_norm`, `norm`,
+    `input_layernorm`, `post_attention_layernorm`, `q_norm`, `k_norm`).
+  - NeoX-style RoPE (`traditional=False`, `base=1e7`, `dims=head_dim=128`).
+  - Constant-size sliding-window context KV ring (`max_ctx_tokens = sliding_window - block_size = 2040`).
+  - Optional on-the-fly affine Q8 quantization (`group_size=64, bits=8`) of 2D draft linears
+    (`fc`, `q_proj`, fused `kv_proj`, `o_proj`, fused `gate_up_proj`, `down_proj`), cutting
+    draft projection RAM by ~2x while keeping conv projections and selector codebooks in BF16.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import math
+import random
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+
+from coastline_mlx.mtp import (
+    StreamStep,
+    _compute_filtered_probs,
+    _eval_prefill_cache,
+)
+
+DFLASH_DEFAULT_REPO_ID: str = "RadixArk/Qwen4-35B-A3B-Dflash2"
+
+# Qwen4 special token IDs used by the adaptive DFlash2 <-> L=1 controller.
+TOOL_CALL_OPEN_ID: int = 248_058
+TOOL_CALL_CLOSE_ID: int = 248_059
+THINK_CLOSE_ID: int = 248_069
+CODE_FENCE_IDS: Tuple[int, int] = (71_093, 52_451)  # "```" and " ```"
+
+# Max deferred L=1 tap tokens queued before a single batched DFlashKvRing flush.
+MAX_DEFERRED_DFLASH_TOKENS: int = 512
+
+VALID_TAP_MODES: Tuple[str, str] = ("post_next_hc_mix", "layer_output_mean")
+
+
+def _get_peak_gb() -> float:
+    return float(mx.get_peak_memory()) / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
+
+
+def _get_active_gb() -> float:
+    return float(mx.get_active_memory()) / 1e9 if hasattr(mx, "get_active_memory") else 0.0
+
+
+def _rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
+    w = weight if weight.dtype == x.dtype else weight.astype(x.dtype)
+    return mx.fast.rms_norm(x, w, eps)
+
+
+def _draw_uniform(rng: Optional[Any]) -> float:
+    if rng is None:
+        return float(mx.random.uniform().item())
+    if hasattr(rng, "random"):
+        return float(rng.random())
+    if callable(rng):
+        return float(rng())
+    raise TypeError(f"Unsupported rng object: {type(rng)!r}")
+
+
+def _materialize_target_cache(cache: Any) -> None:
+    if cache is None:
+        return
+    if hasattr(cache, "__iter__"):
+        items = list(cache)
+        if items and all(hasattr(c, "state") for c in items):
+            _eval_prefill_cache(cache)
+            return
+    if hasattr(cache, "materialize"):
+        cache.materialize()
+
+
+def _unpack_forward_hidden(res: Any) -> Tuple[mx.array, Optional[mx.array]]:
+    if isinstance(res, tuple):
+        if len(res) != 2:
+            raise ValueError(f"Expected (h_out, taps) 2-tuple from forward_hidden, got len={len(res)}")
+        return res[0], res[1]
+    return res, None
+
+
+# ==============================================================================
+# 1. Configuration & Constant-Size Sliding-Window KV Ring
+# ==============================================================================
+
+
+@dataclass
+class DFlashConfig:
+    """Parsed configuration for a `DFlash2DraftModel` checkpoint directory."""
+
+    hidden_size: int = 2048
+    vocab_size: int = 248320
+    num_hidden_layers: int = 5
+    intermediate_size: int = 6144
+    num_attention_heads: int = 16
+    num_key_value_heads: int = 2
+    head_dim: int = 128
+    sliding_window: int = 2048
+    is_causal: bool = True
+    rope_theta: float = 10_000_000.0
+    rms_norm_eps: float = 1e-6
+    block_size: int = 8
+    target_layer_ids: List[int] = field(default_factory=lambda: [19, 23, 27, 31, 35])
+    mask_token_id: int = 248077
+    conv_kernel_size: int = 2
+    conv_group_size: int = 16
+    selector_rank: int = 256
+    selector_top_k: int = 16
+    output_multiplier: float = 1.0
+    final_logit_softcapping: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        self.hidden_size = int(self.hidden_size)
+        self.vocab_size = int(self.vocab_size)
+        self.num_hidden_layers = int(self.num_hidden_layers)
+        self.intermediate_size = int(self.intermediate_size)
+        self.num_attention_heads = int(self.num_attention_heads)
+        self.num_key_value_heads = int(self.num_key_value_heads)
+        self.head_dim = int(self.head_dim)
+        self.sliding_window = int(self.sliding_window)
+        self.is_causal = bool(self.is_causal)
+        self.rope_theta = float(self.rope_theta)
+        self.rms_norm_eps = float(self.rms_norm_eps)
+        self.block_size = int(self.block_size)
+        self.target_layer_ids = [int(x) for x in self.target_layer_ids]
+        self.mask_token_id = int(self.mask_token_id)
+        self.conv_kernel_size = int(self.conv_kernel_size)
+        self.conv_group_size = int(self.conv_group_size)
+        self.selector_rank = int(self.selector_rank)
+        self.selector_top_k = int(self.selector_top_k)
+        self.output_multiplier = float(self.output_multiplier)
+        if self.final_logit_softcapping is not None:
+            self.final_logit_softcapping = float(self.final_logit_softcapping)
+
+        if not (2 <= self.block_size <= 8):
+            raise ValueError(f"DFlash2 block_size {self.block_size} must be in 2..=8")
+        if not self.target_layer_ids:
+            raise ValueError("DFlash2 target_layer_ids must not be empty")
+        if self.conv_kernel_size > 0 and (
+            self.conv_group_size <= 0 or (self.hidden_size % self.conv_group_size) != 0
+        ):
+            raise ValueError(
+                f"DFlash2 hidden_size {self.hidden_size} not divisible by "
+                f"conv_group_size {self.conv_group_size}"
+            )
+        if self.selector_top_k <= 0:
+            raise ValueError(f"DFlash2 selector_top_k must be > 0, got {self.selector_top_k}")
+
+    @property
+    def num_proposals(self) -> int:
+        """Number of drafted proposal tokens per verification block (`block_size - 1`)."""
+        return self.block_size - 1
+
+    @property
+    def max_ctx_tokens(self) -> int:
+        """Maximum context tokens kept inside the sliding window (`sliding_window - block_size`)."""
+        return max(1, self.sliding_window - self.block_size)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "DFlashConfig":
+        """Parse `DFlashConfig` from a decoded `config.json` dictionary."""
+        inner = data.get("dflash_config")
+        if not isinstance(inner, dict):
+            raise ValueError("DFlash2 config.json is missing required 'dflash_config' object")
+
+        block_size = inner.get("block_size")
+        if block_size is None:
+            block_size = data.get("block_size", 8)
+
+        rope_params = data.get("rope_parameters") or data.get("rope_scaling") or {}
+        rope_theta = data.get("rope_theta")
+        if rope_theta is None:
+            rope_theta = rope_params.get("rope_theta", 10_000_000.0)
+
+        if "target_layer_ids" not in inner:
+            raise ValueError("DFlash2 dflash_config is missing required 'target_layer_ids'")
+        if "mask_token_id" not in inner:
+            raise ValueError("DFlash2 dflash_config is missing required 'mask_token_id'")
+
+        return cls(
+            hidden_size=int(data.get("hidden_size", 2048)),
+            vocab_size=int(data.get("vocab_size", 248320)),
+            num_hidden_layers=int(data.get("num_hidden_layers", 5)),
+            intermediate_size=int(data.get("intermediate_size", 6144)),
+            num_attention_heads=int(data.get("num_attention_heads", 16)),
+            num_key_value_heads=int(data.get("num_key_value_heads", 2)),
+            head_dim=int(data.get("head_dim", 128)),
+            sliding_window=int(data.get("sliding_window", 2048)),
+            is_causal=bool(data.get("is_causal", True)),
+            rope_theta=float(rope_theta),
+            rms_norm_eps=float(data.get("rms_norm_eps", 1e-6)),
+            block_size=int(block_size),
+            target_layer_ids=[int(x) for x in inner["target_layer_ids"]],
+            mask_token_id=int(inner["mask_token_id"]),
+            conv_kernel_size=int(inner.get("conv_kernel_size", 0)),
+            conv_group_size=int(inner.get("conv_group_size", 16)),
+            selector_rank=int(inner.get("selector_rank", 0)),
+            selector_top_k=int(inner.get("selector_top_k", 16)),
+            output_multiplier=float(inner.get("output_multiplier", 1.0)),
+            final_logit_softcapping=(
+                float(inner["final_logit_softcapping"])
+                if inner.get("final_logit_softcapping") is not None
+                else None
+            ),
+        )
+
+    @classmethod
+    def from_dir(cls, dflash_dir: str | Path) -> "DFlashConfig":
+        """Parse `<dflash_dir>/config.json` without resolving HF cache symlinks."""
+        cfg_path = Path(dflash_dir).expanduser().absolute() / "config.json"
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return cls.from_dict(data)
+
+
+@dataclass
+class DFlashRingSnapshot:
+    """Exact O(1) rewind snapshot of `DFlashKvRing` for HotSession cancel/divergence recovery."""
+
+    seq_pos: int
+    ctx_len: int
+    max_ctx_tokens: int
+    layers: List[Tuple[Optional[mx.array], Optional[mx.array]]]
+
+    def nbytes(self) -> int:
+        total = 0
+        for k, v in self.layers:
+            if k is not None:
+                total += int(k.nbytes)
+            if v is not None:
+                total += int(v.nbytes)
+        return total
+
+
+class DFlashKvRing:
+    """Constant-size (`<= sliding_window - block_size`) sliding-window context KV ring."""
+
+    def __init__(self, num_hidden_layers: int, max_ctx_tokens: int = 2040) -> None:
+        self.layers: List[Tuple[Optional[mx.array], Optional[mx.array]]] = [
+            (None, None) for _ in range(int(num_hidden_layers))
+        ]
+        self.seq_pos: int = 0
+        self.ctx_len: int = 0
+        self.max_ctx_tokens: int = max(1, int(max_ctx_tokens))
+
+    @classmethod
+    def from_config(cls, cfg: DFlashConfig) -> "DFlashKvRing":
+        return cls(cfg.num_hidden_layers, max_ctx_tokens=cfg.max_ctx_tokens)
+
+    def advance_skipped_prefix(self, skipped_tokens: int) -> None:
+        """Advance `seq_pos` across skipped prefix spans without bridging a RoPE gap."""
+        skip = int(skipped_tokens)
+        if skip <= 0:
+            return
+        self.layers = [(None, None) for _ in range(len(self.layers))]
+        self.ctx_len = 0
+        self.seq_pos += skip
+
+    def materialize(self) -> None:
+        """Evaluate all resident KV tensors in a single MLX eval call."""
+        arrs: List[mx.array] = []
+        for k, v in self.layers:
+            if k is not None:
+                arrs.append(k)
+            if v is not None:
+                arrs.append(v)
+        if arrs:
+            mx.eval(arrs)
+
+    def snapshot(self) -> DFlashRingSnapshot:
+        """Capture an exact O(1) snapshot (shallow copy of immutable MLX KV arrays)."""
+        return DFlashRingSnapshot(
+            seq_pos=self.seq_pos,
+            ctx_len=self.ctx_len,
+            max_ctx_tokens=self.max_ctx_tokens,
+            layers=list(self.layers),
+        )
+
+    def rewind(self, snap: DFlashRingSnapshot) -> None:
+        """Restore the ring to an earlier `DFlashRingSnapshot` in O(1)."""
+        self.seq_pos = int(snap.seq_pos)
+        self.ctx_len = int(snap.ctx_len)
+        self.max_ctx_tokens = int(snap.max_ctx_tokens)
+        self.layers = list(snap.layers)
+
+    def clone(self) -> "DFlashKvRing":
+        """Create an independent shallow clone of this ring."""
+        out = DFlashKvRing(len(self.layers), max_ctx_tokens=self.max_ctx_tokens)
+        out.seq_pos = self.seq_pos
+        out.ctx_len = self.ctx_len
+        out.layers = list(self.layers)
+        return out
+
+    def reset(self) -> None:
+        """Reset all KV layers and sequence cursors to empty."""
+        self.layers = [(None, None) for _ in range(len(self.layers))]
+        self.seq_pos = 0
+        self.ctx_len = 0
+
+    def nbytes(self) -> int:
+        total = 0
+        for k, v in self.layers:
+            if k is not None:
+                total += int(k.nbytes)
+            if v is not None:
+                total += int(v.nbytes)
+        return total
+
+
+# ==============================================================================
+# 2. Lightweight Dense / Affine-Q8 Linear Projection
+# ==============================================================================
+
+
+class _LinearProj:
+    """Lightweight linear projection supporting dense BF16/FP32 and on-the-fly affine Q8."""
+
+    def __init__(
+        self,
+        weight: mx.array,
+        *,
+        quantize_q8: bool = True,
+        group_size: int = 64,
+        bits: int = 8,
+    ) -> None:
+        if weight.ndim != 2:
+            raise ValueError(f"_LinearProj expects 2D weight, got shape {weight.shape}")
+        in_features = int(weight.shape[1])
+        self.out_features = int(weight.shape[0])
+        self.in_features = in_features
+        self.group_size = int(group_size)
+        self.bits = int(bits)
+
+        if quantize_q8 and (in_features % self.group_size == 0):
+            qw, scales, biases = mx.quantize(
+                weight, group_size=self.group_size, bits=self.bits, mode="affine"
+            )
+            self.quantized = True
+            self.weight: Optional[mx.array] = None
+            self.qweight: Optional[mx.array] = qw
+            self.scales: Optional[mx.array] = scales
+            self.biases: Optional[mx.array] = biases
+        else:
+            self.quantized = False
+            self.weight = weight
+            self.qweight = None
+            self.scales = None
+            self.biases = None
+
+    def __call__(self, x: mx.array) -> mx.array:
+        if self.quantized:
+            assert (
+                self.qweight is not None
+                and self.scales is not None
+                and self.biases is not None
+            )
+            x_in = x if x.dtype == self.scales.dtype else x.astype(self.scales.dtype)
+            return mx.quantized_matmul(
+                x_in,
+                self.qweight,
+                self.scales,
+                self.biases,
+                transpose=True,
+                group_size=self.group_size,
+                bits=self.bits,
+                mode="affine",
+            )
+        assert self.weight is not None
+        x_in = x if x.dtype == self.weight.dtype else x.astype(self.weight.dtype)
+        return mx.matmul(x_in, self.weight.T)
+
+    def arrays(self) -> List[mx.array]:
+        if self.quantized:
+            assert (
+                self.qweight is not None
+                and self.scales is not None
+                and self.biases is not None
+            )
+            return [self.qweight, self.scales, self.biases]
+        assert self.weight is not None
+        return [self.weight]
+
+
+# ==============================================================================
+# 3. Wrapped Sublayer Grouped Causal Dynamic Convolution
+# ==============================================================================
+
+
+class DFlashGroupedConv:
+    """Wrapped sublayer K-tap grouped causal dynamic convolution (`DFlash2`).
+
+    For each block position `t`, channel group `g = c // group_size`, and tap `j`:
+      `out[t, c] = sum_{j=0..taps-1, t >= j} (base[side, j, c] + delta[t, side, j, g]) * x[t - j, c]`
+    accumulated in FP32 and cast back to `x.dtype`.
+    """
+
+    def __init__(
+        self,
+        base_kernel: mx.array,
+        kernel_projection_weight: mx.array,
+        *,
+        taps: int,
+        num_groups: int,
+        group_size: int,
+    ) -> None:
+        self.taps = int(taps)
+        self.num_groups = int(num_groups)
+        self.group_size = int(group_size)
+        self.hidden_size = self.num_groups * self.group_size
+
+        base_f32 = base_kernel.astype(mx.float32)
+        if base_f32.shape != (2, self.taps, self.hidden_size):
+            raise ValueError(
+                f"Expected base_kernel shape (2, {self.taps}, {self.hidden_size}), got {base_f32.shape}"
+            )
+        self.base_side0_f32 = base_f32[0].reshape(1, self.taps, self.num_groups, self.group_size)
+        self.base_side1_f32 = base_f32[1].reshape(1, self.taps, self.num_groups, self.group_size)
+        # Keep kernel_projection dense (tiny [512, 2048]) to preserve exact conv coefficients.
+        self.kernel_projection = _LinearProj(kernel_projection_weight, quantize_q8=False)
+
+    @classmethod
+    def from_weights(
+        cls,
+        weights: Dict[str, mx.array],
+        prefix: str,
+        cfg: DFlashConfig,
+    ) -> "DFlashGroupedConv":
+        base_raw = weights.pop(f"{prefix}.base_kernel")
+        proj_w = weights.pop(f"{prefix}.kernel_projection.weight")
+        num_groups = cfg.hidden_size // cfg.conv_group_size
+        return cls(
+            base_raw,
+            proj_w,
+            taps=cfg.conv_kernel_size,
+            num_groups=num_groups,
+            group_size=cfg.conv_group_size,
+        )
+
+    def arrays(self) -> List[mx.array]:
+        return [self.base_side0_f32, self.base_side1_f32, *self.kernel_projection.arrays()]
+
+    def prepare(self, x: mx.array) -> Tuple[mx.array, mx.array]:
+        """Compute `(convolved_input, side1_deltas_f32)` from sublayer input `[1, L, H]`."""
+        seq_len = int(x.shape[1])
+        proj = self.kernel_projection(x)
+        coeffs = proj.astype(mx.float32).reshape(seq_len, 2, self.taps, self.num_groups)
+        d0_f32 = coeffs[:, 0, :, :]
+        d1_f32 = coeffs[:, 1, :, :]
+        y = self._convolve(x, d0_f32, self.base_side0_f32)
+        return y, d1_f32
+
+    def finish(self, x: mx.array, d1_f32: mx.array) -> mx.array:
+        """Apply deferred side-1 convolution to sublayer output `[1, L, H]`."""
+        return self._convolve(x, d1_f32, self.base_side1_f32)
+
+    def _convolve(self, x: mx.array, delta_f32: mx.array, base_f32: mx.array) -> mx.array:
+        seq_len = int(x.shape[1])
+        x_f32 = x.astype(mx.float32).reshape(seq_len, self.num_groups, self.group_size)
+        # w: [L, taps, num_groups, group_size]
+        w = base_f32 + delta_f32[:, :, :, None]
+
+        if self.taps == 2:
+            if seq_len == 1:
+                out = w[:, 0] * x_f32
+            else:
+                out_0 = w[:1, 0] * x_f32[:1]
+                out_rest = w[1:, 0] * x_f32[1:] + w[1:, 1] * x_f32[:-1]
+                out = mx.concatenate([out_0, out_rest], axis=0)
+        else:
+            out = w[:, 0] * x_f32
+            for j in range(1, min(self.taps, seq_len)):
+                zeros = mx.zeros((j, self.num_groups, self.group_size), dtype=mx.float32)
+                shifted_term = mx.concatenate([zeros, w[j:, j] * x_f32[:-j]], axis=0)
+                out = out + shifted_term
+
+        return out.reshape(1, seq_len, self.hidden_size).astype(x.dtype)
+
+
+# ==============================================================================
+# 4. DFlash2 Causal Sliding-Window Decoder Layer
+# ==============================================================================
+
+
+class DFlashDecoderLayer:
+    """Single `DFlash2` causal sliding-window decoder layer (grouped conv + GQA + SwiGLU MLP)."""
+
+    def __init__(
+        self,
+        *,
+        input_layernorm: mx.array,
+        post_attention_layernorm: mx.array,
+        attention_conv: Optional[DFlashGroupedConv],
+        mlp_conv: Optional[DFlashGroupedConv],
+        q_proj: _LinearProj,
+        kv_proj: _LinearProj,
+        o_proj: _LinearProj,
+        q_norm: mx.array,
+        k_norm: mx.array,
+        gate_up_proj: _LinearProj,
+        down_proj: _LinearProj,
+    ) -> None:
+        self.input_layernorm = input_layernorm
+        self.post_attention_layernorm = post_attention_layernorm
+        self.attention_conv = attention_conv
+        self.mlp_conv = mlp_conv
+        self.q_proj = q_proj
+        self.kv_proj = kv_proj
+        self.o_proj = o_proj
+        self.q_norm = q_norm
+        self.k_norm = k_norm
+        self.gate_up_proj = gate_up_proj
+        self.down_proj = down_proj
+
+    @classmethod
+    def from_weights(
+        cls,
+        weights: Dict[str, mx.array],
+        idx: int,
+        cfg: DFlashConfig,
+        *,
+        quantize_q8: bool = True,
+    ) -> "DFlashDecoderLayer":
+        lp = f"layers.{idx}"
+        input_layernorm = weights.pop(f"{lp}.input_layernorm.weight")
+        post_attention_layernorm = weights.pop(f"{lp}.post_attention_layernorm.weight")
+
+        attention_conv = (
+            DFlashGroupedConv.from_weights(weights, f"{lp}.attention_conv", cfg)
+            if cfg.conv_kernel_size > 0
+            else None
+        )
+        mlp_conv = (
+            DFlashGroupedConv.from_weights(weights, f"{lp}.mlp_conv", cfg)
+            if cfg.conv_kernel_size > 0
+            else None
+        )
+
+        q_raw = weights.pop(f"{lp}.self_attn.q_proj.weight")
+        k_raw = weights.pop(f"{lp}.self_attn.k_proj.weight")
+        v_raw = weights.pop(f"{lp}.self_attn.v_proj.weight")
+        kv_raw = mx.concatenate([k_raw, v_raw], axis=0)
+        o_raw = weights.pop(f"{lp}.self_attn.o_proj.weight")
+        q_norm = weights.pop(f"{lp}.self_attn.q_norm.weight")
+        k_norm = weights.pop(f"{lp}.self_attn.k_norm.weight")
+
+        gate_raw = weights.pop(f"{lp}.mlp.gate_proj.weight")
+        up_raw = weights.pop(f"{lp}.mlp.up_proj.weight")
+        gu_raw = mx.concatenate([gate_raw, up_raw], axis=0)
+        down_raw = weights.pop(f"{lp}.mlp.down_proj.weight")
+
+        return cls(
+            input_layernorm=input_layernorm,
+            post_attention_layernorm=post_attention_layernorm,
+            attention_conv=attention_conv,
+            mlp_conv=mlp_conv,
+            q_proj=_LinearProj(q_raw, quantize_q8=quantize_q8),
+            kv_proj=_LinearProj(kv_raw, quantize_q8=quantize_q8),
+            o_proj=_LinearProj(o_raw, quantize_q8=quantize_q8),
+            q_norm=q_norm,
+            k_norm=k_norm,
+            gate_up_proj=_LinearProj(gu_raw, quantize_q8=quantize_q8),
+            down_proj=_LinearProj(down_raw, quantize_q8=quantize_q8),
+        )
+
+    def arrays(self) -> List[mx.array]:
+        arrs: List[mx.array] = [
+            self.input_layernorm,
+            self.post_attention_layernorm,
+            self.q_norm,
+            self.k_norm,
+        ]
+        if self.attention_conv is not None:
+            arrs.extend(self.attention_conv.arrays())
+        if self.mlp_conv is not None:
+            arrs.extend(self.mlp_conv.arrays())
+        arrs.extend(self.q_proj.arrays())
+        arrs.extend(self.kv_proj.arrays())
+        arrs.extend(self.o_proj.arrays())
+        arrs.extend(self.gate_up_proj.arrays())
+        arrs.extend(self.down_proj.arrays())
+        return arrs
+
+    def project_context_kv(
+        self,
+        ctx_h: mx.array,
+        cfg: DFlashConfig,
+        pos_offset: int,
+    ) -> Tuple[mx.array, mx.array]:
+        """Project `ctx_h [1, N, H]` to rotated K and V `[1, num_kv_heads, N, head_dim]`."""
+        n = int(ctx_h.shape[1])
+        n_kv = cfg.num_key_value_heads
+        d = cfg.head_dim
+        kv_w = n_kv * d
+
+        kv = self.kv_proj(ctx_h)
+        k_raw = kv[:, :, :kv_w].reshape(1, n, n_kv, d)
+        v_raw = kv[:, :, kv_w:].reshape(1, n, n_kv, d)
+
+        k_normed = _rms_norm(k_raw, self.k_norm, cfg.rms_norm_eps).transpose(0, 2, 1, 3)
+        k_rot = mx.fast.rope(
+            k_normed,
+            dims=d,
+            traditional=False,
+            base=cfg.rope_theta,
+            scale=1.0,
+            offset=int(pos_offset),
+        )
+        v_t = v_raw.transpose(0, 2, 1, 3)
+        return k_rot, v_t
+
+    def forward_block(
+        self,
+        hidden: mx.array,
+        slot_kv: Tuple[Optional[mx.array], Optional[mx.array]],
+        cfg: DFlashConfig,
+        attn_scale: float,
+        pos_offset: int,
+    ) -> mx.array:
+        """Run one draft decoder layer over `[1, block, H]` attending to `slot_kv` + self block."""
+        b_len = int(hidden.shape[1])
+        n_q = cfg.num_attention_heads
+        n_kv = cfg.num_key_value_heads
+        d = cfg.head_dim
+        kv_w = n_kv * d
+        eps = cfg.rms_norm_eps
+
+        x = _rms_norm(hidden, self.input_layernorm, eps)
+        attn_d1: Optional[mx.array] = None
+        if self.attention_conv is not None:
+            x, attn_d1 = self.attention_conv.prepare(x)
+
+        q_raw = self.q_proj(x).reshape(1, b_len, n_q, d)
+        kv = self.kv_proj(x)
+        k_raw = kv[:, :, :kv_w].reshape(1, b_len, n_kv, d)
+        v_raw = kv[:, :, kv_w:].reshape(1, b_len, n_kv, d)
+
+        q_rot = mx.fast.rope(
+            _rms_norm(q_raw, self.q_norm, eps).transpose(0, 2, 1, 3),
+            dims=d,
+            traditional=False,
+            base=cfg.rope_theta,
+            scale=1.0,
+            offset=int(pos_offset),
+        )
+        k_rot = mx.fast.rope(
+            _rms_norm(k_raw, self.k_norm, eps).transpose(0, 2, 1, 3),
+            dims=d,
+            traditional=False,
+            base=cfg.rope_theta,
+            scale=1.0,
+            offset=int(pos_offset),
+        )
+        v_t = v_raw.transpose(0, 2, 1, 3)
+
+        ck, cv = slot_kv
+        if ck is not None and cv is not None:
+            k_full = mx.concatenate([ck, k_rot], axis=2)
+            v_full = mx.concatenate([cv, v_t], axis=2)
+        else:
+            k_full = k_rot
+            v_full = v_t
+
+        # MLX `"causal"` aligns bottom-right so query i attends to all ctx_len prefix keys + block keys 0..i.
+        mask = "causal" if cfg.is_causal else None
+        attn = mx.fast.scaled_dot_product_attention(
+            q_rot, k_full, v_full, scale=attn_scale, mask=mask
+        )
+        merged = attn.transpose(0, 2, 1, 3).reshape(1, b_len, n_q * d)
+        attn_out = self.o_proj(merged)
+        if self.attention_conv is not None and attn_d1 is not None:
+            attn_out = self.attention_conv.finish(attn_out, attn_d1)
+        after_attn = hidden + attn_out
+
+        x_mlp = _rms_norm(after_attn, self.post_attention_layernorm, eps)
+        mlp_d1: Optional[mx.array] = None
+        if self.mlp_conv is not None:
+            x_mlp, mlp_d1 = self.mlp_conv.prepare(x_mlp)
+        gu = self.gate_up_proj(x_mlp)
+        gate, up = mx.split(gu, 2, axis=-1)
+        act = nn.silu(gate) * up
+        mlp_out = self.down_proj(act)
+        if self.mlp_conv is not None and mlp_d1 is not None:
+            mlp_out = self.mlp_conv.finish(mlp_out, mlp_d1)
+        return after_attn + mlp_out
+
+
+# ==============================================================================
+# 5. Low-Rank Bilinear CandidateSelector & Lattice Walk
+# ==============================================================================
+
+
+@dataclass
+class SelectedDraftPath:
+    """Selected draft path and per-slot proposal distribution (for lossless stochastic verification)."""
+
+    tokens: List[int]
+    candidate_ids: List[List[int]]
+    q_rows: List[List[float]]
+
+
+def walk_lattice(
+    cand_ids: Sequence[Sequence[int]],
+    unary_logits: Sequence[Sequence[float]],
+    pair_scores: np.ndarray | Sequence[Any],
+    temperature: float = 0.0,
+    rng: Optional[Any] = None,
+    *,
+    uniforms: Optional[Sequence[float]] = None,
+) -> SelectedDraftPath:
+    """Walk the unary + bilinear transition lattice greedily (`temp <= 0`) or stochastically (`temp > 0`).
+
+    `pair_scores` may be shaped `[S, K, K]` or flat `[S * K * K]`, indexed as
+    `pair_scores[slot, prev_cand_idx, cur_cand_idx]`.
+    """
+    slots = len(cand_ids)
+    k = len(cand_ids[0]) if slots > 0 else 0
+    if slots == 0 or k == 0:
+        return SelectedDraftPath(tokens=[], candidate_ids=[], q_rows=[])
+
+    pair_np = np.asarray(pair_scores, dtype=np.float32).reshape(slots, k, k)
+    greedy = float(temperature) <= 0.0
+    inv_t = 1.0 if greedy else (1.0 / max(float(temperature), 1e-5))
+
+    tokens: List[int] = []
+    q_rows: List[List[float]] = []
+    prev_idx = 0
+
+    for s in range(slots):
+        u_row = unary_logits[s]
+        p_row = pair_np[s, prev_idx]
+        row_scores = [float(u_row[c]) + float(p_row[c]) for c in range(k)]
+
+        if greedy:
+            best = 0
+            best_score = row_scores[0]
+            for c in range(1, k):
+                if row_scores[c] > best_score:
+                    best = c
+                    best_score = row_scores[c]
+            q_row = [0.0] * k
+            q_row[best] = 1.0
+            chosen = best
+        else:
+            max_v = max(row_scores)
+            exps = [math.exp((v - max_v) * inv_t) for v in row_scores]
+            total = sum(exps)
+            if total > 0.0:
+                inv_sum = 1.0 / total
+                probs = [e * inv_sum for e in exps]
+            else:
+                probs = [1.0 / k] * k
+
+            if uniforms is not None and s < len(uniforms):
+                u = float(uniforms[s])
+            else:
+                u = _draw_uniform(rng)
+            u = min(max(u, 0.0), 0.999999)
+
+            cdf = 0.0
+            chosen = k - 1
+            for c, p in enumerate(probs):
+                cdf += p
+                if u < cdf:
+                    chosen = c
+                    break
+            q_row = probs
+
+        tokens.append(int(cand_ids[s][chosen]))
+        q_rows.append(q_row)
+        prev_idx = chosen
+
+    return SelectedDraftPath(
+        tokens=tokens,
+        candidate_ids=[[int(x) for x in row] for row in cand_ids],
+        q_rows=q_rows,
+    )
+
+
+class CandidateSelector:
+    """Low-rank bilinear `CandidateSelector` scoring adjacent proposal transitions in 1 GPU sync."""
+
+    def __init__(
+        self,
+        hidden_projection_weight: mx.array,
+        predecessor_codebook: mx.array,
+        successor_codebook: mx.array,
+        *,
+        rank: int,
+        top_k: int = 16,
+        output_multiplier: float = 1.0,
+        softcap: Optional[float] = None,
+    ) -> None:
+        self.rank = int(rank)
+        self.top_k = int(top_k)
+        self.output_multiplier = float(output_multiplier)
+        self.softcap = float(softcap) if softcap is not None else None
+        self.hidden_projection = _LinearProj(hidden_projection_weight, quantize_q8=False)
+        self.predecessor_codebook = predecessor_codebook
+        self.successor_codebook = successor_codebook
+
+    @classmethod
+    def from_weights(
+        cls,
+        weights: Dict[str, mx.array],
+        cfg: DFlashConfig,
+    ) -> "CandidateSelector":
+        hp_w = weights.pop("candidate_selector.hidden_projection.weight")
+        pred = weights.pop("candidate_selector.predecessor_codebook")
+        succ = weights.pop("candidate_selector.successor_codebook")
+        rank = cfg.selector_rank if cfg.selector_rank > 0 else int(hp_w.shape[0])
+        return cls(
+            hp_w,
+            pred,
+            succ,
+            rank=rank,
+            top_k=cfg.selector_top_k,
+            output_multiplier=cfg.output_multiplier,
+            softcap=cfg.final_logit_softcapping,
+        )
+
+    def arrays(self) -> List[mx.array]:
+        return [
+            *self.hidden_projection.arrays(),
+            self.predecessor_codebook,
+            self.successor_codebook,
+        ]
+
+    def select_path(
+        self,
+        logits: mx.array,
+        hs: mx.array,
+        anchor: int,
+        *,
+        temperature: float = 0.0,
+        rng: Optional[Any] = None,
+        uniforms: Optional[Sequence[float]] = None,
+    ) -> SelectedDraftPath:
+        """Score unary top-K candidates from `logits [1, S, V]` & `hs [1, S, H]` and walk lattice."""
+        if logits.ndim != 3 or int(logits.shape[0]) != 1:
+            raise ValueError(f"CandidateSelector expects logits [1, S, V], got {logits.shape}")
+        slots = int(hs.shape[1])
+        vocab = int(logits.shape[2])
+        if slots <= 0 or vocab <= 0:
+            raise ValueError(f"CandidateSelector requires slots > 0 and vocab > 0, got {slots}, {vocab}")
+
+        k = min(self.top_k, vocab)
+        logits_f32 = logits[0].astype(mx.float32)
+        logits_f32 = mx.where(
+            mx.isfinite(logits_f32),
+            logits_f32,
+            mx.array(-float("inf"), dtype=mx.float32),
+        )
+
+        if k < vocab:
+            raw_idx = mx.argpartition(-logits_f32, kth=k - 1, axis=-1)[:, :k].astype(mx.int32)
+            raw_vals = mx.take_along_axis(logits_f32, raw_idx, axis=-1)
+        else:
+            raw_idx = mx.broadcast_to(mx.arange(vocab, dtype=mx.int32)[None, :], (slots, vocab))
+            raw_vals = logits_f32
+
+        if self.output_multiplier != 1.0:
+            raw_vals = raw_vals * float(self.output_multiplier)
+        if self.softcap is not None and self.softcap > 0.0:
+            raw_vals = mx.tanh(raw_vals / float(self.softcap)) * float(self.softcap)
+
+        # Compute bilinear pair scores directly on GPU from raw top-K indices so the entire
+        # propose_block + selector runs in ONE single GPU sync, then permute the tiny [S, K, K]
+        # matrix on CPU to match exact `(unary desc, token_id asc)` candidate ordering.
+        anchor_row = mx.full((1, k), int(anchor), dtype=mx.int32)
+        pred_t = mx.concatenate([anchor_row, raw_idx[:-1]], axis=0) if slots > 1 else anchor_row
+        succ_t = raw_idx
+
+        preds = self.predecessor_codebook[pred_t]  # [S, K, R]
+        succs = self.successor_codebook[succ_t]  # [S, K, R]
+        h_proj = self.hidden_projection(hs).reshape(slots, 1, self.rank).astype(preds.dtype)
+        scaled = preds * h_proj  # [S, K, R]
+        pair_raw = mx.matmul(scaled, succs.transpose(0, 2, 1)).astype(mx.float32)  # [S, K, K]
+
+        mx.eval(raw_idx, raw_vals, pair_raw)
+
+        raw_idx_list = raw_idx.tolist()
+        raw_vals_list = raw_vals.tolist()
+        pair_raw_np = np.asarray(pair_raw, dtype=np.float32)
+
+        perms: List[List[int]] = []
+        cand_ids: List[List[int]] = []
+        unary_logits: List[List[float]] = []
+        for s in range(slots):
+            r_ids = raw_idx_list[s]
+            r_vals = raw_vals_list[s]
+            order = sorted(range(k), key=lambda c: (-float(r_vals[c]), int(r_ids[c])))
+            perms.append(order)
+            cand_ids.append([int(r_ids[c]) for c in order])
+            unary_logits.append([float(r_vals[c]) for c in order])
+
+        pair_sorted = np.empty((slots, k, k), dtype=np.float32)
+        p0 = np.asarray(perms[0], dtype=np.intp)
+        pair_sorted[0, :, :] = pair_raw_np[0, 0, p0][None, :]
+        for s in range(1, slots):
+            prev_p = np.asarray(perms[s - 1], dtype=np.intp)
+            cur_p = np.asarray(perms[s], dtype=np.intp)
+            pair_sorted[s] = pair_raw_np[s][np.ix_(prev_p, cur_p)]
+
+        return walk_lattice(
+            cand_ids,
+            unary_logits,
+            pair_sorted,
+            temperature=temperature,
+            rng=rng,
+            uniforms=uniforms,
+        )
+
+
+# ==============================================================================
+# 6. Complete CoastlineQwen4DFlashDrafter & Checkpoint Loader
+# ==============================================================================
+
+
+class CoastlineQwen4DFlashDrafter:
+    """`DFlash2` 5-layer block-diffusion speculative drafter for `CoastlineQwen4Model`.
+
+    Shares the target model's `embed_tokens` and `lm_head` at runtime.
+    """
+
+    def __init__(
+        self,
+        config: DFlashConfig,
+        *,
+        fc: _LinearProj,
+        hidden_norm: mx.array,
+        layers: List[DFlashDecoderLayer],
+        norm: mx.array,
+        selector: CandidateSelector,
+        quantized_q8: bool = True,
+        tap_mode: str = "post_next_hc_mix",
+    ) -> None:
+        if tap_mode not in VALID_TAP_MODES:
+            raise ValueError(f"Unsupported tap_mode={tap_mode!r}; expected one of {VALID_TAP_MODES}")
+        self.config = config
+        self.tap_mode = str(tap_mode)
+        self.quantized_q8 = bool(quantized_q8)
+        self.fc = fc
+        self.hidden_norm = hidden_norm
+        self.layers = layers
+        self.norm = norm
+        self.selector = selector
+        self.attn_scale = float(config.head_dim) ** -0.5
+
+    @classmethod
+    def from_weights(
+        cls,
+        config: DFlashConfig,
+        weights: Dict[str, mx.array],
+        *,
+        quantize_q8: bool = True,
+        tap_mode: str = "post_next_hc_mix",
+        eval_per_layer: bool = False,
+    ) -> "CoastlineQwen4DFlashDrafter":
+        """Construct `CoastlineQwen4DFlashDrafter` from an in-memory weight dict (mutates `weights`)."""
+        fc = _LinearProj(weights.pop("fc.weight"), quantize_q8=quantize_q8)
+        hidden_norm = weights.pop("hidden_norm.weight")
+        norm = weights.pop("norm.weight")
+        selector = CandidateSelector.from_weights(weights, config)
+
+        layers: List[DFlashDecoderLayer] = []
+        for idx in range(config.num_hidden_layers):
+            layer = DFlashDecoderLayer.from_weights(
+                weights, idx, config, quantize_q8=quantize_q8
+            )
+            if eval_per_layer:
+                mx.eval(layer.arrays())
+                mx.clear_cache()
+            layers.append(layer)
+
+        drafter = cls(
+            config,
+            fc=fc,
+            hidden_norm=hidden_norm,
+            layers=layers,
+            norm=norm,
+            selector=selector,
+            quantized_q8=quantize_q8,
+            tap_mode=tap_mode,
+        )
+        return drafter
+
+    @property
+    def state(self) -> List[mx.array]:
+        """Flat list of all underlying MLX parameter arrays (compatible with `mx.eval(drafter.state)`)."""
+        arrs: List[mx.array] = [
+            *self.fc.arrays(),
+            self.hidden_norm,
+            self.norm,
+            *self.selector.arrays(),
+        ]
+        for layer in self.layers:
+            arrs.extend(layer.arrays())
+        return arrs
+
+    def make_ring(self) -> DFlashKvRing:
+        """Allocate a fresh constant-size sliding-window `DFlashKvRing`."""
+        return DFlashKvRing.from_config(self.config)
+
+    def append_context_hidden(
+        self,
+        target_hidden: mx.array,
+        ring: DFlashKvRing,
+        *,
+        lazy: bool = False,
+    ) -> None:
+        """Project concatenated target tap features `[1, N, K * H]` and append into `ring`.
+
+        Trims the sliding window to `<= ring.max_ctx_tokens` (`2040`). When `lazy=True`,
+        defers GPU synchronization so the next `propose_block` evaluates the ring update in
+        the same Metal command buffer.
+        """
+        if target_hidden.ndim != 3 or int(target_hidden.shape[0]) != 1:
+            raise ValueError(
+                f"DFlash2 target_hidden expects shape [1, N, K*H], got {target_hidden.shape}"
+            )
+        n_total = int(target_hidden.shape[1])
+        if n_total == 0:
+            return
+        expected_w = len(self.config.target_layer_ids) * self.config.hidden_size
+        width = int(target_hidden.shape[2])
+        if width != expected_w:
+            raise ValueError(
+                f"DFlash2 target_hidden width {width} != expected {expected_w}"
+            )
+
+        max_ctx = ring.max_ctx_tokens
+        skip = max(0, n_total - max_ctx)
+        n = n_total - skip
+        start_pos = ring.seq_pos + skip
+        trimmed = target_hidden[:, skip:, :] if skip > 0 else target_hidden
+
+        projected = self.fc(trimmed)
+        ctx_h = _rms_norm(projected, self.hidden_norm, self.config.rms_norm_eps)
+
+        prev_ctx = 0 if skip > 0 else ring.ctx_len
+        total_len = prev_ctx + n
+        trim_start = max(0, total_len - max_ctx)
+        new_ctx_len = min(total_len, max_ctx)
+
+        for i, layer in enumerate(self.layers):
+            k_rot, v_t = layer.project_context_kv(ctx_h, self.config, pos_offset=start_pos)
+            prev_k, prev_v = ring.layers[i]
+            if skip > 0 or prev_k is None or prev_v is None:
+                k_all, v_all = k_rot, v_t
+            else:
+                k_all = mx.concatenate([prev_k, k_rot], axis=2)
+                v_all = mx.concatenate([prev_v, v_t], axis=2)
+                if trim_start > 0:
+                    k_all = k_all[:, :, trim_start:, :]
+                    v_all = v_all[:, :, trim_start:, :]
+            ring.layers[i] = (k_all, v_all)
+
+        ring.seq_pos = start_pos + n
+        ring.ctx_len = new_ctx_len
+
+        if not lazy:
+            ring.materialize()
+
+    def propose_block(
+        self,
+        target_model: Any,
+        anchor_tok: int,
+        ring: DFlashKvRing,
+        *,
+        temp: float = 0.0,
+        rng: Optional[Any] = None,
+        uniforms: Optional[Sequence[float]] = None,
+    ) -> SelectedDraftPath:
+        """Run one parallel DFlash2 block pass on `[anchor, MASK * (block_size - 1)]` without mutating `ring`."""
+        block = self.config.block_size
+        pos_offset = ring.seq_pos
+
+        # Embed only 2 rows (`[anchor, MASK]`) and broadcast MASK across proposal slots 1..block-1.
+        pair_ids = mx.array([[int(anchor_tok), int(self.config.mask_token_id)]], dtype=mx.int32)
+        pair_emb = target_model.embed_tokens(pair_ids)  # [1, 2, H]
+        if block == 2:
+            hidden = pair_emb
+        else:
+            anchor_emb = pair_emb[:, :1, :]
+            mask_emb = mx.broadcast_to(
+                pair_emb[:, 1:2, :],
+                (1, block - 1, int(pair_emb.shape[2])),
+            )
+            hidden = mx.concatenate([anchor_emb, mask_emb], axis=1)
+
+        for layer, slot_kv in zip(self.layers, ring.layers):
+            hidden = layer.forward_block(
+                hidden, slot_kv, self.config, self.attn_scale, pos_offset
+            )
+
+        normed = _rms_norm(hidden, self.norm, self.config.rms_norm_eps)
+        proposal_hs = normed[:, 1:, :]  # [1, block_size - 1, H]
+        logits = target_model.lm_head(proposal_hs)  # [1, block_size - 1, V]
+        return self.selector.select_path(
+            logits,
+            proposal_hs,
+            int(anchor_tok),
+            temperature=temp,
+            rng=rng,
+            uniforms=uniforms,
+        )
+
+
+def _load_safetensors_dir(dflash_path: Path) -> Dict[str, mx.array]:
+    """Load single or sharded `.safetensors` from `dflash_path` using `.absolute()` paths."""
+    index_path = dflash_path / "model.safetensors.index.json"
+    weights: Dict[str, mx.array] = {}
+    if index_path.is_file():
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map = index_data.get("weight_map") or {}
+        shards = sorted(set(weight_map.values()))
+        if not shards:
+            raise FileNotFoundError(f"No shards listed in {index_path}")
+        for shard in shards:
+            shard_path = (dflash_path / shard).absolute()
+            weights.update(mx.load(str(shard_path)))
+        return weights
+
+    single = (dflash_path / "model.safetensors").absolute()
+    if single.is_file():
+        weights.update(mx.load(str(single)))
+        return weights
+
+    sf_files = sorted(f.absolute() for f in dflash_path.glob("*.safetensors"))
+    if not sf_files:
+        raise FileNotFoundError(f"No .safetensors files found in DFlash2 directory {dflash_path}")
+    for sf in sf_files:
+        weights.update(mx.load(str(sf)))
+    return weights
+
+
+def load_qwen4_dflash(
+    dflash_dir: str | Path,
+    *,
+    quantize_q8: bool = True,
+    tap_mode: str = "post_next_hc_mix",
+    verbose: bool = True,
+) -> CoastlineQwen4DFlashDrafter:
+    """Load `CoastlineQwen4DFlashDrafter` from a local directory or Hugging Face repo ID.
+
+    Uses `Path.absolute()` (never `Path.resolve()`) so HF cache symlinks stay intact.
+    When `quantize_q8=True`, 2D draft projections are affine-quantized (`bits=8, group_size=64`)
+    on the fly at load time (~500 MB -> ~250 MB).
+    """
+    if tap_mode not in VALID_TAP_MODES:
+        raise ValueError(f"Unsupported tap_mode={tap_mode!r}; expected one of {VALID_TAP_MODES}")
+
+    t0 = time.perf_counter()
+    p = Path(dflash_dir).expanduser().absolute()
+    if not p.is_dir():
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        local_dir = snapshot_download(
+            repo_id=str(dflash_dir),
+            allow_patterns=["*.safetensors", "*.json", "LICENSE", "README.md"],
+        )
+        p = Path(local_dir).absolute()
+
+    config = DFlashConfig.from_dir(p)
+    weights = _load_safetensors_dir(p)
+
+    drafter = CoastlineQwen4DFlashDrafter.from_weights(
+        config,
+        weights,
+        quantize_q8=quantize_q8,
+        tap_mode=tap_mode,
+        eval_per_layer=True,
+    )
+    weights.clear()
+    gc.collect()
+    mx.eval(drafter.state)
+    mx.clear_cache()
+    mx.synchronize()
+
+    if verbose:
+        wall = time.perf_counter() - t0
+        q_label = "q8-g64" if quantize_q8 else "bf16"
+        print(
+            f"[Coastline DFlash2] Loaded {p.name} "
+            f"({config.num_hidden_layers}L, L={config.block_size}, {q_label}, tap={tap_mode}) "
+            f"in {wall:.2f}s | active={_get_active_gb():.2f} GB"
+        )
+    return drafter
+
+
+# ==============================================================================
+# 7. Adaptive DFlash2 <-> L=1 Controller & Speculative Telemetry
+# ==============================================================================
+
+
+class DFlashAdaptiveController:
+    """Hardware-bandwidth-invariant adaptive controller (`DFlash2 L=8` <-> `L=1` fallback).
+
+    Port of `oxil-models/src/qwen4/adaptive_policy.rs` (`AdaptivePolicy::new_l1_fallback`):
+      - Tracks `ema_accept` and windowed acceptance length vs measured `(df_step_secs / l1_ema_secs)`.
+      - Drops cleanly to `L=1` on sustained low acceptance or `<tool_call>` XML bursts.
+      - Exponentially backs off re-probe interval (`24 -> 48 -> 96 -> 192`) during prolonged prose.
+      - Immediately re-engages `DFlash2` on `</think>` or opening triple-backtick code fences.
+      - When `enabled=False`, stays unconditionally in `DFlash2`.
+    """
+
+    def __init__(
+        self,
+        first_token: int = -1,
+        *,
+        enabled: bool = True,
+        dflash_eval_window: int = 4,
+        dflash_code_eval_window: int = 6,
+        reprobe_min_interval: int = 24,
+        reprobe_max_interval: int = 192,
+        default_step_time_ratio: float = 3.5,
+        ratio_bounds: Tuple[float, float] = (1.8, 5.0),
+        switch_to_l1_ratio: float = 0.95,
+        switch_to_l1_code_ratio: float = 0.88,
+        ema_alpha: float = 0.15,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.dflash_eval_window = max(1, int(dflash_eval_window))
+        self.dflash_code_eval_window = max(1, int(dflash_code_eval_window))
+        self.reprobe_min_interval = max(1, int(reprobe_min_interval))
+        self.reprobe_max_interval = max(self.reprobe_min_interval, int(reprobe_max_interval))
+        self.default_step_time_ratio = float(default_step_time_ratio)
+        self.ratio_bounds = (float(ratio_bounds[0]), float(ratio_bounds[1]))
+        self.switch_to_l1_ratio = float(switch_to_l1_ratio)
+        self.switch_to_l1_code_ratio = float(switch_to_l1_code_ratio)
+        self.ema_alpha = float(ema_alpha)
+
+        self.in_tool_call: bool = int(first_token) == TOOL_CALL_OPEN_ID
+        self.in_code_fence: bool = (not self.in_tool_call) and (int(first_token) in CODE_FENCE_IDS)
+        self.active_dflash: bool = (not self.enabled) or (not self.in_tool_call)
+
+        self.df_win_steps: int = 0
+        self.df_win_toks: int = 0
+        self.df_win_secs: float = 0.0
+        self.df_windows_passed: int = 0
+
+        self.l1_steps_since_probe: int = 0
+        self.reprobe_interval: int = self.reprobe_min_interval
+        self.l1_ema_al: float = 1.0
+        self.l1_ema_secs: Optional[float] = None
+        self.ema_accept: float = float(default_step_time_ratio)
+
+    @property
+    def use_dflash(self) -> bool:
+        return (not self.enabled) or self.active_dflash
+
+    def _reset_dflash_window(self) -> None:
+        self.df_win_steps = 0
+        self.df_win_toks = 0
+        self.df_win_secs = 0.0
+
+    def _switch_to_l1(self, backoff_probe: bool) -> None:
+        self.active_dflash = False
+        self._reset_dflash_window()
+        self.df_windows_passed = 0
+        self.l1_steps_since_probe = 0
+        if backoff_probe:
+            self.reprobe_interval = min(self.reprobe_interval * 2, self.reprobe_max_interval)
+        else:
+            self.reprobe_interval = self.reprobe_min_interval
+
+    def observe_dflash(self, emitted: Sequence[int], step_secs: float) -> bool:
+        """Record one completed DFlash2 cycle; returns `True` if switching to `L=1`."""
+        n_emitted = len(emitted)
+        self.ema_accept = (1.0 - self.ema_alpha) * self.ema_accept + self.ema_alpha * float(n_emitted)
+
+        saw_tool_open = False
+        for tok in emitted:
+            tid = int(tok)
+            if tid == TOOL_CALL_OPEN_ID:
+                self.in_tool_call = True
+                saw_tool_open = True
+            elif tid == TOOL_CALL_CLOSE_ID:
+                self.in_tool_call = False
+            elif (not self.in_tool_call) and (tid in CODE_FENCE_IDS):
+                self.in_code_fence = not self.in_code_fence
+
+        if not self.enabled:
+            return False
+
+        if saw_tool_open:
+            self._switch_to_l1(backoff_probe=False)
+            return True
+
+        self.df_win_steps += 1
+        self.df_win_toks += n_emitted
+        self.df_win_secs += max(float(step_secs), 1e-6)
+
+        eval_win = self.dflash_code_eval_window if self.in_code_fence else self.dflash_eval_window
+        ratio = self.switch_to_l1_code_ratio if self.in_code_fence else self.switch_to_l1_ratio
+
+        if self.df_win_steps >= eval_win:
+            df_al = self.df_win_toks / float(self.df_win_steps)
+            df_step_secs = max(self.df_win_secs / float(self.df_win_steps), 1e-6)
+            if self.l1_ema_secs is None:
+                time_ratio = self.default_step_time_ratio
+            else:
+                raw_ratio = df_step_secs / self.l1_ema_secs
+                time_ratio = min(max(raw_ratio, self.ratio_bounds[0]), self.ratio_bounds[1])
+            min_df_al = self.l1_ema_al * time_ratio * ratio
+            self._reset_dflash_window()
+            if df_al < min_df_al:
+                backoff = self.df_windows_passed == 0
+                self._switch_to_l1(backoff_probe=backoff)
+                return True
+            self.df_windows_passed += 1
+            self.reprobe_interval = self.reprobe_min_interval
+
+        return False
+
+    def observe_l1(self, emitted: Sequence[int], step_secs: float) -> bool:
+        """Record one completed `L=1` fallback step; returns `True` if re-engaging `DFlash2`."""
+        saw_think_close = False
+        saw_tool_open = False
+        saw_tool_close = False
+        saw_code_open = False
+
+        for tok in emitted:
+            tid = int(tok)
+            if tid == TOOL_CALL_OPEN_ID:
+                self.in_tool_call = True
+                saw_tool_open = True
+            elif tid == TOOL_CALL_CLOSE_ID:
+                self.in_tool_call = False
+                saw_tool_close = True
+            elif tid == THINK_CLOSE_ID:
+                saw_think_close = True
+            elif (not self.in_tool_call) and (tid in CODE_FENCE_IDS):
+                self.in_code_fence = not self.in_code_fence
+                if self.in_code_fence:
+                    saw_code_open = True
+
+        if not self.enabled:
+            return False
+
+        step_al = min(max(float(len(emitted)), 1.0), 2.0)
+        s = max(float(step_secs), 1e-6)
+        self.l1_ema_al = (1.0 - self.ema_alpha) * self.l1_ema_al + self.ema_alpha * step_al
+        if self.l1_ema_secs is None:
+            self.l1_ema_secs = s
+        else:
+            self.l1_ema_secs = (1.0 - self.ema_alpha) * self.l1_ema_secs + self.ema_alpha * s
+
+        if self.in_tool_call or saw_tool_open or saw_tool_close:
+            self.l1_steps_since_probe = 0
+        else:
+            self.l1_steps_since_probe += 1
+
+        if saw_think_close or saw_code_open:
+            self.reprobe_interval = self.reprobe_min_interval
+
+        if (
+            not self.in_tool_call
+            and not saw_tool_open
+            and not saw_tool_close
+            and (
+                saw_think_close
+                or saw_code_open
+                or self.l1_steps_since_probe >= self.reprobe_interval
+            )
+        ):
+            self.active_dflash = True
+            self._reset_dflash_window()
+            self.df_windows_passed = 0
+            self.l1_steps_since_probe = 0
+            return True
+
+        return False
+
+
+@dataclass
+class DFlashSpecStats:
+    """Telemetry for `speculative_stream_generate_qwen4_dflash`."""
+
+    prompt_tokens: int = 0
+    generation_tokens: int = 0
+    prompt_sec: float = 0.0
+    generation_sec: float = 0.0
+    dflash_cycles: int = 0
+    l1_fallback_steps: int = 0
+    total_drafted: int = 0
+    total_accepted_draft: int = 0
+    draft_ms: float = 0.0
+    verify_ms: float = 0.0
+    rollback_ms: float = 0.0
+    active_memory_gb: float = 0.0
+    peak_memory_gb: float = 0.0
+    accepted_hist: List[int] = field(default_factory=list)
+
+    @property
+    def total_cycles(self) -> int:
+        return self.dflash_cycles + self.l1_fallback_steps
+
+    @property
+    def prompt_tps(self) -> float:
+        return self.prompt_tokens / max(self.prompt_sec, 1e-9)
+
+    @property
+    def generation_tps(self) -> float:
+        toks = (
+            max(self.generation_tokens - 1, 1)
+            if self.generation_tokens > 1
+            else self.generation_tokens
+        )
+        return toks / max(self.generation_sec, 1e-9)
+
+    @property
+    def mean_emitted_per_cycle(self) -> float:
+        if self.total_cycles == 0:
+            return 0.0
+        decode_toks = max(self.generation_tokens - 1, 0)
+        return decode_toks / float(self.total_cycles)
+
+    @property
+    def acceptance_rate_pct(self) -> float:
+        if self.total_drafted == 0:
+            return 0.0
+        return 100.0 * self.total_accepted_draft / float(self.total_drafted)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "generation_tokens": self.generation_tokens,
+            "prompt_tps": round(self.prompt_tps, 2),
+            "generation_tps": round(self.generation_tps, 2),
+            "mean_emitted_per_cycle": round(self.mean_emitted_per_cycle, 3),
+            "acceptance_rate_pct": round(self.acceptance_rate_pct, 2),
+            "draft_ms": round(self.draft_ms, 2),
+            "verify_ms": round(self.verify_ms, 2),
+            "rollback_ms": round(self.rollback_ms, 3),
+            "dflash_cycles": self.dflash_cycles,
+            "l1_fallback_steps": self.l1_fallback_steps,
+            "total_cycles": self.total_cycles,
+            "total_drafted": self.total_drafted,
+            "total_accepted_draft": self.total_accepted_draft,
+            "active_memory_gb": round(self.active_memory_gb, 3),
+            "peak_memory_gb": round(self.peak_memory_gb, 3),
+        }
+
+
+# ==============================================================================
+# 8. Exact Greedy & Stochastic Leviathan Verification Helpers
+# ==============================================================================
+
+
+def verify_greedy_chain(
+    drafts: Sequence[int],
+    target_argmax: Sequence[int],
+) -> Tuple[int, int]:
+    """Compare drafted tokens against `target_argmax` and return `(n_accepted, bonus_or_fix)`."""
+    n_accepted = 0
+    bonus_or_fix = int(target_argmax[0])
+    for i, d_tok in enumerate(drafts):
+        pred = int(target_argmax[i])
+        if pred == int(d_tok):
+            n_accepted += 1
+            bonus_or_fix = int(target_argmax[i + 1])
+        else:
+            bonus_or_fix = pred
+            break
+    return n_accepted, bonus_or_fix
+
+
+def _sparse_dist_from_topk_row(
+    ids: Sequence[int],
+    scaled_vals: Sequence[float],
+    *,
+    top_p: float,
+) -> List[Tuple[int, float]]:
+    """Build exact FP64 normalized nucleus-filtered sparse distribution `[(id, prob), ...]`."""
+    pairs = sorted(
+        ((int(tid), float(val)) for tid, val in zip(ids, scaled_vals) if math.isfinite(float(val))),
+        key=lambda item: (-item[1], item[0]),
+    )
+    if not pairs:
+        return [(0, 1.0)]
+
+    max_v = pairs[0][1]
+    exps = [(tid, math.exp(val - max_v)) for tid, val in pairs]
+    total = sum(w for _, w in exps)
+    if total <= 0.0:
+        return [(pairs[0][0], 1.0)]
+
+    probs = [(tid, w / total) for tid, w in exps]
+    if 0.0 < top_p < 1.0:
+        cum = 0.0
+        keep = len(probs)
+        for i, (_, p) in enumerate(probs):
+            cum += p
+            if cum >= top_p:
+                keep = i + 1
+                break
+        probs = probs[: max(1, keep)]
+        norm = sum(p for _, p in probs)
+        if norm > 0.0:
+            probs = [(tid, p / norm) for tid, p in probs]
+    return probs
+
+
+def _sample_sparse_dist(entries: Sequence[Tuple[int, float]], rng: Any) -> int:
+    u = _draw_uniform(rng)
+    acc = 0.0
+    for tid, p in entries:
+        acc += p
+        if u <= acc:
+            return int(tid)
+    return int(entries[0][0]) if entries else 0
+
+
+def _sample_sparse_residual(
+    target_entries: Sequence[Tuple[int, float]],
+    q_map: Dict[int, float],
+    rng: Any,
+) -> int:
+    residuals: List[Tuple[int, float]] = []
+    total = 0.0
+    for tid, p_t in target_entries:
+        diff = p_t - q_map.get(tid, 0.0)
+        if diff > 0.0:
+            total += diff
+            residuals.append((tid, diff))
+    if total <= 0.0:
+        return _sample_sparse_dist(target_entries, rng)
+    draw = _draw_uniform(rng) * total
+    acc = 0.0
+    for tid, w in residuals:
+        acc += w
+        if draw <= acc:
+            return int(tid)
+    return int(residuals[0][0])
+
+
+def verify_stochastic_chain_sparse(
+    drafts: Sequence[int],
+    candidate_ids: Sequence[Sequence[int]],
+    q_rows: Sequence[Sequence[float]],
+    target_dists: Sequence[Sequence[Tuple[int, float]]],
+    rng: Any,
+) -> Tuple[int, int]:
+    """Exact Leviathan/Chen rejection sampling against sparse filtered target distributions."""
+    n_accepted = 0
+    for s, d_tok in enumerate(drafts):
+        d = int(d_tok)
+        q_map = {int(cid): max(0.0, float(qp)) for cid, qp in zip(candidate_ids[s], q_rows[s])}
+        p_map = {int(tid): float(pt) for tid, pt in target_dists[s]}
+        q_d = q_map.get(d, 0.0)
+        p_d = p_map.get(d, 0.0)
+        if p_d > 0.0 and q_d > 0.0 and _draw_uniform(rng) * q_d <= p_d:
+            n_accepted += 1
+        else:
+            fix = _sample_sparse_residual(target_dists[s], q_map, rng)
+            return n_accepted, fix
+    bonus = _sample_sparse_dist(target_dists[len(drafts)], rng)
+    return n_accepted, bonus
+
+
+def _sample_dense_probs_mx(probs: mx.array, rng: Any) -> int:
+    """Sample a token index from a 1D FP32 probability vector using `rng`."""
+    probs_np = np.asarray(probs, dtype=np.float64)
+    total = float(probs_np.sum())
+    if total <= 0.0:
+        return int(np.argmax(probs_np))
+    u = _draw_uniform(rng) * total
+    cdf = np.cumsum(probs_np)
+    idx = int(np.searchsorted(cdf, u, side="right"))
+    return min(idx, int(probs_np.shape[0]) - 1)
+
+
+def _sample_single_logits_row(
+    logits_1d: mx.array,
+    *,
+    temp: float,
+    top_p: float,
+    top_k: int,
+    rng: Optional[Any],
+    extra_eval: Optional[mx.array] = None,
+) -> int:
+    """Sample one token from a `[V]` logits vector using exact `(temp, top_p, top_k)`."""
+    if temp <= 0.0:
+        tok_arr = mx.argmax(logits_1d, axis=-1)
+        if extra_eval is not None:
+            mx.eval(tok_arr, extra_eval)
+        else:
+            mx.eval(tok_arr)
+        return int(tok_arr.item())
+
+    vocab = int(logits_1d.shape[-1])
+    tk = int(top_k)
+    if 0 < tk < vocab:
+        scaled = logits_1d.astype(mx.float32) / float(temp)
+        scaled = mx.where(mx.isfinite(scaled), scaled, mx.array(-float("inf"), dtype=mx.float32))
+        idx = mx.argpartition(-scaled, kth=tk - 1, axis=-1)[:tk].astype(mx.int32)
+        vals = mx.take_along_axis(scaled, idx, axis=-1)
+        if extra_eval is not None:
+            mx.eval(idx, vals, extra_eval)
+        else:
+            mx.eval(idx, vals)
+        dist = _sparse_dist_from_topk_row(idx.tolist(), vals.tolist(), top_p=float(top_p))
+        return _sample_sparse_dist(dist, rng)
+
+    probs = _compute_filtered_probs(logits_1d, temp=temp, top_p=top_p, top_k=0)
+    if extra_eval is not None:
+        mx.eval(probs, extra_eval)
+    else:
+        mx.eval(probs)
+    return _sample_dense_probs_mx(probs, rng)
+
+
+def _verify_stochastic_logits(
+    verify_logits: mx.array,
+    verify_taps: Optional[mx.array],
+    drafts: Sequence[int],
+    candidate_ids: Sequence[Sequence[int]],
+    q_rows: Sequence[Sequence[float]],
+    *,
+    temp: float,
+    top_p: float,
+    top_k: int,
+    rng: Any,
+) -> Tuple[int, int]:
+    """Run exact Leviathan/Chen stochastic verification over `verify_logits [1, L, V]`."""
+    rows_2d = verify_logits[0]  # [L, V]
+    n_rows = int(rows_2d.shape[0])
+    vocab = int(rows_2d.shape[1])
+    tk = int(top_k)
+
+    if 0 < tk < vocab:
+        scaled = rows_2d.astype(mx.float32) / float(temp)
+        scaled = mx.where(mx.isfinite(scaled), scaled, mx.array(-float("inf"), dtype=mx.float32))
+        tk_idx = mx.argpartition(-scaled, kth=tk - 1, axis=-1)[:, :tk].astype(mx.int32)
+        tk_vals = mx.take_along_axis(scaled, tk_idx, axis=-1)
+        if verify_taps is not None:
+            mx.eval(tk_idx, tk_vals, verify_taps)
+        else:
+            mx.eval(tk_idx, tk_vals)
+        idx_rows = tk_idx.tolist()
+        val_rows = tk_vals.tolist()
+        target_dists = [
+            _sparse_dist_from_topk_row(idx_rows[r], val_rows[r], top_p=float(top_p))
+            for r in range(n_rows)
+        ]
+        return verify_stochastic_chain_sparse(
+            drafts, candidate_ids, q_rows, target_dists, rng
+        )
+
+    # Full-vocab filtered distribution (`top_k <= 0` or `top_k >= vocab`).
+    if verify_taps is not None:
+        mx.eval(rows_2d, verify_taps)
+    else:
+        mx.eval(rows_2d)
+
+    n_accepted = 0
+    for s, d_tok in enumerate(drafts):
+        d = int(d_tok)
+        p_s = _compute_filtered_probs(rows_2d[s], temp=temp, top_p=top_p, top_k=0)
+        q_map = {int(cid): max(0.0, float(qp)) for cid, qp in zip(candidate_ids[s], q_rows[s])}
+        q_d = q_map.get(d, 0.0)
+        p_d = float(p_s[d].item())
+        if p_d > 0.0 and q_d > 0.0 and _draw_uniform(rng) * q_d <= p_d:
+            n_accepted += 1
+        else:
+            q_full = mx.zeros(p_s.shape, dtype=mx.float32)
+            if candidate_ids[s]:
+                q_idx = mx.array([int(c) for c in candidate_ids[s]], dtype=mx.int32)
+                q_vals = mx.array([max(0.0, float(q)) for q in q_rows[s]], dtype=mx.float32)
+                q_full[q_idx] = q_vals
+            residual = mx.maximum(p_s.astype(mx.float32) - q_full, 0.0)
+            res_sum = float(mx.sum(residual).item())
+            if res_sum > 1e-12:
+                res_probs = residual / res_sum
+                mx.eval(res_probs)
+                fix = _sample_dense_probs_mx(res_probs, rng)
+            else:
+                mx.eval(p_s)
+                fix = _sample_dense_probs_mx(p_s, rng)
+            return n_accepted, fix
+
+    p_bonus = _compute_filtered_probs(rows_2d[len(drafts)], temp=temp, top_p=top_p, top_k=0)
+    mx.eval(p_bonus)
+    return n_accepted, _sample_dense_probs_mx(p_bonus, rng)
+
+
+# ==============================================================================
+# 9. Lossless DFlash2 Speculative Streaming Decode Loop
+# ==============================================================================
+
+
+def speculative_stream_generate_qwen4_dflash(
+    model: Any,
+    drafter: CoastlineQwen4DFlashDrafter,
+    prompt_tokens: Sequence[int] | mx.array,
+    *,
+    max_tokens: int = 128,
+    temp: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    eos_token_ids: Optional[Set[int]] = None,
+    prefill_step_size: int = 512,
+    adaptive_l1: bool = True,
+    cache: Optional[Any] = None,
+    ring: Optional[DFlashKvRing] = None,
+    prefix_len: int = 0,
+    cache_state_out: Optional[Dict[str, Any]] = None,
+    stats_out: Optional[DFlashSpecStats] = None,
+) -> Generator[StreamStep, None, None]:
+    """Lossless DFlash2 block-diffusion speculative streaming generator for Coastline Qwen4.
+
+    - `temp <= 0.0`: 100% bit-identical greedy output vs plain single-token decode.
+    - `temp > 0.0`: exact Leviathan/Chen rejection sampling preserving the filtered target
+      `(temp, top_p, top_k)` marginal distribution.
+    - Supports HotSession prefix reuse (`cache`, `ring`, `prefix_len`) and records exact
+      `ingested_gen_tokens` in `cache_state_out` even on mid-block EOS or generator close.
+    """
+    prompt_arr = (
+        prompt_tokens.astype(mx.int32)
+        if isinstance(prompt_tokens, mx.array)
+        else mx.array(list(prompt_tokens), dtype=mx.int32)
+    )
+    if prompt_arr.ndim == 2:
+        prompt_arr = prompt_arr[0]
+    total_prompt = int(prompt_arr.shape[0])
+    if total_prompt == 0:
+        raise ValueError("Prompt must contain at least one token.")
+
+    eff_prefix = max(0, int(prefix_len))
+    if eff_prefix >= total_prompt:
+        raise ValueError(
+            f"prefix_len ({eff_prefix}) must be strictly less than len(prompt_tokens) ({total_prompt})"
+        )
+
+    eos_set = set(eos_token_ids) if eos_token_ids is not None else set()
+    target_cache = cache if cache is not None else model.make_cache()
+    dflash_ring = ring if ring is not None else drafter.make_ring()
+
+    # Align ring cursor if a warm target cache was reused without a matching warm ring.
+    if eff_prefix > dflash_ring.seq_pos:
+        dflash_ring.advance_skipped_prefix(eff_prefix - dflash_ring.seq_pos)
+
+    tap_layers = drafter.config.target_layer_ids
+    num_props = drafter.config.num_proposals
+
+    stats = stats_out if stats_out is not None else DFlashSpecStats()
+    stats.prompt_tokens = total_prompt
+    stats.accepted_hist = [0] * (num_props + 1)
+
+    ingested_gen_tokens: List[int] = []
+    deferred_taps: List[mx.array] = []
+    deferred_tap_tokens: int = 0
+    pending_verify: Optional[Tuple[List[int], Optional[mx.array], int]] = None
+    post_prefill_snap: Optional[Any] = None
+    post_prefill_ring_snap: Optional[Any] = None
+
+    def _flush_deferred_taps() -> None:
+        nonlocal deferred_tap_tokens
+        if not deferred_taps:
+            return
+        cat = deferred_taps[0] if len(deferred_taps) == 1 else mx.concatenate(deferred_taps, axis=1)
+        drafter.append_context_hidden(cat, dflash_ring, lazy=False)
+        deferred_taps.clear()
+        deferred_tap_tokens = 0
+
+    def _record_cache_state() -> None:
+        if cache_state_out is not None:
+            cache_state_out["cache"] = target_cache
+            cache_state_out["ring"] = dflash_ring
+            cache_state_out["prefix_len"] = eff_prefix
+            cache_state_out["prompt_tokens"] = total_prompt
+            cache_state_out["ingested_gen_tokens"] = list(ingested_gen_tokens)
+            cache_state_out["cache_offset"] = int(
+                getattr(target_cache, "offset", total_prompt + len(ingested_gen_tokens))
+            )
+            cache_state_out["ring_seq_pos"] = int(dflash_ring.seq_pos)
+            cache_state_out["ring_ctx_len"] = int(dflash_ring.ctx_len)
+            if post_prefill_snap is not None:
+                cache_state_out["post_prefill_snap"] = post_prefill_snap
+                cache_state_out["post_prefill_ring_snap"] = post_prefill_ring_snap
+
+    if int(max_tokens) <= 0:
+        _record_cache_state()
+        return
+
+    # Seed a fast CPU PRNG from MLX RNG so `mx.random.seed(...)` makes stochastic decode reproducible.
+    rng: Optional[random.Random] = None
+    if temp > 0.0:
+        seed_val = int(mx.random.randint(0, 2_147_483_647, shape=()).item())
+        rng = random.Random(seed_val)
+
+    t_gen_start = 0.0
+    try:
+        # 1. Chunked suffix prefill capturing target taps ONLY for trailing <= max_ctx_tokens.
+        t_prefill_start = time.perf_counter()
+        step_size = max(int(prefill_step_size), 1)
+        tap_start_global = max(eff_prefix, total_prompt - dflash_ring.max_ctx_tokens)
+
+        pos = eff_prefix
+        last_hidden: Optional[mx.array] = None
+        while pos < total_prompt:
+            end = min(pos + step_size, total_prompt)
+            chunk = prompt_arr[pos:end]
+            need_taps = end > tap_start_global
+
+            res = model.forward_hidden(
+                chunk[None, :],
+                cache=target_cache,
+                tap_layers=tap_layers if need_taps else None,
+                tap_mode=drafter.tap_mode,
+                capture_snapshots=False,
+            )
+            h_chunk, chunk_taps = _unpack_forward_hidden(res)
+
+            if need_taps and chunk_taps is not None:
+                skip_in_chunk = max(0, tap_start_global - pos)
+                if skip_in_chunk > 0:
+                    dflash_ring.advance_skipped_prefix(skip_in_chunk)
+                    chunk_taps = chunk_taps[:, skip_in_chunk:, :]
+                drafter.append_context_hidden(chunk_taps, dflash_ring, lazy=False)
+            else:
+                dflash_ring.advance_skipped_prefix(end - pos)
+
+            if end < total_prompt:
+                _materialize_target_cache(target_cache)
+                mx.clear_cache()
+            else:
+                last_hidden = h_chunk[:, -1:, :]
+            pos = end
+
+        assert last_hidden is not None
+        first_logits = model.lm_head(last_hidden)
+        first_tok = _sample_single_logits_row(
+            first_logits[0, 0],
+            temp=temp,
+            top_p=top_p,
+            top_k=top_k,
+            rng=rng,
+        )
+        _materialize_target_cache(target_cache)
+        dflash_ring.materialize()
+        if cache_state_out is not None and hasattr(target_cache, "layer_caches") and hasattr(target_cache, "ple_cache"):
+            from coastline_mlx.qwen4.session import snapshot_qwen4_cache
+
+            post_prefill_snap = snapshot_qwen4_cache(target_cache)
+            post_prefill_ring_snap = dflash_ring.snapshot()
+
+        t_prefill_end = time.perf_counter()
+        stats.prompt_sec = max(t_prefill_end - t_prefill_start, 1e-9)
+        t_gen_start = t_prefill_end
+
+        gen_count = 1
+        stats.generation_tokens = gen_count
+        yield StreamStep(
+            token=first_tok,
+            prompt_tokens=total_prompt,
+            generation_tokens=gen_count,
+            prompt_tps=stats.prompt_tps,
+            generation_tps=0.0,
+            peak_memory_gb=_get_peak_gb(),
+        )
+        if first_tok in eos_set or gen_count >= int(max_tokens):
+            return
+
+        controller = DFlashAdaptiveController(first_token=first_tok, enabled=adaptive_l1)
+        cur_tok = first_tok
+
+        # 2. Main speculative decode loop (`DFlash2 L=8` <-> adaptive `L=1`).
+        while gen_count < int(max_tokens):
+            remaining = int(max_tokens) - gen_count
+
+            if remaining == 1 or not controller.use_dflash:
+                # Single-token L=1 step (final token or adaptive L=1 fallback).
+                t_step0 = time.perf_counter()
+                h_1, taps_1 = _unpack_forward_hidden(
+                    model.forward_hidden(
+                        mx.array([[cur_tok]], dtype=mx.int32),
+                        cache=target_cache,
+                        tap_layers=tap_layers,
+                        tap_mode=drafter.tap_mode,
+                        capture_snapshots=False,
+                    )
+                )
+                lg_1 = model.lm_head(h_1)
+                next_tok = _sample_single_logits_row(
+                    lg_1[0, 0],
+                    temp=temp,
+                    top_p=top_p,
+                    top_k=top_k,
+                    rng=rng,
+                    extra_eval=taps_1,
+                )
+                stats.verify_ms += (time.perf_counter() - t_step0) * 1000.0
+
+                # `cur_tok` is already committed in `target_cache` before yielding `next_tok`.
+                ingested_gen_tokens.append(cur_tok)
+                if taps_1 is not None:
+                    deferred_taps.append(taps_1)
+                    deferred_tap_tokens += 1
+
+                stats.l1_fallback_steps += 1
+                gen_count += 1
+                stats.generation_tokens = gen_count
+                stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+                yield StreamStep(
+                    token=next_tok,
+                    prompt_tokens=total_prompt,
+                    generation_tokens=gen_count,
+                    prompt_tps=stats.prompt_tps,
+                    generation_tps=stats.generation_tps,
+                    peak_memory_gb=_get_peak_gb(),
+                )
+
+                hit_stop = (next_tok in eos_set) or (gen_count >= int(max_tokens))
+                switched = (
+                    (not hit_stop)
+                    and (remaining > 1)
+                    and controller.observe_l1([next_tok], time.perf_counter() - t_step0)
+                )
+                if hit_stop or switched or deferred_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS:
+                    _flush_deferred_taps()
+
+                cur_tok = next_tok
+                if hit_stop:
+                    break
+                if stats.total_cycles % 64 == 0:
+                    mx.clear_cache()
+                continue
+
+            # Ensure any deferred L=1 taps are flushed into `dflash_ring` before drafting.
+            if deferred_taps:
+                _flush_deferred_taps()
+
+            t_step0 = time.perf_counter()
+            path = drafter.propose_block(
+                model,
+                cur_tok,
+                dflash_ring,
+                temp=temp,
+                rng=rng,
+            )
+            stats.draft_ms += (time.perf_counter() - t_step0) * 1000.0
+
+            active_props = min(num_props, remaining - 1)
+            draft_toks = path.tokens[:active_props]
+            verify_toks = [cur_tok, *draft_toks]
+
+            t_v0 = time.perf_counter()
+            verify_ids = mx.array([verify_toks], dtype=mx.int32)
+            h_ver, verify_taps = _unpack_forward_hidden(
+                model.forward_hidden(
+                    verify_ids,
+                    cache=target_cache,
+                    tap_layers=tap_layers,
+                    tap_mode=drafter.tap_mode,
+                    capture_snapshots=True,
+                )
+            )
+            verify_logits = model.lm_head(h_ver)
+
+            if temp <= 0.0:
+                target_preds = mx.argmax(verify_logits[0], axis=-1)
+                if verify_taps is not None:
+                    mx.eval(target_preds, verify_taps)
+                else:
+                    mx.eval(target_preds)
+                pred_list = [int(x) for x in target_preds.tolist()]
+                n_accepted, bonus_or_fix = verify_greedy_chain(draft_toks, pred_list)
+            else:
+                assert rng is not None
+                n_accepted, bonus_or_fix = _verify_stochastic_logits(
+                    verify_logits,
+                    verify_taps,
+                    draft_toks,
+                    path.candidate_ids[:active_props],
+                    path.q_rows[:active_props],
+                    temp=temp,
+                    top_p=top_p,
+                    top_k=top_k,
+                    rng=rng,
+                )
+            stats.verify_ms += (time.perf_counter() - t_v0) * 1000.0
+
+            stats.dflash_cycles += 1
+            stats.total_drafted += active_props
+            stats.total_accepted_draft += n_accepted
+            if n_accepted < len(stats.accepted_hist):
+                stats.accepted_hist[n_accepted] += 1
+
+            # Yield accepted drafts + bonus/fix BEFORE committing rollback so mid-block EOS
+            # or consumer `break` / `gen.close()` commits ONLY `keep = emitted_drafts + 1` tokens!
+            stop = False
+            emitted_drafts = 0
+            step_emitted: List[int] = []
+            pending_verify = (verify_toks, verify_taps, 0)
+
+            for idx_d in range(n_accepted):
+                d_tok = draft_toks[idx_d]
+                gen_count += 1
+                step_emitted.append(d_tok)
+                stats.generation_tokens = gen_count
+                stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+                yield StreamStep(
+                    token=d_tok,
+                    prompt_tokens=total_prompt,
+                    generation_tokens=gen_count,
+                    prompt_tps=stats.prompt_tps,
+                    generation_tps=stats.generation_tps,
+                    peak_memory_gb=_get_peak_gb(),
+                )
+                if d_tok in eos_set or gen_count >= int(max_tokens):
+                    stop = True
+                    break
+                emitted_drafts += 1
+                pending_verify = (verify_toks, verify_taps, emitted_drafts)
+
+            if not stop:
+                gen_count += 1
+                step_emitted.append(bonus_or_fix)
+                stats.generation_tokens = gen_count
+                stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+                yield StreamStep(
+                    token=bonus_or_fix,
+                    prompt_tokens=total_prompt,
+                    generation_tokens=gen_count,
+                    prompt_tps=stats.prompt_tps,
+                    generation_tps=stats.generation_tps,
+                    peak_memory_gb=_get_peak_gb(),
+                )
+                if bonus_or_fix in eos_set or gen_count >= int(max_tokens):
+                    stop = True
+
+            t_rb0 = time.perf_counter()
+            keep = emitted_drafts + 1
+            target_cache.rollback(keep, len(verify_toks))
+            ingested_gen_tokens.extend(verify_toks[:keep])
+            if verify_taps is not None:
+                kept_taps = verify_taps[:, :keep, :]
+                drafter.append_context_hidden(kept_taps, dflash_ring, lazy=(not stop))
+            pending_verify = None
+            stats.rollback_ms += (time.perf_counter() - t_rb0) * 1000.0
+
+            switched = (not stop) and controller.observe_dflash(
+                step_emitted, time.perf_counter() - t_step0
+            )
+            if switched:
+                dflash_ring.materialize()
+
+            cur_tok = bonus_or_fix
+            if stop:
+                break
+            if stats.dflash_cycles % 32 == 0:
+                mx.clear_cache()
+
+    finally:
+        if pending_verify is not None:
+            t_rb0 = time.perf_counter()
+            v_toks, v_taps, e_drafts = pending_verify
+            keep = e_drafts + 1
+            target_cache.rollback(keep, len(v_toks))
+            ingested_gen_tokens.extend(v_toks[:keep])
+            if v_taps is not None:
+                drafter.append_context_hidden(v_taps[:, :keep, :], dflash_ring, lazy=False)
+            pending_verify = None
+            stats.rollback_ms += (time.perf_counter() - t_rb0) * 1000.0
+
+        _flush_deferred_taps()
+        dflash_ring.materialize()
+
+        if t_gen_start > 0.0:
+            stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+        stats.peak_memory_gb = _get_peak_gb()
+        stats.active_memory_gb = _get_active_gb()
+        _record_cache_state()
+
+
+__all__ = [
+    "DFLASH_DEFAULT_REPO_ID",
+    "TOOL_CALL_OPEN_ID",
+    "TOOL_CALL_CLOSE_ID",
+    "THINK_CLOSE_ID",
+    "CODE_FENCE_IDS",
+    "MAX_DEFERRED_DFLASH_TOKENS",
+    "DFlashConfig",
+    "DFlashRingSnapshot",
+    "DFlashKvRing",
+    "DFlashGroupedConv",
+    "DFlashDecoderLayer",
+    "SelectedDraftPath",
+    "walk_lattice",
+    "CandidateSelector",
+    "CoastlineQwen4DFlashDrafter",
+    "load_qwen4_dflash",
+    "DFlashAdaptiveController",
+    "DFlashSpecStats",
+    "verify_greedy_chain",
+    "verify_stochastic_chain_sparse",
+    "speculative_stream_generate_qwen4_dflash",
+]

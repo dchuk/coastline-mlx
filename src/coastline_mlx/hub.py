@@ -19,9 +19,11 @@ from coastline_mlx.model import (
     load_coastline_27b_mlx,
 )
 from coastline_mlx.mtp import CoastlineMTPDrafter, load_coastline_mtp
-from coastline_mlx.qwen4.model import (
+from coastline_mlx.qwen4 import (
+    CoastlineQwen4DFlashDrafter,
     CoastlineQwen4Model,
     load_coastline_qwen4,
+    load_qwen4_dflash,
     resolve_qwen4_weight_paths,
 )
 
@@ -141,27 +143,30 @@ def load_model_and_tokenizer(
     use_mtp: bool = True,
     speculative: str = "auto",
     mtp_model: Optional[str | Path] = None,
+    dflash_dir: Optional[str | Path] = None,
+    dflash_q8: bool = True,
     repack_mode: str = "soa",
     use_dual_gemv: bool = True,
     engram_mode: str = "auto",
+    kv_quant: str = "bf16",
     use_megakernel: bool = True,
     verbose: bool = True,
 ) -> Tuple[
     Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model],
-    Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter]],
+    Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter, CoastlineQwen4DFlashDrafter]],
     Any,
     Set[int],
     Dict[str, Any],
     Path,
 ]:
-    """Auto-detect architecture and load model, optional speculator/MTP drafter, and tokenizer."""
+    """Auto-detect architecture and load model, optional speculator/MTP/DFlash2 drafter, and tokenizer."""
     from transformers import AutoTokenizer
 
     model_dir = resolve_model_dir(model_path_or_id)
     arch = detect_model_arch(model_dir)
     spec_mode = "off" if (not use_mtp or str(speculative).lower() == "off") else str(speculative).lower()
 
-    drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter]] = None
+    drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter, CoastlineQwen4DFlashDrafter]] = None
     if arch == "inkling2_loop":
         model, manifest = load_coastline_inkling2(
             model_dir,
@@ -182,9 +187,12 @@ def load_model_and_tokenizer(
             model_dir,
             safetensors_path=safetensors_path,
             engram_mode=engram_mode,
+            kv_quant=kv_quant,
             use_megakernel=use_megakernel,
             verbose=verbose,
         )
+        if spec_mode != "off" and dflash_dir is not None:
+            drafter = load_qwen4_dflash(dflash_dir, quantize_q8=dflash_q8, verbose=verbose)
     else:
         weights_path = resolve_weights_path(model_dir, safetensors_path)
         model, manifest = load_coastline_27b_mlx(
@@ -207,9 +215,12 @@ def load(
     model_path_or_id: str | Path,
     *,
     engram_mode: str = "auto",
+    kv_quant: str = "bf16",
     use_mtp: bool = True,
     speculative: str = "auto",
     mtp_model: Optional[str | Path] = None,
+    dflash_dir: Optional[str | Path] = None,
+    dflash_q8: bool = True,
     verbose: bool = True,
 ) -> Tuple[Union[CoastlineQwen38Model, CoastlineQwen4Model, CoastlineInkling2Model], Any]:
     """Convenience API: `model, tokenizer = coastline_mlx.load(repo_or_path)`."""
@@ -218,7 +229,10 @@ def load(
         use_mtp=use_mtp,
         speculative=speculative,
         mtp_model=mtp_model,
+        dflash_dir=dflash_dir,
+        dflash_q8=dflash_q8,
         engram_mode=engram_mode,
+        kv_quant=kv_quant,
         verbose=verbose,
     )
     return model, tokenizer

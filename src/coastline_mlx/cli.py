@@ -26,6 +26,11 @@ from coastline_mlx.mtp import (
     speculative_stream_generate,
     stream_generate_tokens,
 )
+from coastline_mlx.qwen4 import (
+    CoastlineQwen4DFlashDrafter,
+    DFlashSpecStats,
+    speculative_stream_generate_qwen4_dflash,
+)
 from coastline_mlx.server import (
     CoastlineEngine,
     _decode_inkling2_display,
@@ -60,6 +65,26 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
         default="auto",
         choices=["auto", "metal_nocopy", "cpu_mmap", "ssd_stream"],
         help="Qwen4 Layer-2 Engram backing: auto (>=36G metal_nocopy, 20-35G cpu_mmap, <=18G ssd_stream)",
+    )
+    p.add_argument(
+        "--kv-quant",
+        type=str,
+        default="bf16",
+        choices=["bf16", "tq4"],
+        help="Qwen4 QSA KV cache quantization: bf16 (default) or tq4 (Block-H64 4-bit TurboQuant)",
+    )
+    p.add_argument(
+        "--dflash-dir",
+        type=str,
+        default=None,
+        help="Optional DFlash2 companion draft checkpoint dir/repo for Qwen4 (e.g. RadixArk/Qwen4-35B-A3B-Dflash2)",
+    )
+    p.add_argument(
+        "--no-dflash-q8",
+        dest="dflash_q8",
+        action="store_false",
+        default=True,
+        help="Keep DFlash2 draft linear projections in BF16 instead of on-the-fly affine Q8 quantization",
     )
     p.add_argument(
         "--speculative",
@@ -152,6 +177,20 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=512,
         help="Default max_tokens when omitted by a client (default: 512)",
+    )
+    p_serve.add_argument(
+        "--no-warmup",
+        dest="warmup",
+        action="store_false",
+        default=True,
+        help="Skip boot Metal shader pre-warming on Qwen4",
+    )
+    p_serve.add_argument(
+        "--session-cache",
+        dest="session_cache",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable multi-turn HotSession prefix KV/GDN/PLE caching on Qwen4 (default: enabled)",
     )
 
     # 2. chat
@@ -287,6 +326,20 @@ def _stream_single_turn(
                 top_k=args.top_k,
                 eos_token_ids=eos_ids,
             )
+    elif isinstance(drafter, CoastlineQwen4DFlashDrafter):
+        spec_stats = DFlashSpecStats()
+        gen_iter = speculative_stream_generate_qwen4_dflash(
+            model,
+            drafter,
+            prompt_ids,
+            max_tokens=args.max_tokens,
+            temp=args.temp,
+            top_p=args.top_p,
+            top_k=args.top_k,
+            eos_token_ids=eos_ids,
+            adaptive_l1=(str(args.speculative).lower() == "auto"),
+            stats_out=spec_stats,
+        )
     elif drafter is not None:
         spec_stats = SpeculativeStats()
         gen_iter = speculative_stream_generate(
@@ -352,7 +405,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         use_mtp=args.use_mtp,
         speculative=args.speculative,
         mtp_model=args.mtp_model,
+        dflash_dir=args.dflash_dir,
+        dflash_q8=args.dflash_q8,
         engram_mode=args.engram_mode,
+        kv_quant=args.kv_quant,
         verbose=True,
     )
     served_name = args.served_model_name or str(args.model)
@@ -370,10 +426,20 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         mtp_k_min=args.mtp_k_min,
         mtp_k_max=args.mtp_k_max,
         default_max_tokens=args.default_max_tokens,
+        session_cache=args.session_cache,
     )
+    if args.warmup and engine.is_qwen4:
+        w = engine.warmup()
+        print(
+            f"[Coastline Server] Boot Metal shader warmup complete in {w['total_ms']:.0f} ms "
+            f"(pp={w['prefill_ms']:.0f}ms, dec={w['decode_ms']:.0f}ms, dflash={w['dflash_ms']:.0f}ms)"
+        )
     print(
         f"[Coastline Server] Serving {served_name} on http://{args.host}:{args.port}/v1 "
-        f"(speculative={'on' if drafter is not None else 'off'}, active RAM={_get_active_gb():.2f} GB)"
+        f"(speculative={'dflash' if engine.is_dflash else ('on' if drafter is not None else 'off')}, "
+        f"kv={getattr(model, 'kv_quant', 'bf16')}, "
+        f"session_cache={'on' if engine._session_pool is not None else 'off'}, "
+        f"active RAM={_get_active_gb():.2f} GB)"
     )
     run_server(engine, host=args.host, port=args.port)
     return 0
@@ -386,7 +452,10 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         use_mtp=args.use_mtp,
         speculative=args.speculative,
         mtp_model=args.mtp_model,
+        dflash_dir=args.dflash_dir,
+        dflash_q8=args.dflash_q8,
         engram_mode=args.engram_mode,
+        kv_quant=args.kv_quant,
         verbose=True,
     )
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
@@ -501,11 +570,15 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         use_mtp=args.use_mtp,
         speculative=args.speculative,
         mtp_model=args.mtp_model,
+        dflash_dir=args.dflash_dir,
+        dflash_q8=args.dflash_q8,
         engram_mode=args.engram_mode,
+        kv_quant=args.kv_quant,
         verbose=True,
     )
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
-    k_ink = min(max(int(args.mtp_steps), 1), 7)
+    is_dflash = isinstance(drafter, CoastlineQwen4DFlashDrafter)
+    k_ink = min(max(int(args.mtp_steps), 1), 6)
 
     # Warmup compile all Metal pipelines
     print("[Bench] Warming up Apple Silicon Metal pipelines...")
@@ -527,7 +600,17 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     else:
         for _ in stream_generate_tokens(model, warm_ids, max_tokens=4, temp=0.0):
             pass
-        if drafter is not None:
+        if is_dflash:
+            for _ in speculative_stream_generate_qwen4_dflash(
+                model,
+                drafter,
+                warm_ids,
+                max_tokens=10,
+                temp=0.0,
+                adaptive_l1=(str(args.speculative).lower() == "auto"),
+            ):
+                pass
+        elif drafter is not None:
             for _ in speculative_stream_generate(
                 model,
                 drafter,
@@ -622,6 +705,30 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 "peak_memory_gb": round(_get_peak_gb(), 3),
             }
             tps_vals.append(tps)
+        elif is_dflash and isinstance(drafter, CoastlineQwen4DFlashDrafter):
+            dstats = DFlashSpecStats()
+            for st in speculative_stream_generate_qwen4_dflash(
+                model,
+                drafter,
+                pids,
+                max_tokens=tg_len,
+                temp=0.0,
+                eos_token_ids=eos_ids,
+                adaptive_l1=(str(args.speculative).lower() == "auto"),
+                stats_out=dstats,
+            ):
+                if st.token in eos_ids:
+                    break
+            mx.synchronize()
+            d = dstats.to_dict()
+            domain_results[dom] = {
+                "generation_tps": d["generation_tps"],
+                "mean_emitted_per_cycle": d["mean_emitted_per_cycle"],
+                "acceptance_rate_pct": d["acceptance_rate_pct"],
+                "active_memory_gb": d["active_memory_gb"],
+                "peak_memory_gb": d["peak_memory_gb"],
+            }
+            tps_vals.append(d["generation_tps"])
         elif drafter is not None:
             stats = SpeculativeStats()
             for st in speculative_stream_generate(
@@ -693,9 +800,13 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
     print("=" * 72)
     mode_desc = (
-        f"MTP(K={args.mtp_steps}, S={args.mtp_shortlist}, {args.mtp_dynamic})"
-        if drafter is not None
-        else "Standalone (no MTP)"
+        f"DFlash2(L={drafter.config.block_size}, kv={getattr(model, 'kv_quant', 'bf16')})"
+        if is_dflash and isinstance(drafter, CoastlineQwen4DFlashDrafter)
+        else (
+            f"MTP(K={args.mtp_steps}, S={args.mtp_shortlist}, {args.mtp_dynamic})"
+            if drafter is not None
+            else f"Standalone (no MTP, kv={getattr(model, 'kv_quant', 'bf16')})"
+        )
     )
     print(f"Coastline MLX Benchmark — {mode_desc}")
     print(f"  Prompt Processing (pp{pp_len}): {summary['pp_tps']:8.2f} tok/s  ({pp_sec:.3f}s)")

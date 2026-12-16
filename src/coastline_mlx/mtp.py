@@ -1366,9 +1366,10 @@ def _eval_prefill_cache(cache: Any) -> None:
             if pending:
                 to_eval.extend(pending)
     if hasattr(cache, "ple_cache"):
-        cs = cache.ple_cache.get("conv_state")
-        if cs is not None:
-            to_eval.append(cs)
+        for key in ("conv_state", "ngram_ctx_mx"):
+            arr = cache.ple_cache.get(key)
+            if arr is not None:
+                to_eval.append(arr)
     mx.eval(to_eval)
 
 
@@ -1384,6 +1385,9 @@ def stream_generate_tokens(
     prefill_step_size: int = 512,
     tail_absorb: Optional[int] = None,
     variant: str = "auto",
+    cache: Optional[Any] = None,
+    prefix_len: int = 0,
+    cache_state_out: Optional[Dict[str, Any]] = None,
 ) -> Generator[StreamStep, None, None]:
     """Double-buffered streaming token generator using `mx.async_eval` pipelining."""
     prompt_arr = (
@@ -1397,8 +1401,25 @@ def stream_generate_tokens(
     if total_prompt == 0:
         raise ValueError("Prompt must contain at least one token.")
 
-    cache = model.make_cache()
+    if cache is None:
+        cache = model.make_cache()
+        prefix_len = 0
+    else:
+        prefix_len = int(prefix_len)
+        if prefix_len < 0 or prefix_len >= total_prompt:
+            raise ValueError(
+                f"Invalid prefix_len={prefix_len} for total_prompt={total_prompt}; "
+                "must satisfy 0 <= prefix_len < total_prompt."
+            )
+        if hasattr(cache, "offset") and int(cache.offset) != prefix_len:
+            raise ValueError(
+                f"Warm cache offset ({int(cache.offset)}) does not match prefix_len ({prefix_len})."
+            )
+
+    suffix_arr = prompt_arr[prefix_len:]
+    suffix_len = int(suffix_arr.shape[0])
     eos_set = eos_token_ids or set()
+    ingested_gen_tokens: List[int] = []
 
     def _decode_step(tok_1d: mx.array) -> mx.array:
         logits = model(tok_1d[None, :], cache=cache, last_only=True, variant=variant)
@@ -1406,17 +1427,17 @@ def stream_generate_tokens(
 
     t_prefill_start = time.perf_counter()
     if getattr(model, "_supports_tail_absorb_last_only", False):
-        chunks = plan_prefill_chunks(total_prompt, prefill_step_size=prefill_step_size, tail_absorb=tail_absorb)
+        chunks = plan_prefill_chunks(suffix_len, prefill_step_size=prefill_step_size, tail_absorb=tail_absorb)
         for c_start, c_end in chunks[:-1]:
-            chunk = prompt_arr[c_start:c_end]
+            chunk = suffix_arr[c_start:c_end]
             model.forward_hidden(chunk[None, :], cache=cache, variant=variant)
             _eval_prefill_cache(cache)
             mx.clear_cache()
         last_start, last_end = chunks[-1]
-        y = _decode_step(prompt_arr[last_start:last_end])
+        y = _decode_step(suffix_arr[last_start:last_end])
     else:
-        # Preserve original Qwen3.8 schedule: prefill prompt[:-1] in step_size chunks, then decode prompt[-1].
-        prompt_prefix = prompt_arr[:-1]
+        # Preserve original Qwen3.8 schedule: prefill suffix[:-1] in step_size chunks, then decode suffix[-1].
+        prompt_prefix = suffix_arr[:-1]
         pos = 0
         while pos < int(prompt_prefix.shape[0]):
             chunk = prompt_prefix[pos : pos + prefill_step_size]
@@ -1424,50 +1445,86 @@ def stream_generate_tokens(
             mx.eval([c.state for c in cache])
             mx.clear_cache()
             pos += prefill_step_size
-        y = _decode_step(prompt_arr[-1:])
-    mx.async_eval(y)
+        y = _decode_step(suffix_arr[-1:])
+    post_prefill_snap: Optional[Any] = None
+    if cache_state_out is not None and hasattr(cache, "layer_caches") and hasattr(cache, "ple_cache"):
+        from coastline_mlx.qwen4.session import snapshot_qwen4_cache
 
-    t_gen_start = 0.0
-    prompt_tps = 0.0
+        mx.eval(y)
+        post_prefill_snap = snapshot_qwen4_cache(cache)
+        t_prefill_end = time.perf_counter()
+        prefill_sec = max(t_prefill_end - t_prefill_start, 1e-9)
+        prompt_tps = suffix_len / prefill_sec
+        t_gen_start = t_prefill_end
+    else:
+        mx.async_eval(y)
+        t_gen_start = 0.0
+        prompt_tps = 0.0
+
     gen_count = 0
+    next_y: Optional[mx.array] = None
+    in_flight_tok: Optional[int] = None
 
-    for n in range(int(max_tokens)):
-        next_y: Optional[mx.array] = None
-        if n + 1 < int(max_tokens):
-            next_y = _decode_step(y)
-            mx.async_eval(next_y)
+    try:
+        for n in range(int(max_tokens)):
+            next_y = None
+            in_flight_tok = None
+            if n + 1 < int(max_tokens):
+                next_y = _decode_step(y)
+                mx.async_eval(next_y)
 
-        if n == 0:
-            mx.eval(y)
-            t_prefill_end = time.perf_counter()
-            prefill_sec = max(t_prefill_end - t_prefill_start, 1e-9)
-            prompt_tps = total_prompt / prefill_sec
-            t_gen_start = t_prefill_end
+            if n == 0 and t_gen_start == 0.0:
+                mx.eval(y)
+                t_prefill_end = time.perf_counter()
+                prefill_sec = max(t_prefill_end - t_prefill_start, 1e-9)
+                prompt_tps = suffix_len / prefill_sec
+                t_gen_start = t_prefill_end
 
-        tok_id = int(y.item())
-        gen_count = n + 1
-        gen_sec = max(time.perf_counter() - t_gen_start, 1e-9)
-        gen_tps = (gen_count - 1) / gen_sec if gen_count > 1 else 0.0
-
-        yield StreamStep(
-            token=tok_id,
-            prompt_tokens=total_prompt,
-            generation_tokens=gen_count,
-            prompt_tps=prompt_tps,
-            generation_tps=gen_tps,
-            peak_memory_gb=_get_peak_gb(),
-        )
-
-        if tok_id in eos_set:
+            tok_id = int(y.item())
             if next_y is not None:
-                mx.eval(next_y)
-            break
+                in_flight_tok = tok_id
+            gen_count = n + 1
+            gen_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+            gen_tps = (gen_count - 1) / gen_sec if gen_count > 1 else 0.0
 
-        if (n + 1) % 256 == 0:
-            mx.clear_cache()
+            yield StreamStep(
+                token=tok_id,
+                prompt_tokens=total_prompt,
+                generation_tokens=gen_count,
+                prompt_tps=prompt_tps,
+                generation_tps=gen_tps,
+                peak_memory_gb=_get_peak_gb(),
+            )
 
+            if in_flight_tok is not None:
+                ingested_gen_tokens.append(in_flight_tok)
+                in_flight_tok = None
+
+            if tok_id in eos_set:
+                if next_y is not None:
+                    mx.eval(next_y)
+                    next_y = None
+                break
+
+            if (n + 1) % 256 == 0:
+                mx.clear_cache()
+
+            if next_y is not None:
+                y = next_y
+                next_y = None
+    finally:
         if next_y is not None:
-            y = next_y
+            mx.eval(next_y)
+            if in_flight_tok is not None:
+                ingested_gen_tokens.append(in_flight_tok)
+        if cache_state_out is not None:
+            cache_state_out["cache"] = cache
+            cache_state_out["prefix_len"] = prefix_len
+            cache_state_out["prompt_tokens"] = total_prompt
+            cache_state_out["ingested_gen_tokens"] = list(ingested_gen_tokens)
+            cache_state_out["cache_offset"] = int(cache.offset) if hasattr(cache, "offset") else None
+            if post_prefill_snap is not None:
+                cache_state_out["post_prefill_snap"] = post_prefill_snap
 
 
 __all__ = [

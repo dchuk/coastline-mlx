@@ -31,6 +31,14 @@ from coastline_mlx.mtp import (
     speculative_stream_generate,
     stream_generate_tokens,
 )
+from coastline_mlx.qwen4 import (
+    CoastlineQwen4DFlashDrafter,
+    CoastlineQwen4Model,
+    DFlashSpecStats,
+    HotSessionPool,
+    speculative_stream_generate_qwen4_dflash,
+    warmup_qwen4_engine,
+)
 
 
 def _normalize_reasoning_effort(
@@ -169,7 +177,7 @@ class CoastlineEngine:
         eos_token_ids: Set[int],
         *,
         model_id: str,
-        drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter]] = None,
+        drafter: Optional[Union[CoastlineMTPDrafter, CoastlineInkling2Drafter, CoastlineQwen4DFlashDrafter]] = None,
         speculative_mode: str = "auto",
         mtp_steps: int = 5,
         mtp_shortlist: int = 32768,
@@ -178,11 +186,15 @@ class CoastlineEngine:
         mtp_k_min: int = 3,
         mtp_k_max: int = 5,
         default_max_tokens: int = 512,
+        session_cache: bool = True,
+        session_max_slots: int = 2,
     ) -> None:
         self.model = model
         self.drafter = drafter
         self.speculative_mode = str(speculative_mode).lower()
         self.is_inkling2 = isinstance(model, CoastlineInkling2Model)
+        self.is_qwen4 = isinstance(model, CoastlineQwen4Model)
+        self.is_dflash = isinstance(drafter, CoastlineQwen4DFlashDrafter)
         self.tokenizer = tokenizer
         self.eos_token_ids = set(eos_token_ids)
         self.model_id = str(model_id)
@@ -204,6 +216,26 @@ class CoastlineEngine:
 
         self._gpu_lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coastline-metal")
+        self._session_pool: Optional[HotSessionPool] = (
+            HotSessionPool(max_slots=max(1, int(session_max_slots)), max_checkpoints=3)
+            if (session_cache and self.is_qwen4)
+            else None
+        )
+
+    def warmup(self, *, prefill_len: int = 512, decode_steps: int = 2) -> Dict[str, float]:
+        """Pre-warm Metal shaders on the owning worker thread before accepting requests."""
+        if not self.is_qwen4:
+            return {"total_ms": 0.0}
+
+        def _run_warmup() -> Dict[str, float]:
+            return warmup_qwen4_engine(
+                self.model,
+                drafter=self.drafter if self.is_dflash else None,
+                prefill_len=prefill_len,
+                decode_steps=decode_steps,
+            )
+
+        return self._executor.submit(_run_warmup).result()
 
     def format_chat_prompt(
         self,
@@ -259,10 +291,25 @@ class CoastlineEngine:
             mx.random.seed(int(seed))
 
         prompt_len = len(prompt_ids)
+        acquired = None
+        state_out: Optional[Dict[str, Any]] = None
+        if self._session_pool is not None and self.is_qwen4:
+            make_ring = (
+                (lambda: self.drafter.make_ring())
+                if isinstance(self.drafter, CoastlineQwen4DFlashDrafter)
+                else None
+            )
+            acquired = self._session_pool.acquire(
+                prompt_ids,
+                make_cache_fn=self.model.make_cache,
+                make_ring_fn=make_ring,
+            )
+            state_out = {}
+
         if self.is_inkling2:
             if isinstance(self.drafter, CoastlineInkling2Drafter):
                 istats = Inkling2SpecStats()
-                k_d = min(max(int(self.mtp_steps), 1), 7)
+                k_d = min(max(int(self.mtp_steps), 1), 6)
                 step_iter: Any = speculative_stream_generate_inkling2(
                     self.model,
                     self.drafter,
@@ -286,6 +333,24 @@ class CoastlineEngine:
                     top_k=top_k,
                     eos_token_ids=self.eos_token_ids,
                 )
+        elif isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
+            dstats = DFlashSpecStats()
+            step_iter = speculative_stream_generate_qwen4_dflash(
+                self.model,
+                self.drafter,
+                prompt_ids,
+                max_tokens=max_tokens,
+                temp=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                eos_token_ids=self.eos_token_ids,
+                adaptive_l1=(self.speculative_mode == "auto"),
+                cache=acquired.cache if acquired is not None else None,
+                ring=acquired.ring if acquired is not None else None,
+                prefix_len=acquired.prefix_len if acquired is not None else 0,
+                cache_state_out=state_out,
+                stats_out=dstats,
+            )
         elif self.drafter is not None:
             stats = SpeculativeStats()
             step_iter = speculative_stream_generate(
@@ -314,6 +379,9 @@ class CoastlineEngine:
                 top_p=top_p,
                 top_k=top_k,
                 eos_token_ids=self.eos_token_ids,
+                cache=acquired.cache if acquired is not None else None,
+                prefix_len=acquired.prefix_len if acquired is not None else 0,
+                cache_state_out=state_out,
             )
 
         generated_ids: List[int] = []
@@ -321,81 +389,103 @@ class CoastlineEngine:
         hold_back = (max(len(s) for s in stop_strings) - 1) if stop_strings else 0
         finish_reason: Optional[str] = None
         last_tps = 0.0
+        had_error = False
 
-        for step in step_iter:
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            last_tps = float(step.generation_tps)
-            if step.token in self.eos_token_ids:
-                finish_reason = "stop"
-                break
-
-            generated_ids.append(int(step.token))
-            decoded = (
-                _decode_inkling2_display(self.tokenizer, generated_ids)
-                if self.is_inkling2
-                else self.tokenizer.decode(generated_ids, skip_special_tokens=True)
-            )
-
-            # Check stop strings across any unemitted tail
-            if stop_strings:
-                tail = decoded[emitted_len:]
-                hit_pos: Optional[int] = None
-                for s in stop_strings:
-                    idx = tail.find(s)
-                    if idx != -1 and (hit_pos is None or idx < hit_pos):
-                        hit_pos = idx
-                if hit_pos is not None:
-                    delta_txt = tail[:hit_pos]
-                    emitted_len = len(decoded)
+        try:
+            for step in step_iter:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                last_tps = float(step.generation_tps)
+                if step.token in self.eos_token_ids:
                     finish_reason = "stop"
-                    yield GenerationDelta(
-                        text=delta_txt,
-                        finish_reason="stop",
-                        prompt_tokens=prompt_len,
-                        completion_tokens=len(generated_ids),
-                        generation_tps=last_tps,
-                    )
-                    return
+                    break
 
-            # Emit safe prefix (avoid splitting incomplete UTF-8 or potential stop string prefix)
-            safe_end = len(decoded) - hold_back
-            if safe_end > emitted_len:
-                candidate = decoded[emitted_len:safe_end]
-                if candidate.endswith("\ufffd"):
-                    candidate = candidate.rstrip("\ufffd")
-                if candidate:
-                    emitted_len += len(candidate)
-                    yield GenerationDelta(
-                        text=candidate,
-                        finish_reason=None,
-                        prompt_tokens=prompt_len,
-                        completion_tokens=len(generated_ids),
-                        generation_tps=last_tps,
-                    )
+                generated_ids.append(int(step.token))
+                decoded = (
+                    _decode_inkling2_display(self.tokenizer, generated_ids)
+                    if self.is_inkling2
+                    else self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+                )
 
-        # Flush any buffered tail characters at completion
-        if generated_ids:
-            decoded_final = (
-                _decode_inkling2_display(self.tokenizer, generated_ids)
-                if self.is_inkling2
-                else self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+                # Check stop strings across any unemitted tail
+                if stop_strings:
+                    tail = decoded[emitted_len:]
+                    hit_pos: Optional[int] = None
+                    for s in stop_strings:
+                        idx = tail.find(s)
+                        if idx != -1 and (hit_pos is None or idx < hit_pos):
+                            hit_pos = idx
+                    if hit_pos is not None:
+                        delta_txt = tail[:hit_pos]
+                        emitted_len = len(decoded)
+                        finish_reason = "stop"
+                        yield GenerationDelta(
+                            text=delta_txt,
+                            finish_reason="stop",
+                            prompt_tokens=prompt_len,
+                            completion_tokens=len(generated_ids),
+                            generation_tps=last_tps,
+                        )
+                        return
+
+                # Emit safe prefix (avoid splitting incomplete UTF-8 or potential stop string prefix)
+                safe_end = len(decoded) - hold_back
+                if safe_end > emitted_len:
+                    candidate = decoded[emitted_len:safe_end]
+                    if candidate.endswith("\ufffd"):
+                        candidate = candidate.rstrip("\ufffd")
+                    if candidate:
+                        emitted_len += len(candidate)
+                        yield GenerationDelta(
+                            text=candidate,
+                            finish_reason=None,
+                            prompt_tokens=prompt_len,
+                            completion_tokens=len(generated_ids),
+                            generation_tps=last_tps,
+                        )
+
+            # Flush any buffered tail characters at completion
+            if generated_ids:
+                decoded_final = (
+                    _decode_inkling2_display(self.tokenizer, generated_ids)
+                    if self.is_inkling2
+                    else self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+                )
+                tail = decoded_final[emitted_len:]
+            else:
+                tail = ""
+
+            if finish_reason is None:
+                finish_reason = "length" if len(generated_ids) >= max_tokens else "stop"
+
+            yield GenerationDelta(
+                text=tail,
+                finish_reason=finish_reason,
+                prompt_tokens=prompt_len,
+                completion_tokens=len(generated_ids),
+                generation_tps=last_tps,
             )
-            tail = decoded_final[emitted_len:]
-        else:
-            tail = ""
-
-        if finish_reason is None:
-            finish_reason = "length" if len(generated_ids) >= max_tokens else "stop"
-
-        mx.clear_cache()
-        yield GenerationDelta(
-            text=tail,
-            finish_reason=finish_reason,
-            prompt_tokens=prompt_len,
-            completion_tokens=len(generated_ids),
-            generation_tps=last_tps,
-        )
+        except Exception:
+            had_error = True
+            raise
+        finally:
+            if hasattr(step_iter, "close"):
+                try:
+                    step_iter.close()
+                except Exception:
+                    pass
+            if self._session_pool is not None and acquired is not None:
+                was_cancelled = bool(had_error or (cancel_event is not None and cancel_event.is_set()))
+                ingested_gen = (state_out or {}).get("ingested_gen_tokens", ())
+                full_ingested = list(prompt_ids) + [int(t) for t in ingested_gen]
+                self._session_pool.commit(
+                    acquired,
+                    full_ingested,
+                    cancelled=was_cancelled,
+                    post_prefill_snap=(state_out or {}).get("post_prefill_snap"),
+                    post_prefill_ring_snap=(state_out or {}).get("post_prefill_ring_snap"),
+                )
+            mx.clear_cache()
 
     async def generate_complete(
         self,
@@ -508,13 +598,18 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
 
     @app.get("/health")
     async def health() -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "status": "ok",
             "model": engine.model_id,
             "mtp_enabled": engine.drafter is not None,
+            "dflash_enabled": engine.is_dflash,
+            "kv_quant": getattr(engine.model, "kv_quant", "bf16"),
             "active_memory_gb": round(_get_active_memory_gb(), 3),
             "peak_memory_gb": round(_get_peak_memory_gb(), 3),
         }
+        if engine._session_pool is not None:
+            payload["session_cache"] = engine._session_pool.stats()
+        return payload
 
     @app.get("/v1/models")
     async def list_models() -> Dict[str, Any]:
@@ -672,7 +767,11 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "X-Coastline-Mode": "mtp" if engine.drafter is not None else "plain",
+                "X-Coastline-Mode": (
+                    "dflash"
+                    if engine.is_dflash
+                    else ("mtp" if engine.drafter is not None else "plain")
+                ),
             },
         )
 
@@ -777,7 +876,11 @@ def create_app(engine: CoastlineEngine) -> FastAPI:
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "X-Coastline-Mode": "mtp" if engine.drafter is not None else "plain",
+                "X-Coastline-Mode": (
+                    "dflash"
+                    if engine.is_dflash
+                    else ("mtp" if engine.drafter is not None else "plain")
+                ),
             },
         )
 

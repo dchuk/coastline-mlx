@@ -19,7 +19,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -63,6 +63,7 @@ from coastline_mlx.qwen4.gemv import (
     cquant_moe_prefill_sgmm8_gate_up_soa,
     cquant_moe_prefill_small_reg_down_soa,
     cquant_moe_prefill_small_reg_gate_up_soa,
+    cquant_moe_small_b_gpu_soa,
 )
 from coastline_mlx.qwen4.basis import (
     PowerOf2BasisMLX,
@@ -84,6 +85,7 @@ from coastline_mlx.qwen4.megakernel import (
     moe_9slot_split_v2,
     resolve_moe_kernel_mode,
 )
+from coastline_mlx.qwen4.tq4 import TQ4KVCache
 from coastline_mlx.qwen4.decode import (
     embed_lookup_cquant_200_mlx,
     q4_0_engram_gather_mlx,
@@ -886,7 +888,13 @@ class Qwen4PLELayer(nn.Module):
         # Depthwise conv1d weight: (8192, 4) BF16
         self.conv_weight_2d = mx.zeros((self.hc_hidden_size, self.conv_kernel_size), dtype=mx.bfloat16)
 
-    def compute_ngram_ids(self, input_ids_np: np.ndarray, ple_cache: Optional[Dict[str, Any]]) -> np.ndarray:
+    def compute_ngram_ids(
+        self,
+        input_ids_np: np.ndarray,
+        ple_cache: Optional[Dict[str, Any]],
+        *,
+        snap_out: Optional[Dict[str, Any]] = None,
+    ) -> np.ndarray:
         """Compute `(B, T, 16)` Engram row indices purely from `input_ids` + 2-token history."""
         B, T = input_ids_np.shape
         ids = input_ids_np.astype(np.int64)
@@ -899,6 +907,8 @@ class Qwen4PLELayer(nn.Module):
             prev_ctx = np.full((B, self.context_len), self.eos_id, dtype=np.int64)
 
         history = np.concatenate([prev_ctx, ids], axis=-1)
+        if snap_out is not None:
+            snap_out["ngram_history"] = history
         if ple_cache is not None:
             ple_cache["ngram_ctx"] = history[:, -self.context_len:].copy()
             ple_cache["ngram_ctx_mx"] = mx.array(ple_cache["ngram_ctx"], dtype=mx.int64)
@@ -958,7 +968,13 @@ class Qwen4PLELayer(nn.Module):
         r3 = mx.where(r3 < 0, r3 + vs3, r3) + off3
         return mx.concatenate([r2, r3], axis=0).astype(mx.uint32)
 
-    def _short_conv(self, x: mx.array, ple_cache: Optional[Dict[str, Any]]) -> mx.array:
+    def _short_conv(
+        self,
+        x: mx.array,
+        ple_cache: Optional[Dict[str, Any]],
+        *,
+        snap_out: Optional[Dict[str, Any]] = None,
+    ) -> mx.array:
         """Dilated depthwise causal conv1d (`k=4, d=3, state_len=9`) + SiLU."""
         B, T, C = x.shape
         if ple_cache is not None and ple_cache.get("conv_state") is not None:
@@ -967,6 +983,8 @@ class Qwen4PLELayer(nn.Module):
             state = mx.zeros((B, self.short_conv_state_len, C), dtype=x.dtype)
 
         full = mx.concatenate([state, x], axis=1)  # (B, 9 + T, C)
+        if snap_out is not None:
+            snap_out["conv_history"] = full
         if ple_cache is not None:
             ple_cache["conv_state"] = full[:, -self.short_conv_state_len:, :]
 
@@ -994,10 +1012,18 @@ class Qwen4PLELayer(nn.Module):
         hidden_states: mx.array,
         embeddings: mx.array,
         ple_cache: Optional[Dict[str, Any]] = None,
+        *,
+        snap_out: Optional[Dict[str, Any]] = None,
     ) -> mx.array:
         B, T, _ = hidden_states.shape
         assert self.key_proj is not None and self.value_proj is not None
-        if B == 1 and T == 1 and getattr(self, "use_fused_ple", False) and self.conv_weight_2d is not None:
+        if (
+            B == 1
+            and T == 1
+            and snap_out is None
+            and getattr(self, "use_fused_ple", False)
+            and self.conv_weight_2d is not None
+        ):
             key_raw = self.key_proj(embeddings)
             value = self.value_proj(embeddings)
             state = ple_cache["conv_state"] if (ple_cache is not None and ple_cache.get("conv_state") is not None) else mx.zeros((1, self.short_conv_state_len, self.hc_hidden_size), dtype=hidden_states.dtype)
@@ -1022,7 +1048,7 @@ class Qwen4PLELayer(nn.Module):
         gated_value = (mx.sigmoid(gate) * value.astype(mx.float32)[:, :, None, :]).astype(hidden_states.dtype)
         gated_flat = gated_value.reshape(B, T, self.hc_hidden_size)
         gated_normed = self.norm_conv(gated_flat)
-        return gated_flat + self._short_conv(gated_normed, ple_cache)
+        return gated_flat + self._short_conv(gated_normed, ple_cache, snap_out=snap_out)
 
 
 # ==============================================================================
@@ -1077,6 +1103,9 @@ class Qwen4GatedDeltaNet(nn.Module):
         use_fused: bool = True,
         return_rot: bool = False,
         x_rot_in: Optional[mx.array] = None,
+        *,
+        capture_snapshots: bool = False,
+        snap_out: Optional[Dict[str, Any]] = None,
     ) -> mx.array:
         B, L, _ = hidden_states.shape
         assert self.in_proj_qkv is not None and self.in_proj_z is not None and self.out_proj is not None
@@ -1092,6 +1121,7 @@ class Qwen4GatedDeltaNet(nn.Module):
         if (
             self.use_gdn_v2
             and use_fused
+            and not capture_snapshots
             and B == 1
             and L == 1
             and self._conv_weight_2d is not None
@@ -1123,7 +1153,7 @@ class Qwen4GatedDeltaNet(nn.Module):
                 return self.out_proj(out_rot, apply_right=False, apply_left=False)
             return self.out_proj(out_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
 
-        if self.in_proj_ab_weight is not None and B * L == 1:
+        if self.in_proj_ab_weight is not None and B * L <= 8:
             ab = mx.matmul(hidden_states, self.in_proj_ab_weight.T)
             a, b = ab[..., : self.num_v_heads], ab[..., self.num_v_heads :]
         else:
@@ -1133,6 +1163,7 @@ class Qwen4GatedDeltaNet(nn.Module):
         n_keep = self.conv_kernel_size - 1
         conv_state = cache[0] if (cache is not None and cache[0] is not None) else mx.zeros((B, n_keep, self.conv_dim), dtype=mixed_qkv.dtype)
         state = cache[1] if cache is not None else None
+        want_snap = bool(capture_snapshots and cache is not None and snap_out is not None)
 
         if use_fused and L == 1 and self._conv_weight_2d is not None:
             q_in, k_in, v, g, beta, new_conv_state = fused_gdn_pre_delta_decode(
@@ -1141,10 +1172,15 @@ class Qwen4GatedDeltaNet(nn.Module):
                 num_k_heads=self.num_k_heads, head_k_dim=self.head_k_dim,
                 num_v_heads=self.num_v_heads, head_v_dim=self.head_v_dim,
             )
+            if want_snap:
+                snap_out["conv_history"] = mx.concatenate([conv_state, mixed_qkv], axis=1)
             if cache is not None:
                 cache[0] = new_conv_state
             if state is None:
                 state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
+            if want_snap:
+                snap_out["pre_ssm"] = state
+                snap_out["ssm_snaps"] = None
             out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
         elif use_fused and 2 <= L <= 8 and self._conv_weight_2d is not None:
             q_in, k_in, v, g, beta, conv_input = fused_gdn_pre_delta_multi(
@@ -1157,7 +1193,13 @@ class Qwen4GatedDeltaNet(nn.Module):
                 cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
             if state is None:
                 state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
-            out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+            if want_snap:
+                out, new_state, ssm_snaps = fused_gated_delta_with_snapshots(q_in, k_in, v, g, beta, state)
+                snap_out["conv_history"] = conv_input
+                snap_out["pre_ssm"] = state
+                snap_out["ssm_snaps"] = ssm_snaps
+            else:
+                out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
         else:
             conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
             if cache is not None:
@@ -1177,7 +1219,17 @@ class Qwen4GatedDeltaNet(nn.Module):
             beta = mx.sigmoid(b.astype(mx.float32))
             if state is None:
                 state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
-            out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+            if want_snap and L >= 2:
+                out, new_state, ssm_snaps = fused_gated_delta_with_snapshots(q_in, k_in, v, g, beta, state)
+                snap_out["conv_history"] = conv_input
+                snap_out["pre_ssm"] = state
+                snap_out["ssm_snaps"] = ssm_snaps
+            else:
+                if want_snap:
+                    snap_out["conv_history"] = conv_input
+                    snap_out["pre_ssm"] = state
+                    snap_out["ssm_snaps"] = None
+                out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
 
         if cache is not None:
             cache[1] = new_state
@@ -1234,7 +1286,11 @@ class Qwen4Attention(nn.Module):
         offset: int,
         kv_len: int,
         idx_cache: Optional[Dict[str, Any]],
-    ) -> Optional[mx.array]:
+        *,
+        capture_snapshots: bool = False,
+        idx_snap_out: Optional[Dict[str, Any]] = None,
+        return_top_blocks: bool = False,
+    ) -> Any:
         """Exact QSA block indexer with incremental pooled+normed+RoPE'd block cache. Fast-paths when `kv_len <= indexer_budget`."""
         B, L, _ = hidden_states.shape
         k_start = self.idx_n_heads * self.idx_head_dim
@@ -1260,17 +1316,23 @@ class Qwen4Attention(nn.Module):
                 idx_cache["pending_chunks"] = pending
             pending.append(raw_k_cur)
             # Defer pooling/RoPE below indexer_budget on T=1 decode to avoid per-step work;
-            # always flush on prefill chunks (L > 1), every 16 decode steps, or once kv_len > idx_budget.
-            if kv_len > self.idx_budget or L > 1 or len(pending) >= 16:
+            # always flush on prefill chunks (L > 1), every 16 decode steps, once kv_len > idx_budget,
+            # or when capturing exact rollback snapshots for speculative verify.
+            if kv_len > self.idx_budget or L > 1 or len(pending) >= 16 or capture_snapshots:
                 prev_partial = idx_cache.get("partial_keys")
                 parts = ([prev_partial] if prev_partial is not None else []) + pending
                 partial = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
                 pending.clear()
+                n_pooled = int(idx_cache.get("n_pooled", 0))
+                if capture_snapshots and idx_snap_out is not None:
+                    idx_snap_out["prev_offset"] = int(offset)
+                    idx_snap_out["base_pooled"] = int(n_pooled)
+                    idx_snap_out["raw_tail"] = partial
+                    idx_snap_out["compress"] = int(self.idx_compress)
                 n_avail = int(partial.shape[1])
                 n_new = n_avail // self.idx_compress
                 rem = n_avail - n_new * self.idx_compress
                 pooled_keys = idx_cache.get("pooled_keys")
-                n_pooled = int(idx_cache.get("n_pooled", 0))
                 if n_new > 0:
                     blk_k = partial[:, : n_new * self.idx_compress, :].reshape(B, n_new, self.idx_compress, self.idx_head_dim)
                     new_pooled = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(partial.dtype))
@@ -1298,12 +1360,12 @@ class Qwen4Attention(nn.Module):
 
             # Mathematically exact fast path: when kv_len <= 2048, num_complete_blocks <= 512 == block_topk!
             if kv_len <= self.idx_budget:
-                return None
+                return (None, None) if return_top_blocks else None
             n_blocks = int(idx_cache["n_pooled"])
             pooled_k = idx_cache["pooled_keys"][:, :n_blocks, :]  # (B, n_blocks, 128)
         else:
             if kv_len <= self.idx_budget:
-                return None
+                return (None, None) if return_top_blocks else None
             n_blocks = kv_len // self.idx_compress
             blk_k = raw_k_cur[:, : n_blocks * self.idx_compress, :].reshape(B, n_blocks, self.idx_compress, self.idx_head_dim)
             pooled_k = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(raw_k_cur.dtype))
@@ -1334,6 +1396,11 @@ class Qwen4Attention(nn.Module):
         # Select top `block_topk` blocks via argpartition
         k_sel = min(self.idx_block_topk, n_blocks)
         top_blk = mx.argpartition(-scores, kth=k_sel - 1, axis=-1)[..., :k_sel]  # (B, L, k_sel)
+        if return_top_blocks:
+            complete_blks = (q_pos + 1) // self.idx_compress  # (L, 1)
+            top_blk_i32 = top_blk.astype(mx.int32)
+            top_blk_masked = mx.where(top_blk_i32 < complete_blks[None, :, :], top_blk_i32, mx.array(-1, dtype=mx.int32))
+            return None, top_blk_masked
         # Build boolean token mask (B, 1, L, kv_len)
         blk_mask = mx.zeros((B, L, n_blocks), dtype=mx.bool_)
         # Scatter True at selected blocks
@@ -1357,11 +1424,14 @@ class Qwen4Attention(nn.Module):
         self,
         hidden_states: mx.array,
         mask: Optional[Any] = None,
-        cache: Optional[KVCache] = None,
+        cache: Optional[Union[KVCache, TQ4KVCache]] = None,
         idx_cache: Optional[Dict[str, Any]] = None,
         use_fused: bool = True,
         return_rot: bool = False,
         x_rot_in: Optional[mx.array] = None,
+        *,
+        capture_snapshots: bool = False,
+        idx_snap_out: Optional[Dict[str, Any]] = None,
     ) -> mx.array:
         B, L, _ = hidden_states.shape
         assert self.q_proj is not None and self.k_proj is not None and self.v_proj is not None and self.o_proj is not None
@@ -1401,27 +1471,75 @@ class Qwen4Attention(nn.Module):
             queries = mx.fast.rope(queries, dims=self.rotary_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=offset)
             keys = mx.fast.rope(keys, dims=self.rotary_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=offset)
 
-        if cache is not None:
-            if idx_cache is not None:
-                n_pooled_cur = int(idx_cache.get("n_pooled", 0))
-                prev_partial_cur = idx_cache.get("partial_keys")
-                pending_cur = idx_cache.get("pending_chunks") or ()
-                rep_len = (
-                    n_pooled_cur * self.idx_compress
-                    + (int(prev_partial_cur.shape[1]) if prev_partial_cur is not None else 0)
-                    + sum(int(p.shape[1]) for p in pending_cur)
+        if cache is not None and idx_cache is not None:
+            n_pooled_cur = int(idx_cache.get("n_pooled", 0))
+            prev_partial_cur = idx_cache.get("partial_keys")
+            pending_cur = idx_cache.get("pending_chunks") or ()
+            rep_len = (
+                n_pooled_cur * self.idx_compress
+                + (int(prev_partial_cur.shape[1]) if prev_partial_cur is not None else 0)
+                + sum(int(p.shape[1]) for p in pending_cur)
+            )
+            if rep_len != offset:
+                raise ValueError(
+                    f"QSA indexer cache length ({rep_len}) does not match KV cache offset ({offset}); "
+                    "resuming or trimming KV cache without a matching indexer cache is unsupported."
                 )
-                if rep_len != offset:
-                    raise ValueError(
-                        f"QSA indexer cache length ({rep_len}) does not match KV cache offset ({offset}); "
-                        "resuming or trimming KV cache without a matching indexer cache is unsupported."
-                    )
-            keys, values = cache.update_and_fetch(keys, values)
-        kv_len = int(keys.shape[2])
 
-        qsa_mask = self._compute_qsa_mask(hidden_states, offset, kv_len, idx_cache)
-        eff_mask = qsa_mask if qsa_mask is not None else mask
-        attn = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=self.scale, mask=eff_mask)
+        if isinstance(cache, TQ4KVCache):
+            raw_kv = (keys, values)
+            kv_len = int(cache.update(keys, values))
+            want_top_blocks = (
+                B == 1
+                and L <= 8
+                and self.num_heads == 16
+                and self.num_kv_heads == 2
+                and self.head_dim == 256
+            )
+            if want_top_blocks:
+                qsa_mask, top_blk = self._compute_qsa_mask(
+                    hidden_states,
+                    offset,
+                    kv_len,
+                    idx_cache,
+                    capture_snapshots=capture_snapshots,
+                    idx_snap_out=idx_snap_out,
+                    return_top_blocks=True,
+                )
+            else:
+                qsa_mask = self._compute_qsa_mask(
+                    hidden_states,
+                    offset,
+                    kv_len,
+                    idx_cache,
+                    capture_snapshots=capture_snapshots,
+                    idx_snap_out=idx_snap_out,
+                )
+                top_blk = None
+            eff_mask = qsa_mask if qsa_mask is not None else mask
+            attn = cache.quantized_sdpa(
+                queries,
+                scale=self.scale,
+                mask=eff_mask,
+                top_blocks=top_blk,
+                compress_ratio=self.idx_compress,
+                raw_kv=raw_kv,
+                past_len=offset,
+            )
+        else:
+            if cache is not None:
+                keys, values = cache.update_and_fetch(keys, values)
+            kv_len = int(keys.shape[2])
+            qsa_mask = self._compute_qsa_mask(
+                hidden_states,
+                offset,
+                kv_len,
+                idx_cache,
+                capture_snapshots=capture_snapshots,
+                idx_snap_out=idx_snap_out,
+            )
+            eff_mask = qsa_mask if qsa_mask is not None else mask
+            attn = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=self.scale, mask=eff_mask)
         attn = attn.transpose(0, 2, 1, 3).reshape(B, L, self.num_heads * self.head_dim)
         if use_fused and B == 1 and L == 1 and self.num_heads * self.head_dim == 4096:
             attn_rot = fused_qsa_gate_rht4096(attn, gate, self.basis_out_in.signs)
@@ -1571,6 +1689,35 @@ class Qwen4SparseMoeBlock(nn.Module):
             comb_rot = routed_rot[None, :] + sh_down_rot * s_gate
             return self.basis_h_left.apply_last_inv(comb_rot, out_dtype=hidden_states.dtype).reshape(B, T, H)
 
+        # Zero-sync, 100%-deterministic pure-GPU MoE path for small-batch verification (2 <= N_tok <= 8)
+        if (
+            2 <= N_tok <= 8
+            and self.top_k == 8
+            and self.num_experts == 256
+            and self.gate_soa is not None
+            and self.up_soa is not None
+            and self.down_soa is not None
+        ):
+            sh_down_rot, s_gate = self._shared_expert_forward_rot(x_flat, x_rot)
+            router_logits = mx.matmul(x_flat, self.router_weight.T)
+            router_probs = mx.softmax(router_logits.astype(mx.float32), axis=-1)
+            top_idx = mx.argpartition(-router_probs, kth=self.top_k - 1, axis=-1)[:, : self.top_k]
+            top_val = mx.take_along_axis(router_probs, top_idx, axis=-1)
+            if self.norm_topk_prob:
+                top_val = top_val / mx.sum(top_val, axis=-1, keepdims=True)
+            final_rot = cquant_moe_small_b_gpu_soa(
+                x_rot.astype(mx.float16),
+                top_idx,
+                top_val,
+                self.basis_i_left.signs,
+                self.basis_i_right.signs,
+                self.gate_soa, self.gate_luts, self.gate_alpha, self.gate_cid,
+                self.up_soa,   self.up_luts,   self.up_alpha,   self.up_cid,
+                self.down_soa, self.down_luts, self.down_alpha, self.down_cid,
+            )
+            comb_rot = final_rot + sh_down_rot * s_gate
+            return self.basis_h_left.apply_last_inv(comb_rot, out_dtype=hidden_states.dtype).reshape(B, T, H)
+
         # Shared expert (prefill / unindexed fallback)
         shared_out = self._shared_expert_forward(x_flat, x_rot)
 
@@ -1599,11 +1746,12 @@ class Qwen4SparseMoeBlock(nn.Module):
             uniq_e, starts, counts = np.unique(s_e, return_index=True, return_counts=True)
             n_active = len(uniq_e)
 
-            mm_dtype = mx.float16 if self.use_prefill_moe_fp16 else mx.bfloat16
+            use_hybrid = bool(self.use_prefill_moe_hybrid or N_tok <= 8)
+            mm_dtype = mx.float16 if (self.use_prefill_moe_fp16 or N_tok <= 8) else mx.bfloat16
             x_rot_mm = x_rot.astype(mm_dtype)
             final_rot = mx.zeros((N_tok, H), dtype=mx.float32)
 
-            if self.use_prefill_moe_hybrid and mm_dtype == mx.float16:
+            if use_hybrid and mm_dtype == mx.float16:
                 row_counts = np.repeat(counts, counts)
 
                 # Bucket 1: small expert groups (1..4 tokens/expert) — pure-register TG8K, zero dense unpack
@@ -1844,14 +1992,25 @@ class Qwen4DecoderLayer(nn.Module):
         use_fused: bool = True,
         pre_prologue: Optional[Tuple[mx.array, mx.array]] = None,
         next_hc: Optional[Qwen4GatedResidual] = None,
+        *,
+        capture_snapshots: bool = False,
+        gdn_snap_out: Optional[Dict[str, Any]] = None,
+        idx_snap_out: Optional[Dict[str, Any]] = None,
+        ple_snap_out: Optional[Dict[str, Any]] = None,
+        tap_out: Optional[List[mx.array]] = None,
     ):
         B, T, _ = hidden_states.shape
         if self.ple is not None:
             assert ple_embeddings is not None
-            hidden_states = hidden_states + self.ple(hidden_states, ple_embeddings, ple_cache=ple_cache)
+            hidden_states = hidden_states + self.ple(
+                hidden_states,
+                ple_embeddings,
+                ple_cache=ple_cache,
+                snap_out=ple_snap_out,
+            )
             pre_prologue = None
 
-        use_hc_fuse_path = B == 1 and T == 1 and self.supports_hc_fuse_decode(use_fused)
+        use_hc_fuse_path = B == 1 and T == 1 and not capture_snapshots and self.supports_hc_fuse_decode(use_fused)
         if use_hc_fuse_path:
             if pre_prologue is not None:
                 normed, normed_rot = pre_prologue
@@ -1868,6 +2027,8 @@ class Qwen4DecoderLayer(nn.Module):
                 mixed, mixed_rot, hyper_in, inj_w = self.attn_hyper_connection.forward_from_prologue(
                     hidden_states, normed, normed_rot, signs_right_2048=self.linear_attn.basis_in.signs
                 )
+                if tap_out is not None:
+                    tap_out.append(mixed)
                 sub_rot = self.linear_attn(
                     mixed, cache=layer_cache, use_fused=use_fused, return_rot=True, x_rot_in=mixed_rot
                 )
@@ -1877,6 +2038,8 @@ class Qwen4DecoderLayer(nn.Module):
                 mixed, mixed_rot, hyper_in, inj_w = self.attn_hyper_connection.forward_from_prologue(
                     hidden_states, normed, normed_rot, signs_right_2048=self.self_attn.basis_in.signs
                 )
+                if tap_out is not None:
+                    tap_out.append(mixed)
                 sub_rot = self.self_attn(
                     mixed, mask=mask, cache=layer_cache, idx_cache=idx_cache,
                     use_fused=use_fused, return_rot=True, x_rot_in=mixed_rot,
@@ -1919,7 +2082,9 @@ class Qwen4DecoderLayer(nn.Module):
             return hidden_states
 
         mixed, hyper_in, inj_w = self.attn_hyper_connection(hidden_states)
-        if self.attn_hyper_connection.use_fused_hc and B == 1 and T == 1 and use_fused:
+        if tap_out is not None:
+            tap_out.append(mixed)
+        if self.attn_hyper_connection.use_fused_hc and B == 1 and T == 1 and use_fused and not capture_snapshots:
             if self.is_linear:
                 assert self.linear_attn is not None and self.linear_attn.out_proj is not None
                 sub_rot = self.linear_attn(mixed, cache=layer_cache, use_fused=use_fused, return_rot=True)
@@ -1931,10 +2096,24 @@ class Qwen4DecoderLayer(nn.Module):
         else:
             if self.is_linear:
                 assert self.linear_attn is not None
-                sub_out = self.linear_attn(mixed, cache=layer_cache, use_fused=use_fused)
+                sub_out = self.linear_attn(
+                    mixed,
+                    cache=layer_cache,
+                    use_fused=use_fused,
+                    capture_snapshots=capture_snapshots,
+                    snap_out=gdn_snap_out,
+                )
             else:
                 assert self.self_attn is not None
-                sub_out = self.self_attn(mixed, mask=mask, cache=layer_cache, idx_cache=idx_cache, use_fused=use_fused)
+                sub_out = self.self_attn(
+                    mixed,
+                    mask=mask,
+                    cache=layer_cache,
+                    idx_cache=idx_cache,
+                    use_fused=use_fused,
+                    capture_snapshots=capture_snapshots,
+                    idx_snap_out=idx_snap_out,
+                )
             hidden_states = hyper_in + (sub_out[:, :, None, :] * inj_w[:, :, :, None]).reshape(B, T, -1)
 
         mixed, hyper_in, inj_w = self.mlp_hyper_connection(hidden_states)
@@ -1968,18 +2147,27 @@ class Qwen4DecoderLayer(nn.Module):
 
 
 class CoastlineQwen4Cache:
-    """Hybrid cache for Qwen4-35B-A3B: 30 GDN ArraysCaches + 10 QSA KVCaches + 10 Indexer caches + Layer-2 PLE cache."""
+    """Hybrid cache for Qwen4-35B-A3B: 30 GDN ArraysCaches + 10 QSA KVCaches/TQ4KVCaches + 10 Indexer caches + Layer-2 PLE cache."""
 
-    def __init__(self, config: CoastlineQwen4Config) -> None:
+    def __init__(self, config: CoastlineQwen4Config, *, kv_quant: str = "bf16") -> None:
         self.config = config
+        qmode = str(kv_quant or "bf16").strip().lower()
+        if qmode not in ("bf16", "tq4"):
+            raise ValueError(f"Unsupported kv_quant={kv_quant!r}; expected 'bf16' or 'tq4'.")
+        self.kv_quant = qmode
         self.layer_caches: List[Any] = [
-            ArraysCache(size=2) if config.is_linear_layer(i) else KVCache()
+            ArraysCache(size=2)
+            if config.is_linear_layer(i)
+            else (TQ4KVCache() if qmode == "tq4" else KVCache())
             for i in range(config.num_hidden_layers)
         ]
         self.idx_caches: Dict[int, Dict[str, Any]] = {
             i: {} for i in range(config.num_hidden_layers) if not config.is_linear_layer(i)
         }
         self.ple_cache: Dict[str, Any] = {}
+        self._verify_gdn_snaps: Dict[int, Dict[str, Any]] = {}
+        self._verify_idx_snaps: Dict[int, Dict[str, Any]] = {}
+        self._verify_ple_snap: Dict[str, Any] = {}
 
     def __iter__(self):
         return iter(self.layer_caches)
@@ -1993,9 +2181,79 @@ class CoastlineQwen4Cache:
     @property
     def offset(self) -> int:
         for c in self.layer_caches:
-            if isinstance(c, KVCache):
+            if isinstance(c, (KVCache, TQ4KVCache)):
                 return int(c.offset)
         return 0
+
+    def clear_verify_snapshots(self) -> None:
+        """Release transient per-step speculative verification snapshots immediately."""
+        self._verify_gdn_snaps.clear()
+        self._verify_idx_snaps.clear()
+        self._verify_ple_snap.clear()
+
+    def rollback(self, keep: int, verify_len: int) -> None:
+        """Exact O(1) rollback after a `verify_len`-token speculative verify, keeping `keep` tokens."""
+        keep = int(keep)
+        verify_len = int(verify_len)
+        if keep < 0 or keep > verify_len:
+            raise ValueError(f"Invalid rollback keep={keep} for verify_len={verify_len}")
+        try:
+            if keep < verify_len:
+                trim_n = verify_len - keep
+                for i, c in enumerate(self.layer_caches):
+                    if isinstance(c, (KVCache, TQ4KVCache)):
+                        c.trim(trim_n)
+                    else:
+                        snap = self._verify_gdn_snaps.get(i)
+                        if snap is None:
+                            raise RuntimeError(
+                                f"Missing GDN verification snapshot for layer {i} during rollback({keep}, {verify_len})."
+                            )
+                        conv_hist = snap["conv_history"]
+                        n_keep = int(self.config.linear_conv_kernel_dim) - 1
+                        c[0] = mx.contiguous(conv_hist[:, keep : keep + n_keep, :])
+                        if keep == 0:
+                            c[1] = snap["pre_ssm"]
+                        else:
+                            ssm_snaps = snap.get("ssm_snaps")
+                            if ssm_snaps is None:
+                                raise RuntimeError(
+                                    f"Missing GDN ssm_snaps for layer {i} at keep={keep}, verify_len={verify_len}."
+                                )
+                            c[1] = mx.contiguous(ssm_snaps[keep - 1])
+
+                for i, d in self.idx_caches.items():
+                    isnap = self._verify_idx_snaps.get(i)
+                    if isnap is None:
+                        raise RuntimeError(
+                            f"Missing QSA indexer snapshot for layer {i} during rollback({keep}, {verify_len})."
+                        )
+                    compress = int(isnap["compress"])
+                    new_off = int(isnap["prev_offset"]) + keep
+                    new_n_pooled = new_off // compress
+                    rem = new_off - new_n_pooled * compress
+                    s0 = (new_n_pooled - int(isnap["base_pooled"])) * compress
+                    raw_tail = isnap["raw_tail"]
+                    d["n_pooled"] = new_n_pooled
+                    d["pending_chunks"] = []
+                    if new_n_pooled == 0:
+                        d.pop("pooled_keys", None)
+                    d["partial_keys"] = mx.contiguous(raw_tail[:, s0 : s0 + rem, :]) if rem > 0 else None
+
+                if self._verify_ple_snap:
+                    ng_hist = self._verify_ple_snap.get("ngram_history")
+                    if ng_hist is not None:
+                        ctx_len = int(self.config.ngram_size) - 1
+                        ctx = ng_hist[:, keep : keep + ctx_len].copy()
+                        self.ple_cache["ngram_ctx"] = ctx
+                        self.ple_cache["ngram_ctx_mx"] = mx.array(ctx, dtype=mx.int64)
+                        self.ple_cache["ngram_ctx_gpu_dirty"] = False
+                    conv_hist = self._verify_ple_snap.get("conv_history")
+                    if conv_hist is not None:
+                        short_len = (int(self.config.ple_conv_kernel_size) - 1) * 3
+                        self.ple_cache["conv_state"] = mx.contiguous(conv_hist[:, keep : keep + short_len, :])
+        finally:
+            self.clear_verify_snapshots()
 
 
 class CoastlineQwen4Model(nn.Module):
@@ -2007,18 +2265,24 @@ class CoastlineQwen4Model(nn.Module):
         self,
         config: CoastlineQwen4Config,
         engram_table: Optional[Qwen4Q4_0EngramTable] = None,
+        *,
+        kv_quant: str = "bf16",
     ) -> None:
         super().__init__()
         self.config = config
         self.engram_table = engram_table
+        qmode = str(kv_quant or "bf16").strip().lower()
+        if qmode not in ("bf16", "tq4"):
+            raise ValueError(f"Unsupported kv_quant={kv_quant!r}; expected 'bf16' or 'tq4'.")
+        self.kv_quant = qmode
         self.embed_tokens: Optional[Qwen4QuantEmbedding] = None
         self.layers = [Qwen4DecoderLayer(config, i, engram_table=engram_table) for i in range(config.num_hidden_layers)]
         self.hyper_connection_mixer = Qwen4GatedResidual(config, use_combine=False)
         self.lm_head: Optional[Qwen4QuantLMHead] = None
         self.use_fused = True
 
-    def make_cache(self) -> CoastlineQwen4Cache:
-        return CoastlineQwen4Cache(self.config)
+    def make_cache(self, *, kv_quant: Optional[str] = None) -> CoastlineQwen4Cache:
+        return CoastlineQwen4Cache(self.config, kv_quant=self.kv_quant if kv_quant is None else kv_quant)
 
     def _ple_layer(self) -> Optional[Qwen4PLELayer]:
         for lyr in self.layers:
@@ -2033,16 +2297,27 @@ class CoastlineQwen4Model(nn.Module):
         *,
         variant: str = "auto",
         input_ids_np: Optional[np.ndarray] = None,
-    ) -> mx.array:
+        tap_layers: Optional[Sequence[int]] = None,
+        tap_mode: str = "post_next_hc_mix",
+        capture_snapshots: bool = False,
+    ) -> Union[mx.array, Tuple[mx.array, mx.array]]:
         del variant
         assert self.embed_tokens is not None
         B, T = input_ids.shape
+        tap_order = [int(x) for x in tap_layers] if tap_layers else []
+        tap_set = set(tap_order)
+        if tap_order and tap_mode not in ("post_next_hc_mix", "layer_output_mean"):
+            raise ValueError(f"Unsupported tap_mode={tap_mode!r}")
+        captured_taps: Dict[int, mx.array] = {}
+
+        if cache is not None:
+            cache.clear_verify_snapshots()
 
         # Standard causal mask for QSA layers (for T=1 this is None; compute early without touching ple)
         attn_cache_ref = None
         if cache is not None:
             for c in cache.layer_caches:
-                if isinstance(c, KVCache):
+                if isinstance(c, (KVCache, TQ4KVCache)):
                     attn_cache_ref = c
                     break
 
@@ -2050,11 +2325,21 @@ class CoastlineQwen4Model(nn.Module):
             resolve_qwen4_opt_flag("COASTLINE_QWEN4_ASYNC_PIPE")
             and B == 1
             and T == 1
+            and not capture_snapshots
             and self.engram_table is not None
             and self.engram_table.mode != "metal_nocopy"
             and input_ids_np is None
         )
         ple_lyr = self._ple_layer()
+
+        def _finalize_output(h_out: mx.array) -> Union[mx.array, Tuple[mx.array, mx.array]]:
+            if not tap_order:
+                return h_out
+            last_idx = len(self.layers) - 1
+            if tap_mode == "post_next_hc_mix" and last_idx in tap_set and last_idx not in captured_taps:
+                captured_taps[last_idx] = h_out
+            taps = mx.concatenate([captured_taps[k] for k in tap_order], axis=-1)
+            return h_out, taps
 
         if async_pipe and ple_lyr is not None and len(self.layers) > 1 and self.layers[0].ple is None:
             # Validate cuts BEFORE mutating Layer 0 or PLE history so bad env values fail cleanly.
@@ -2066,6 +2351,8 @@ class CoastlineQwen4Model(nn.Module):
                 l0_snap = list(l0_cache.state)
             elif l0_cache is not None and isinstance(l0_cache, KVCache):
                 l0_snap = (l0_cache.keys, l0_cache.values, int(l0_cache.offset))
+            elif l0_cache is not None and isinstance(l0_cache, TQ4KVCache):
+                l0_snap = int(l0_cache.offset)
             ple_c = cache.ple_cache if cache is not None else None
             ple_snap = (
                 (
@@ -2090,6 +2377,8 @@ class CoastlineQwen4Model(nn.Module):
                     ple_cache=None,
                     use_fused=self.use_fused,
                 )
+                if tap_order and tap_mode == "layer_output_mean" and 0 in tap_set:
+                    captured_taps[0] = mx.mean(h.reshape(B, T, self.config.hc_count, self.config.hidden_size), axis=2)
                 mx.async_eval(h)
                 # 2. Fetch Engram on CPU/NVMe CONCURRENTLY while GPU runs embed + Layer 0 (~1.2 ms)!
                 ids_np = np.array([[int(input_ids.item())]], dtype=np.int64)
@@ -2101,6 +2390,8 @@ class CoastlineQwen4Model(nn.Module):
                         l0_cache.state = l0_snap
                     elif isinstance(l0_cache, KVCache):
                         l0_cache.keys, l0_cache.values, l0_cache.offset = l0_snap
+                    elif isinstance(l0_cache, TQ4KVCache):
+                        l0_cache.trim(max(0, int(l0_cache.offset) - int(l0_snap)))
                 if ple_c is not None and ple_snap is not None:
                     if ple_snap[0] is None:
                         ple_c.pop("ngram_ctx", None)
@@ -2127,6 +2418,9 @@ class CoastlineQwen4Model(nn.Module):
                     )
                     if cand_hc is not None and cand_hc.use_hc_fuse and cand_hc.supports_hc_v2():
                         next_hc = cand_hc
+                tap_box: Optional[List[mx.array]] = (
+                    [] if (tap_order and tap_mode == "post_next_hc_mix" and (i - 1) in tap_set) else None
+                )
                 res = layer(
                     h,
                     mask=mask,
@@ -2137,25 +2431,34 @@ class CoastlineQwen4Model(nn.Module):
                     use_fused=self.use_fused,
                     pre_prologue=pre_pro,
                     next_hc=next_hc,
+                    tap_out=tap_box,
                 )
                 if next_hc is not None:
                     h, pre_pro = res
                 else:
                     h, pre_pro = res, None
+                if tap_box:
+                    captured_taps[i - 1] = tap_box[0]
+                if tap_order and tap_mode == "layer_output_mean" and i in tap_set:
+                    captured_taps[i] = mx.mean(h.reshape(B, T, self.config.hc_count, self.config.hidden_size), axis=2)
                 if i in async_cuts:
                     if pre_pro is not None:
                         mx.async_eval(h, pre_pro[0], pre_pro[1])
                     else:
                         mx.async_eval(h)
             if pre_pro is not None:
-                return self.hyper_connection_mixer.forward_from_prologue(h, pre_pro[0], pre_pro[1])
-            return self.hyper_connection_mixer(h)
+                h_out = self.hyper_connection_mixer.forward_from_prologue(h, pre_pro[0], pre_pro[1])
+            else:
+                h_out = self.hyper_connection_mixer(h)
+            return _finalize_output(h_out)
 
         # Pre-Layer-0 Engram gather (zero mid-network sync!)
         ple_embeddings: Optional[mx.array] = None
+        ple_snap_dict = cache._verify_ple_snap if (capture_snapshots and cache is not None) else None
         if ple_lyr is not None and self.engram_table is not None:
             if (
                 self.engram_table.mode == "metal_nocopy"
+                and not capture_snapshots
                 and B == 1
                 and T == 1
                 and input_ids_np is None
@@ -2179,7 +2482,7 @@ class CoastlineQwen4Model(nn.Module):
                 )
                 try:
                     ids_np = input_ids_np if input_ids_np is not None else np.asarray(input_ids, dtype=np.int64)
-                    ngram_ids = ple_lyr.compute_ngram_ids(ids_np, ple_c)
+                    ngram_ids = ple_lyr.compute_ngram_ids(ids_np, ple_c, snap_out=ple_snap_dict)
                     ple_embeddings = self.engram_table.gather(ngram_ids)
                 except Exception:
                     if ple_c is not None and ple_snap is not None:
@@ -2204,7 +2507,7 @@ class CoastlineQwen4Model(nn.Module):
         pre_pro: Optional[Tuple[mx.array, mx.array]] = None
         for i, layer in enumerate(self.layers):
             next_hc = None
-            if B == 1 and T == 1 and layer.supports_hc_fuse_decode(self.use_fused):
+            if B == 1 and T == 1 and not capture_snapshots and layer.supports_hc_fuse_decode(self.use_fused):
                 cand_hc = (
                     self.layers[i + 1].attn_hyper_connection
                     if (i + 1 < n_layers and self.layers[i + 1].ple is None)
@@ -2212,6 +2515,18 @@ class CoastlineQwen4Model(nn.Module):
                 )
                 if cand_hc is not None and cand_hc.use_hc_fuse and cand_hc.supports_hc_v2():
                     next_hc = cand_hc
+            tap_box: Optional[List[mx.array]] = (
+                [] if (tap_order and tap_mode == "post_next_hc_mix" and i > 0 and (i - 1) in tap_set) else None
+            )
+            gdn_snap_dict: Optional[Dict[str, Any]] = None
+            idx_snap_dict: Optional[Dict[str, Any]] = None
+            if capture_snapshots and cache is not None:
+                if layer.is_linear:
+                    gdn_snap_dict = {}
+                    cache._verify_gdn_snaps[i] = gdn_snap_dict
+                else:
+                    idx_snap_dict = {}
+                    cache._verify_idx_snaps[i] = idx_snap_dict
             res = layer(
                 h,
                 mask=mask,
@@ -2222,15 +2537,26 @@ class CoastlineQwen4Model(nn.Module):
                 use_fused=self.use_fused,
                 pre_prologue=pre_pro,
                 next_hc=next_hc,
+                capture_snapshots=capture_snapshots,
+                gdn_snap_out=gdn_snap_dict,
+                idx_snap_out=idx_snap_dict,
+                ple_snap_out=ple_snap_dict if layer.ple is not None else None,
+                tap_out=tap_box,
             )
             if next_hc is not None:
                 h, pre_pro = res
             else:
                 h, pre_pro = res, None
+            if tap_box:
+                captured_taps[i - 1] = tap_box[0]
+            if tap_order and tap_mode == "layer_output_mean" and i in tap_set:
+                captured_taps[i] = mx.mean(h.reshape(B, T, self.config.hc_count, self.config.hidden_size), axis=2)
 
         if pre_pro is not None:
-            return self.hyper_connection_mixer.forward_from_prologue(h, pre_pro[0], pre_pro[1])
-        return self.hyper_connection_mixer(h)
+            h_out = self.hyper_connection_mixer.forward_from_prologue(h, pre_pro[0], pre_pro[1])
+        else:
+            h_out = self.hyper_connection_mixer(h)
+        return _finalize_output(h_out)
 
     def __call__(
         self,
@@ -2319,6 +2645,7 @@ def load_coastline_qwen4(
     *,
     safetensors_path: Optional[str | Path] = None,
     engram_mode: str = "auto",
+    kv_quant: str = "bf16",
     use_soa: bool = True,
     use_indexed_moe: bool = True,
     use_fused_hc: bool = True,
@@ -2342,7 +2669,7 @@ def load_coastline_qwen4(
     dec_path, eng_path = resolve_qwen4_weight_paths(mdir, safetensors_path=safetensors_path)
 
     engram_tbl = Qwen4Q4_0EngramTable(eng_path, mode=eff_engram_mode) if (load_engram and eng_path is not None and eng_path.exists()) else None
-    model = CoastlineQwen4Model(cfg, engram_table=engram_tbl)
+    model = CoastlineQwen4Model(cfg, engram_table=engram_tbl, kv_quant=kv_quant)
 
     weights, metadata = mx.load(str(dec_path), return_metadata=True)
     manifest = json.loads(metadata["manifest_json"])
@@ -2561,7 +2888,7 @@ def load_coastline_qwen4(
     if verbose:
         print(
             f"[Coastline Qwen4] Loaded {cfg.num_hidden_layers}L in {load_sec:.2f}s | "
-            f"engram={eff_engram_mode} | megakernel={use_megakernel} | "
+            f"engram={eff_engram_mode} | kv={model.kv_quant} | megakernel={use_megakernel} | "
             f"active={active_gb:.2f} GB | peak={peak_gb:.2f} GB"
         )
     info = {
@@ -2570,6 +2897,7 @@ def load_coastline_qwen4(
         "active_ram_gb": active_gb,
         "peak_ram_gb": peak_gb,
         "engram_mode": eff_engram_mode,
+        "kv_quant": model.kv_quant,
         "use_soa": use_soa,
         "use_indexed_moe": use_indexed_moe,
         "use_megakernel": use_megakernel,

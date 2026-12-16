@@ -593,7 +593,7 @@ def test_qwen4_moe_prefill_hybrid_and_small_b_parity() -> None:
         soa = repack_lane_soa_mlx(packed, m, n, bpw)
         x = mx.array(rng.standard_normal((b_sz, n)).astype(np.float32))
         w_dense = unpack_soa_to_dense_mlx(soa, lut, m, n, bpw, out_dtype=mx.float32)
-        ref = mx.matmul(x, w_dense.T) * alpha.astype(mx.float32)
+        ref = mx.matmul(x.astype(mx.float16).astype(mx.float32), w_dense.T) * alpha.astype(mx.float32)
         got = cquant_gemm_small_b_soa(x, soa, lut, alpha, m, n, bpw, num_sg=2)
         mx.eval(ref, got)
         ref_np = np.asarray(ref, dtype=np.float32)
@@ -678,6 +678,79 @@ def test_qwen4_moe_prefill_hybrid_and_small_b_parity() -> None:
         assert np.linalg.norm(np.asarray(g_sg[off : off + ln]) - gr) / np.linalg.norm(gr) < 2e-3
         assert np.linalg.norm(np.asarray(u_sg[off : off + ln]) - ur) / np.linalg.norm(ur) < 2e-3
         assert np.linalg.norm(np.asarray(d_sg[off : off + ln]) - dr) / np.linalg.norm(dr) < 2e-3
+
+    # 4. Zero-sync pure-GPU small-B MoE (`cquant_moe_small_b_gpu_soa`, B=8 with both cnt<=4 and cnt>=5)
+    from coastline_mlx.qwen4.basis import fused_moe_rht512_swiglu_rht512, get_qwen4_basis
+    from coastline_mlx.qwen4.gemv import cquant_moe_small_b_gpu_soa
+
+    n_exp = 256
+    h_dim, inter_dim = 512, 512
+    g_pk_256 = mx.array(rng.integers(0, 256, size=(n_exp, (inter_dim // 16) * (h_dim // 16), 64), dtype=np.uint8))
+    u_pk_256 = mx.array(rng.integers(0, 256, size=(n_exp, (inter_dim // 16) * (h_dim // 16), 64), dtype=np.uint8))
+    d_pk_256 = mx.array(rng.integers(0, 256, size=(n_exp, (h_dim // 16) * (inter_dim // 16), 96), dtype=np.uint8))
+    g_soa_256 = repack_lane_soa_mlx(g_pk_256, inter_dim, h_dim, 2.0)
+    u_soa_256 = repack_lane_soa_mlx(u_pk_256, inter_dim, h_dim, 2.0)
+    d_soa_256 = repack_lane_soa_mlx(d_pk_256, h_dim, inter_dim, 3.0)
+    g_lut_256 = mx.array(rng.standard_normal((2, 4096)).astype(np.float16))
+    u_lut_256 = mx.array(rng.standard_normal((2, 4096)).astype(np.float16))
+    d_lut_256 = mx.array(rng.standard_normal((2, 4096)).astype(np.float16))
+    g_al_256 = mx.array((0.04 + 0.01 * np.abs(rng.standard_normal((n_exp, inter_dim)))).astype(np.float16))
+    u_al_256 = mx.array((0.04 + 0.01 * np.abs(rng.standard_normal((n_exp, inter_dim)))).astype(np.float16))
+    d_al_256 = mx.array((0.04 + 0.01 * np.abs(rng.standard_normal((n_exp, h_dim)))).astype(np.float16))
+    cid_256 = mx.array(rng.integers(0, 2, size=(n_exp,), dtype=np.uint8))
+    b_i_l = get_qwen4_basis(inter_dim, 11)
+    b_i_r = get_qwen4_basis(inter_dim, 17)
+    x_sb = mx.array(rng.standard_normal((8, h_dim)).astype(np.float16))
+    # Force expert 7 on 6 tokens (hits sgmm8 cnt>=5!), expert 12 on 2 tokens, others on 1 token
+    top_idx_np = np.zeros((8, 8), dtype=np.int32)
+    for t in range(8):
+        row_e = [7] if t < 6 else [200 + t]
+        if t < 2:
+            row_e.append(12)
+        nxt = 20 + t * 8
+        while len(row_e) < 8:
+            row_e.append(nxt)
+            nxt += 1
+        top_idx_np[t] = row_e
+    top_val_np = rng.uniform(0.05, 0.25, size=(8, 8)).astype(np.float32)
+    top_val_np /= top_val_np.sum(axis=-1, keepdims=True)
+    top_idx_mx = mx.array(top_idx_np)
+    top_val_mx = mx.array(top_val_np)
+
+    got_sb = cquant_moe_small_b_gpu_soa(
+        x_sb, top_idx_mx, top_val_mx, b_i_l.signs, b_i_r.signs,
+        g_soa_256, g_lut_256, g_al_256, cid_256,
+        u_soa_256, u_lut_256, u_al_256, cid_256,
+        d_soa_256, d_lut_256, d_al_256, cid_256,
+    )
+    got_sb2 = cquant_moe_small_b_gpu_soa(
+        x_sb, top_idx_mx, top_val_mx, b_i_l.signs, b_i_r.signs,
+        g_soa_256, g_lut_256, g_al_256, cid_256,
+        u_soa_256, u_lut_256, u_al_256, cid_256,
+        d_soa_256, d_lut_256, d_al_256, cid_256,
+    )
+    ref_sb = np.zeros((8, h_dim), dtype=np.float32)
+    uniq = np.unique(top_idx_np)
+    e_mx = mx.array(uniq, dtype=mx.int32)
+    wg_u = unpack_soa_experts_batch_to_dense_mlx(g_soa_256, g_lut_256, g_al_256, cid_256, e_mx, inter_dim, h_dim, 2.0, mx.float32)
+    wu_u = unpack_soa_experts_batch_to_dense_mlx(u_soa_256, u_lut_256, u_al_256, cid_256, e_mx, inter_dim, h_dim, 2.0, mx.float32)
+    wd_u = unpack_soa_experts_batch_to_dense_mlx(d_soa_256, d_lut_256, d_al_256, cid_256, e_mx, h_dim, inter_dim, 3.0, mx.float32)
+    emap = {int(e): i for i, e in enumerate(uniq)}
+    for t in range(8):
+        xt = x_sb[t : t + 1].astype(mx.float32)
+        for r in range(8):
+            ei = emap[int(top_idx_np[t, r])]
+            gr = mx.matmul(xt, wg_u[ei].T)
+            ur = mx.matmul(xt, wu_u[ei].T)
+            mr = fused_moe_rht512_swiglu_rht512(gr, ur, b_i_l.signs, b_i_r.signs, out_dtype=mx.float16).astype(mx.float32)
+            dr = mx.matmul(mr, wd_u[ei].T)
+            mx.eval(dr)
+            ref_sb[t] += np.asarray(dr, dtype=np.float32)[0] * top_val_np[t, r]
+    mx.eval(got_sb, got_sb2)
+    got_np = np.asarray(got_sb, dtype=np.float32)
+    assert np.array_equal(got_np, np.asarray(got_sb2, dtype=np.float32)), "small_b_gpu_soa must be bit-deterministic!"
+    rel_sb = float(np.linalg.norm(got_np - ref_sb) / max(np.linalg.norm(ref_sb), 1e-9))
+    assert rel_sb < 2e-3, f"small_b_gpu_soa rel_l2={rel_sb}"
 
 
 def test_qsa_incremental_pooled_cache_bit_exact() -> None:
