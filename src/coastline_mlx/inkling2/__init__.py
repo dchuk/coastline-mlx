@@ -40,6 +40,11 @@ from coastline_mlx.inkling2.gemv import (
     var_tg8k_moe_gate_up_dedup_smallb,
     var_unpack_indices,
 )
+from coastline_mlx.inkling2.kv_tq4 import (
+    TQ4VisitKVCache,
+    tq4_inkling_decode,
+    tq4_inkling_prefill,
+)
 from coastline_mlx.inkling2.model import (
     DSPARK_TAP_VISITS,
     CoastlineInkling2Cache,
@@ -51,9 +56,12 @@ from coastline_mlx.inkling2.model import (
     VisitKVCache,
     load_coastline_inkling2,
     resolve_inkling2_weight_path,
+    resolve_inkling_kv_quant,
 )
 from coastline_mlx.inkling2.speculator import (
     CoastlineInkling2Drafter,
+    Inkling2DraftCacheHandle,
+    Inkling2DraftCacheSnapshot,
     Inkling2SpecStats,
     Inkling2StreamStep,
     load_coastline_inkling2_drafter,
@@ -97,6 +105,10 @@ __all__ = [
     "var_tg8k_moe_gate_up_dedup_smallb",
     "var_unpack_indices",
     "VisitKVCache",
+    "TQ4VisitKVCache",
+    "tq4_inkling_decode",
+    "tq4_inkling_prefill",
+    "resolve_inkling_kv_quant",
     "CoastlineInkling2Config",
     "CoastlineInkling2Cache",
     "CoastlineVariableLinear",
@@ -106,6 +118,8 @@ __all__ = [
     "resolve_inkling2_weight_path",
     "load_coastline_inkling2",
     "CoastlineInkling2Drafter",
+    "Inkling2DraftCacheHandle",
+    "Inkling2DraftCacheSnapshot",
     "Inkling2StreamStep",
     "Inkling2SpecStats",
     "load_coastline_inkling2_drafter",

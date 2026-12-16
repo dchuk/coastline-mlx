@@ -19,6 +19,7 @@ from typing import Optional, Tuple
 
 import mlx.core as mx
 
+from coastline_mlx.inkling2.aosoa import resolve_inkling_opt_flag
 from coastline_mlx.inkling2.basis import BASIS_METAL_HEADER, unitary_small_mx
 
 _INV_SQRT_2304 = 1.0 / 48.0
@@ -2301,6 +2302,243 @@ def _get_gqa_online_softmax_rel_kernel(is_ring: bool, apply_log_scale: bool):
     )
 
 
+_GQA_SPLITK_BS = 256
+_GQA_SPLITK_SG = 8
+
+
+def _gqa_shared_kv_body(is_ring: bool, apply_log_scale: bool, single_block: bool) -> str:
+    """Shared-KV (G=3 Q-heads per KV-head) + Split-K (BS=256, SG=8) GQA body with on-the-fly dot16 rel bias."""
+    phys_idx = "(oldest + ki) & 1023" if is_ring else "ki"
+    dist_check = "if (dist >= 1024) continue;" if is_ring else ""
+    ls_code = r"""
+        if (lane < 16u) {
+            float pos_f = float(q_abs) + 1.0f;
+            float tau = 1.0f + 0.1f * metal::log(max(pos_f * (1.0f / 8192.0f), 1.0f));
+            r0 = float(bfloat16_t(r0 * tau));
+            r1 = float(bfloat16_t(r1 * tau));
+            r2 = float(bfloat16_t(r2 * tau));
+        }
+    """ if apply_log_scale else ""
+    if single_block:
+        blk_hdr = """
+        const uint kv_head = threadgroup_position_in_grid.x; // 0..7
+        const uint t_idx = threadgroup_position_in_grid.y;   // 0..T-1
+        const int start = 0;
+        """
+        epilogue = f"""
+        for (uint c = tid; c < 384u; c += {_GQA_SPLITK_SG * 32}u) {{
+            const uint gh = c >> 7;
+            const uint d = c & 127u;
+            float M0 = -1e30f;
+            for (uint s = 0u; s < {_GQA_SPLITK_SG}u; ++s) M0 = max(M0, tm[s][gh]);
+            float L0 = 0.0f, A0 = 0.0f;
+            for (uint s = 0u; s < {_GQA_SPLITK_SG}u; ++s) {{
+                float w = metal::exp(tm[s][gh] - M0);
+                L0 += tl[s][gh] * w;
+                A0 += ta[s][gh][d] * w;
+            }}
+            const uint head = h0 + gh;
+            const float sink = sinks[ulong(t_idx) * 24ul + ulong(head)];
+            const float M = max(sink, M0);
+            const float w0 = metal::exp(M0 - M);
+            const float L = metal::exp(sink - M) + L0 * w0;
+            const float A = A0 * w0;
+            const ulong g_off = ulong(t_idx) * 3072ul + ulong(head) * 128ul + ulong(d);
+            const float g = 1.0f / (1.0f + metal::exp(-float(gate[g_off])));
+            out[g_off] = float(bfloat16_t(float(bfloat16_t(A / L)) * g));
+        }}
+        """
+    else:
+        blk_hdr = f"""
+        const uint blk = threadgroup_position_in_grid.x;
+        const uint kv_head = threadgroup_position_in_grid.y; // 0..7
+        const uint t_idx = threadgroup_position_in_grid.z;   // 0..T-1
+        const int start = int(blk) * {_GQA_SPLITK_BS};
+        """
+        epilogue = f"""
+        const uint nblocks = threadgroups_per_grid.x;
+        for (uint c = tid; c < 384u; c += {_GQA_SPLITK_SG * 32}u) {{
+            const uint gh = c >> 7;
+            const uint d = c & 127u;
+            float M = -1e30f;
+            for (uint s = 0u; s < {_GQA_SPLITK_SG}u; ++s) M = max(M, tm[s][gh]);
+            float L = 0.0f, A = 0.0f;
+            for (uint s = 0u; s < {_GQA_SPLITK_SG}u; ++s) {{
+                float w = metal::exp(tm[s][gh] - M);
+                L += tl[s][gh] * w;
+                A += ta[s][gh][d] * w;
+            }}
+            const ulong row = (ulong(t_idx) * ulong(nblocks) + ulong(blk)) * 24ul + ulong(h0 + gh);
+            part_acc[row * 128ul + ulong(d)] = A;
+            if (d == 0u) {{
+                part_max[row] = M;
+                part_sum[row] = L;
+            }}
+        }}
+        """
+    return f"""
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint tid = thread_position_in_threadgroup.x;
+
+        const int n_valid = meta[0];
+        const int oldest = meta[1];
+        const int k_start_abs = meta[3];
+        {blk_hdr}
+        const int q_abs = meta[2] + int(t_idx);
+        const int max_ki = min(n_valid, q_abs - k_start_abs + 1);
+        const int end = {"max_ki" if single_block else f"min(start + {_GQA_SPLITK_BS}, max_ki)"};
+        const uint h0 = kv_head * 3u;
+
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+        if (lane < 16u) {{
+            ulong r_base = (ulong(t_idx) * 24ul + ulong(h0)) * 16ul + ulong(lane);
+            ulong s_base = ulong(h0) * 16ul + ulong(lane);
+            r0 = float(r_raw[r_base])        * rel_scale[s_base];
+            r1 = float(r_raw[r_base + 16ul]) * rel_scale[s_base + 16ul];
+            r2 = float(r_raw[r_base + 32ul]) * rel_scale[s_base + 32ul];
+        }}
+        float f0 = min(8.0f / (metal::sqrt(metal::simd_sum(r0 * r0)) + 1e-6f), 1.0f);
+        float f1 = min(8.0f / (metal::sqrt(metal::simd_sum(r1 * r1)) + 1e-6f), 1.0f);
+        float f2 = min(8.0f / (metal::sqrt(metal::simd_sum(r2 * r2)) + 1e-6f), 1.0f);
+        if (lane < 16u) {{
+            r0 = float(bfloat16_t(r0 * f0));
+            r1 = float(bfloat16_t(r1 * f1));
+            r2 = float(bfloat16_t(r2 * f2));
+        }}
+        {ls_code}
+
+        const float scale = 0.08838834764831845f;
+        const ulong q_base = (ulong(t_idx) * 24ul + ulong(h0)) * 128ul;
+        float q0_0 = float(q[q_base + lane])        * scale, q0_1 = float(q[q_base + lane + 32u])  * scale,
+              q0_2 = float(q[q_base + lane + 64u])  * scale, q0_3 = float(q[q_base + lane + 96u])  * scale;
+        float q1_0 = float(q[q_base + 128ul + lane])       * scale, q1_1 = float(q[q_base + 128ul + lane + 32u]) * scale,
+              q1_2 = float(q[q_base + 128ul + lane + 64u]) * scale, q1_3 = float(q[q_base + 128ul + lane + 96u]) * scale;
+        float q2_0 = float(q[q_base + 256ul + lane])       * scale, q2_1 = float(q[q_base + 256ul + lane + 32u]) * scale,
+              q2_2 = float(q[q_base + 256ul + lane + 64u]) * scale, q2_3 = float(q[q_base + 256ul + lane + 96u]) * scale;
+
+        float m0 = -1e30f, l0 = 0.0f, o0_0 = 0.0f, o0_1 = 0.0f, o0_2 = 0.0f, o0_3 = 0.0f;
+        float m1 = -1e30f, l1 = 0.0f, o1_0 = 0.0f, o1_1 = 0.0f, o1_2 = 0.0f, o1_3 = 0.0f;
+        float m2 = -1e30f, l2 = 0.0f, o2_0 = 0.0f, o2_1 = 0.0f, o2_2 = 0.0f, o2_3 = 0.0f;
+
+        for (int ki = start + int(sg); ki < end; ki += {_GQA_SPLITK_SG}) {{
+            int dist = q_abs - (k_start_abs + ki);
+            {dist_check}
+            int phys = {phys_idx};
+            ulong kv_off = (ulong(phys) * 8ul + ulong(kv_head)) * 128ul;
+            float k0 = float(k_cache[kv_off + lane]);
+            float k1 = float(k_cache[kv_off + lane + 32u]);
+            float k2 = float(k_cache[kv_off + lane + 64u]);
+            float k3 = float(k_cache[kv_off + lane + 96u]);
+
+            float p0 = q0_0 * k0 + q0_1 * k1 + q0_2 * k2 + q0_3 * k3;
+            float p1 = q1_0 * k0 + q1_1 * k1 + q1_2 * k2 + q1_3 * k3;
+            float p2 = q2_0 * k0 + q2_1 * k1 + q2_2 * k2 + q2_3 * k3;
+            if (dist >= 0 && dist < 1024 && lane < 16u) {{
+                float rp = rel_proj_t[ulong(dist) * 16ul + ulong(lane)];
+                p0 = metal::fma(r0, rp, p0);
+                p1 = metal::fma(r1, rp, p1);
+                p2 = metal::fma(r2, rp, p2);
+            }}
+            float s0 = metal::simd_sum(p0);
+            float s1 = metal::simd_sum(p1);
+            float s2 = metal::simd_sum(p2);
+
+            float v0 = float(v_cache[kv_off + lane]);
+            float v1 = float(v_cache[kv_off + lane + 32u]);
+            float v2 = float(v_cache[kv_off + lane + 64u]);
+            float v3 = float(v_cache[kv_off + lane + 96u]);
+
+            float nm0 = max(m0, s0), a0 = metal::exp(m0 - nm0), w0 = metal::exp(s0 - nm0);
+            l0 = l0 * a0 + w0;
+            o0_0 = metal::fma(w0, v0, o0_0 * a0); o0_1 = metal::fma(w0, v1, o0_1 * a0);
+            o0_2 = metal::fma(w0, v2, o0_2 * a0); o0_3 = metal::fma(w0, v3, o0_3 * a0);
+            m0 = nm0;
+
+            float nm1 = max(m1, s1), a1 = metal::exp(m1 - nm1), w1 = metal::exp(s1 - nm1);
+            l1 = l1 * a1 + w1;
+            o1_0 = metal::fma(w1, v0, o1_0 * a1); o1_1 = metal::fma(w1, v1, o1_1 * a1);
+            o1_2 = metal::fma(w1, v2, o1_2 * a1); o1_3 = metal::fma(w1, v3, o1_3 * a1);
+            m1 = nm1;
+
+            float nm2 = max(m2, s2), a2 = metal::exp(m2 - nm2), w2 = metal::exp(s2 - nm2);
+            l2 = l2 * a2 + w2;
+            o2_0 = metal::fma(w2, v0, o2_0 * a2); o2_1 = metal::fma(w2, v1, o2_1 * a2);
+            o2_2 = metal::fma(w2, v2, o2_2 * a2); o2_3 = metal::fma(w2, v3, o2_3 * a2);
+            m2 = nm2;
+        }}
+
+        threadgroup float tm[{_GQA_SPLITK_SG}][3];
+        threadgroup float tl[{_GQA_SPLITK_SG}][3];
+        threadgroup float ta[{_GQA_SPLITK_SG}][3][128];
+        if (lane == 0u) {{
+            tm[sg][0] = m0; tm[sg][1] = m1; tm[sg][2] = m2;
+            tl[sg][0] = l0; tl[sg][1] = l1; tl[sg][2] = l2;
+        }}
+        ta[sg][0][lane] = o0_0; ta[sg][0][lane + 32u] = o0_1; ta[sg][0][lane + 64u] = o0_2; ta[sg][0][lane + 96u] = o0_3;
+        ta[sg][1][lane] = o1_0; ta[sg][1][lane + 32u] = o1_1; ta[sg][1][lane + 64u] = o1_2; ta[sg][1][lane + 96u] = o1_3;
+        ta[sg][2][lane] = o2_0; ta[sg][2][lane + 32u] = o2_1; ta[sg][2][lane + 64u] = o2_2; ta[sg][2][lane + 96u] = o2_3;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {epilogue}
+    """
+
+
+@functools.lru_cache(maxsize=None)
+def _get_gqa_shared_kv_single_kernel(is_ring: bool, apply_log_scale: bool):
+    return mx.fast.metal_kernel(
+        name=f"coastline_gqa_sharedkv_1l_r{int(is_ring)}_ls{int(apply_log_scale)}",
+        input_names=["q", "k_cache", "v_cache", "r_raw", "rel_scale", "rel_proj_t", "sinks", "gate", "meta"],
+        output_names=["out"],
+        source=_gqa_shared_kv_body(is_ring, apply_log_scale, single_block=True),
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_gqa_shared_kv_splitk_partials_kernel(is_ring: bool, apply_log_scale: bool):
+    return mx.fast.metal_kernel(
+        name=f"coastline_gqa_sharedkv_sk_p_r{int(is_ring)}_ls{int(apply_log_scale)}",
+        input_names=["q", "k_cache", "v_cache", "r_raw", "rel_scale", "rel_proj_t", "meta"],
+        output_names=["part_max", "part_sum", "part_acc"],
+        source=_gqa_shared_kv_body(is_ring, apply_log_scale, single_block=False),
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_gqa_shared_kv_splitk_combine_kernel():
+    src = r"""
+        const uint head = threadgroup_position_in_grid.x;  // 0..23
+        const uint t_idx = threadgroup_position_in_grid.y; // 0..T-1
+        const uint d = thread_position_in_threadgroup.x;   // 0..127
+        const uint nblocks = uint(part_max_shape[1]);
+        const float sink = sinks[ulong(t_idx) * 24ul + ulong(head)];
+        float M = sink;
+        for (uint b = 0u; b < nblocks; ++b) {
+            ulong row = (ulong(t_idx) * ulong(nblocks) + ulong(b)) * 24ul + ulong(head);
+            M = max(M, part_max[row]);
+        }
+        float L = metal::exp(sink - M);
+        float A = 0.0f;
+        for (uint b = 0u; b < nblocks; ++b) {
+            ulong row = (ulong(t_idx) * ulong(nblocks) + ulong(b)) * 24ul + ulong(head);
+            float w = metal::exp(part_max[row] - M);
+            L += part_sum[row] * w;
+            A += part_acc[row * 128ul + ulong(d)] * w;
+        }
+        const ulong g_off = ulong(t_idx) * 3072ul + ulong(head) * 128ul + ulong(d);
+        const float g = 1.0f / (1.0f + metal::exp(-float(gate[g_off])));
+        out[g_off] = float(bfloat16_t(float(bfloat16_t(A / L)) * g));
+    """
+    return mx.fast.metal_kernel(
+        name="coastline_gqa_sharedkv_sk_comb",
+        input_names=["part_max", "part_sum", "part_acc", "sinks", "gate"],
+        output_names=["out"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
 def gqa_online_decode_rel(
     q: mx.array,
     k_cache: mx.array,
@@ -2321,6 +2559,35 @@ def gqa_online_decode_rel(
     """Online-softmax GQA with on-the-fly `dot16` relative bias (zero `[B,24,1024]` DRAM traffic!)."""
     t = int(q.shape[0])
     meta = meta_mx if meta_mx is not None else mx.array([int(n_valid), int(oldest), int(q_start_abs), int(k_start_abs)], dtype=mx.int32)
+    if resolve_inkling_opt_flag("COASTLINE_INKLING_G13_GQA"):
+        apply_ls = not is_ring
+        nt = _GQA_SPLITK_SG * 32
+        if int(n_valid) <= _GQA_SPLITK_BS:
+            k1 = _get_gqa_shared_kv_single_kernel(is_ring, apply_ls)
+            return k1(
+                inputs=[q, k_cache, v_cache, r_raw, rel_scale, rel_proj_t, sinks, gate, meta],
+                grid=(8 * nt, t, 1),
+                threadgroup=(nt, 1, 1),
+                output_shapes=[(t, 3072)],
+                output_dtypes=[mx.float32],
+            )[0]
+        nblocks = (int(n_valid) + _GQA_SPLITK_BS - 1) // _GQA_SPLITK_BS
+        kp = _get_gqa_shared_kv_splitk_partials_kernel(is_ring, apply_ls)
+        pm, ps, pa = kp(
+            inputs=[q, k_cache, v_cache, r_raw, rel_scale, rel_proj_t, meta],
+            grid=(nblocks * nt, 8, t),
+            threadgroup=(nt, 1, 1),
+            output_shapes=[(t, nblocks, 24), (t, nblocks, 24), (t, nblocks, 24, 128)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        kc = _get_gqa_shared_kv_splitk_combine_kernel()
+        return kc(
+            inputs=[pm, ps, pa, sinks, gate],
+            grid=(24 * 128, t, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(t, 3072)],
+            output_dtypes=[mx.float32],
+        )[0]
     k = _get_gqa_online_softmax_rel_kernel(is_ring, apply_log_scale=not is_ring)
     return k(
         inputs=[
@@ -2790,6 +3057,254 @@ def fused_attnres_rowpar_msggate_norm_mix2304_nblk(
         output_dtypes=[mx.bfloat16, mx.float32],
     )
     return out_raw, out_mix
+
+
+def fused_attnres_matmul_msggate_norm_mix2304_nblk(
+    state_list,
+    query: mx.array,
+    msgs: mx.array,
+    down_w: mx.array,
+    fg_w: mx.array,
+    norm_w: mx.array,
+    perm: mx.array,
+    signs: mx.array,
+    *,
+    n_gates: int,
+    shared_query: bool,
+    shared_norm_w: bool,
+) -> Tuple[mx.array, mx.array]:
+    """Matrix-unit prefill (`T > 7`) BlockAttnRes + MessageGate + RMSNorm + Mix2304 (~30x faster than scalar loop!)."""
+    n_blk = len(state_list)
+    t = int(state_list[0].shape[0])
+    k_prep = _get_zero_stack_ar_prep_mg_kernel(n_blk, n_gates, shared_query)
+    h_out, hm_bf16 = k_prep(
+        inputs=[*state_list, query, msgs],
+        grid=(n_gates * 288, t, 1),
+        threadgroup=(288, 1, 1),
+        output_shapes=[(t, n_gates, 2304), (t, n_gates, 4608)],
+        output_dtypes=[mx.float32, mx.bfloat16],
+    )
+    # Batched matrix-unit rank-64 down + forget/gain projections across all `n_gates`
+    hm_g = hm_bf16.swapaxes(0, 1)  # [n_gates, T, 4608] bf16
+    dn_3d = down_w.reshape(n_gates, 64, 4608)
+    z_bf16 = mx.matmul(hm_g, dn_3d.swapaxes(-1, -2))  # [n_gates, T, 64] bf16
+    fg_3d = fg_w.reshape(n_gates, 4608, 64)  # interleaved [forget_row, gain_row] per channel
+    fg_out = mx.matmul(z_bf16, fg_3d.swapaxes(-1, -2)).astype(mx.float32).reshape(n_gates, t, 2304, 2)
+    fa = fg_out[..., 0].swapaxes(0, 1)  # [T, n_gates, 2304] fp32
+    ga = fg_out[..., 1].swapaxes(0, 1)  # [T, n_gates, 2304] fp32
+    y_gated = (1.0 - mx.tanh(fa)) * h_out + mx.tanh(ga) * msgs
+    k_nm = _get_fused_norm_mix2304_nway_kernel(n_gates, shared_norm_w)
+    out_raw, out_mix = k_nm(
+        inputs=[y_gated, norm_w, perm, signs],
+        grid=(n_gates * 288, t, 1),
+        threadgroup=(288, 1, 1),
+        output_shapes=[(t, n_gates, 2304), (t, n_gates, 2304)],
+        output_dtypes=[mx.bfloat16, mx.float32],
+    )
+    return out_raw, out_mix
+
+
+# ---------------------------------------------------------------------------
+# 11b. Flash Prefill GQA with In-Kernel Relative Position Bias + Query Sink
+#      (Adapted from ml-explore/mlx-lm#2086 & Neywa-Labs/mlx-vlm#2805:
+#       0 [H, T, S] additive bias mask allocation, 0 K/V sink concat!)
+# ---------------------------------------------------------------------------
+
+_FLASH_PREFILL_REL_SINK_SOURCE = r"""
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr int BQ = 32;
+    constexpr int BK = 16;
+    constexpr int TG = 128;
+    constexpr int D = 128;
+    constexpr int HQ = 24;
+    constexpr int HKV = 8;
+    constexpr int LDK = BK + 8;
+    constexpr int LDV = D + 8;
+
+    const int L = sizes[0];
+    const int S = sizes[1];
+    const int q_minus_k = sizes[2]; // q_start_abs - k_start_abs
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const int head = int(threadgroup_position_in_grid.y);
+    const int kv_head = head / 3;
+    const int q0 = int(threadgroup_position_in_grid.x) * BQ;
+    const float qscale = 0.08838834764831845f * LOG2E; // (1/sqrt(128)) * log2(e)
+
+    // Apple Silicon simdgroup_matrix 8x8 lane mapping
+    const short fm = ((lane / 4) & 4) + (lane / 2) % 4;
+    const short fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
+    const int row = q0 + int(sg) * 8 + fm;
+    const bool row_ok = row < L;
+    const int diag = q_minus_k + row;
+
+    threadgroup half Ks[D * LDK];
+    threadgroup half Vs[BK * LDV];
+
+    simdgroup_half8x8 q_frag[D / 8];
+    for (int db = 0; db < D / 8; ++db) {
+        half2 qv = half2(0.0h);
+        if (row_ok) {
+            const device bfloat16_t* qp = q + (size_t(row) * HQ + head) * D + db * 8 + fn;
+            qv = half2(float(qp[0]), float(qp[1]));
+        }
+        q_frag[db].thread_elements()[0] = qv.x;
+        q_frag[db].thread_elements()[1] = qv.y;
+    }
+
+    simdgroup_float8x8 acc[D / 8];
+    for (int db = 0; db < D / 8; ++db) {
+        acc[db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    float row_max = row_ok ? sinks[row * HQ + head] * LOG2E : 0.0f;
+    float row_sum = 1.0f;
+    const int bias_row = row_ok ? row : 0;
+    const device float* bias = rel + (size_t(bias_row) * HQ + head) * R;
+
+    const int first_diag = q_minus_k + q0;
+    const int last_diag = min(S - 1, q_minus_k + min(q0 + BQ, L) - 1);
+    const int first_key = WINDOW > 0 ? max(0, first_diag - WINDOW + 1) : 0;
+
+    for (int k0 = (first_key / BK) * BK; k0 <= last_diag; k0 += BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int c = int(tid); c < BK * (D / 8); c += TG) {
+            const int r = c / (D / 8);
+            const int col = (c % (D / 8)) * 8;
+            const int key = k0 + r;
+            half kf[8] = {0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h};
+            half vf[8] = {0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h};
+            if (key < S) {
+                const device T_KV* krow = k + (size_t(key) * HKV + kv_head) * D + col;
+                const device T_KV* vrow = v + (size_t(key) * HKV + kv_head) * D + col;
+                for (int j = 0; j < 8; ++j) {
+                    kf[j] = half(float(krow[j]));
+                    vf[j] = half(float(vrow[j]));
+                }
+            }
+            for (int j = 0; j < 8; ++j) {
+                Ks[(col + j) * LDK + r] = kf[j];
+                Vs[r * LDV + col + j] = vf[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (q0 + int(sg) * 8 >= L) {
+            continue;
+        }
+
+        simdgroup_float8x8 scores[BK / 8];
+        for (int kb = 0; kb < BK / 8; ++kb) {
+            scores[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (int db = 0; db < D / 8; ++db) {
+                simdgroup_half8x8 k_frag;
+                simdgroup_load(k_frag, Ks + db * 8 * LDK + kb * 8, LDK);
+                simdgroup_multiply_accumulate(scores[kb], q_frag[db], k_frag, scores[kb]);
+            }
+        }
+
+        float tile_max = -INFINITY;
+        for (int kb = 0; kb < BK / 8; ++kb) {
+            for (int e = 0; e < 2; ++e) {
+                const int key = k0 + kb * 8 + fn + e;
+                const int d = diag - key;
+                const bool visible = row_ok && key < S && d >= 0 && (WINDOW == 0 || d < WINDOW);
+                float s = -INFINITY;
+                if (visible) {
+                    s = scores[kb].thread_elements()[e] * qscale;
+                    if (d < R) {
+                        s += bias[d] * LOG2E;
+                    }
+                }
+                scores[kb].thread_elements()[e] = s;
+                tile_max = max(tile_max, s);
+            }
+        }
+        tile_max = max(tile_max, metal::simd_shuffle_xor(tile_max, ushort(1)));
+        tile_max = max(tile_max, metal::simd_shuffle_xor(tile_max, ushort(8)));
+        const float new_max = max(row_max, tile_max);
+        const float factor = metal::fast::exp2(row_max - new_max);
+        float tile_sum = 0.0f;
+        simdgroup_half8x8 probs[BK / 8];
+        for (int kb = 0; kb < BK / 8; ++kb) {
+            for (int e = 0; e < 2; ++e) {
+                const float p = metal::fast::exp2(scores[kb].thread_elements()[e] - new_max);
+                probs[kb].thread_elements()[e] = half(p);
+                tile_sum += p;
+            }
+        }
+        tile_sum += metal::simd_shuffle_xor(tile_sum, ushort(1));
+        tile_sum += metal::simd_shuffle_xor(tile_sum, ushort(8));
+        row_sum = row_sum * factor + tile_sum;
+        row_max = new_max;
+
+        for (int db = 0; db < D / 8; ++db) {
+            acc[db].thread_elements()[0] *= factor;
+            acc[db].thread_elements()[1] *= factor;
+            for (int kb = 0; kb < BK / 8; ++kb) {
+                simdgroup_half8x8 v_frag;
+                simdgroup_load(v_frag, Vs + kb * 8 * LDV + db * 8, LDV);
+                simdgroup_multiply_accumulate(acc[db], probs[kb], v_frag, acc[db]);
+            }
+        }
+    }
+
+    if (row_ok) {
+        device bfloat16_t* op = out + (size_t(row) * HQ + head) * D;
+        const float inv_s = 1.0f / row_sum;
+        for (int db = 0; db < D / 8; ++db) {
+            op[db * 8 + fn]     = bfloat16_t(acc[db].thread_elements()[0] * inv_s);
+            op[db * 8 + fn + 1] = bfloat16_t(acc[db].thread_elements()[1] * inv_s);
+        }
+    }
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _get_flash_prefill_gqa_rel_sink_kernel():
+    return mx.fast.metal_kernel(
+        name="coastline_flash_prefill_gqa_rel_sink",
+        input_names=["q", "k", "v", "rel", "sinks", "sizes"],
+        output_names=["out"],
+        header="#include <metal_simdgroup_matrix>\n",
+        source=_FLASH_PREFILL_REL_SINK_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def flash_prefill_gqa_rel_sink(
+    q: mx.array,           # [T, 24, 128] bf16
+    k_all: mx.array,       # [S, 8, 128] fp16 or bf16
+    v_all: mx.array,       # [S, 8, 128] fp16 or bf16
+    rel_logits: mx.array,  # [T, 24, R] fp32
+    sinks: mx.array,       # [T, 24] fp32
+    q_start_abs: int,
+    k_start_abs: int,
+    is_sliding: bool,
+    window: int,
+    rel_extent: int,
+) -> mx.array:
+    """Flash prefill GQA with in-kernel relative bias & query sink (0 [24, T, S] mask, 0 K/V sink copy!)."""
+    t = int(q.shape[0])
+    s = int(k_all.shape[0])
+    kv_dtype = k_all.dtype if k_all.dtype in (mx.float16, mx.bfloat16) else mx.float16
+    k_in = k_all if k_all.dtype == kv_dtype else k_all.astype(kv_dtype)
+    v_in = v_all if v_all.dtype == kv_dtype else v_all.astype(kv_dtype)
+    q_in = q if q.dtype == mx.bfloat16 else q.astype(mx.bfloat16)
+    rel_in = rel_logits if rel_logits.dtype == mx.float32 else rel_logits.astype(mx.float32)
+    sinks_in = sinks if sinks.dtype == mx.float32 else sinks.astype(mx.float32)
+    sizes = mx.array([t, s, int(q_start_abs) - int(k_start_abs)], dtype=mx.int32)
+    win = int(window) if is_sliding else 0
+    k = _get_flash_prefill_gqa_rel_sink_kernel()
+    out = k(
+        inputs=[q_in, k_in, v_in, rel_in, sinks_in, sizes],
+        template=[("T_KV", kv_dtype), ("R", int(rel_extent)), ("WINDOW", win)],
+        grid=(((t + 31) // 32) * 128, 24, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(t, 3072)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
 
 
 # Heterogeneous 1-Launch QG + KV Post-Proj with Direct FP16 KV Output (-48 launches + -96 fp16 casts!)
@@ -3516,6 +4031,8 @@ def fused_markov_q4_softcap_argmax_prob(
 
 __all__ = [
     "dynamic_short_conv",
+    "flash_prefill_gqa_rel_sink",
+    "fused_attnres_matmul_msggate_norm_mix2304_nblk",
     "fused_attnres_msggate_norm_mix2304",
     "fused_attnres_norm_mix2304_nblk",
     "fused_attnres_rowpar_msggate_norm_mix2304",

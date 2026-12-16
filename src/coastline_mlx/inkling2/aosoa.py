@@ -16,6 +16,7 @@ Hardware architecture (Apple M4 Max `applegpu_g16s`, 40 GPU cores, 32 KB TG SRAM
 from __future__ import annotations
 
 import functools
+import os
 from typing import Optional, Tuple
 
 import mlx.core as mx
@@ -25,6 +26,12 @@ from coastline_mlx.inkling2.gemv import (
     QUAD_BITS,
     VAR_DECODE_METAL_HEADER,
 )
+from coastline_mlx._device import resolve_g13_bool_flag
+
+
+def resolve_inkling_opt_flag(env_name: str, *, default_on_g13: bool = True) -> bool:
+    """Resolve an Inkling M1/G13 optimization flag (`auto`/unset, `1`/`0`, `true`/`false`, `on`/`off`)."""
+    return resolve_g13_bool_flag(env_name, default_on_g13=default_on_g13)
 
 # ---------------------------------------------------------------------------
 # 1. Zero-Padding Load-Time GPU Repack Kernels (~135 ms for full 5.49 GB)
@@ -410,6 +417,103 @@ def aosoa_u4_unpack_dense_f16(packed: mx.array, lut: mx.array, row_alpha: mx.arr
     )[0]
 
 
+_U4_300_STEP4_COMPACT_HEADER = r"""
+template <uint B>
+static inline void step4_u4_1ptr(
+    uint x0, uint x1, uint x2, ushort prev1, const threadgroup half* lp,
+    const device float* x_base, uint k_base, uint n_cols,
+    thread float2* a0, thread float2* a1)
+{
+    uint us[4] = {
+        x0 >> 8,
+        ((x0 & 0xFFu) << 16) | (x1 >> 16),
+        ((x1 & 0xFFFFu) << 8) | (x2 >> 24),
+        x2 & 0xFFFFFFu
+    };
+    #pragma clang loop unroll(disable)
+    for (uint t = 0u; t < 4u; ++t) {
+        uint _u = us[t];
+        uint _up = metal::simd_shuffle(_u, prev1);
+        half2 w01 = half2(lp[((_up & 0x1FFu) << 3) | (_u >> 21)], lp[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)]);
+        half2 w23 = half2(lp[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)], lp[(_u >> 12) & 0xFFFu]);
+        half2 w45 = half2(lp[(_u >> 9) & 0xFFFu], lp[(_u >> 6) & 0xFFFu]);
+        half2 w67 = half2(lp[(_u >> 3) & 0xFFFu], lp[_u & 0xFFFu]);
+        uint ko = k_base + t * 16u;
+        for (uint j = 0u; j < B; ++j) {
+            const device float* pj = x_base + ulong(j) * ulong(n_cols) + ulong(ko);
+            float4 va = *reinterpret_cast<const device float4*>(pj);
+            float4 vb = *reinterpret_cast<const device float4*>(pj + 4u);
+            a0[j] = metal::fma(float2(w01), va.xy, a0[j]);
+            a1[j] = metal::fma(float2(w23), va.zw, a1[j]);
+            a0[j] = metal::fma(float2(w45), vb.xy, a0[j]);
+            a1[j] = metal::fma(float2(w67), vb.zw, a1[j]);
+        }
+    }
+}
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _get_aosoa_u4_dense_gemv_compact_kernel(b_const: int, num_sg: int, softcap_vocab: int):
+    """Low-register 1-pointer compact `t=0..3` AoSoA-32 3.00 bpw GEMV (0.00e+00 exact, avoids G13 register spill)."""
+    nt = num_sg * 32
+    if softcap_vocab > 0:
+        cap_expr = f"(row >= {softcap_vocab}u) ? -INFINITY : (30.0f * metal::precise::tanh(val * (1.0f / 30.0f)))"
+    else:
+        cap_expr = "val"
+    src = f"""
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const ushort prev1 = ushort((lane + 31u) & 31u);
+        threadgroup half tg_lut[4096];
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
+        threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_lut);
+        for (uint i = tid; i < 512u; i += {nt}u) d4[i] = s4[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint m_tile = threadgroup_position_in_grid.x * {num_sg}u + sg;
+        const uint m_rows = uint(row_alpha_shape[0]);
+        if (m_tile * 16u >= m_rows) return;
+        const uint n_cols = uint(x_shape[1]);
+        const uint n_sb = n_cols >> 8;
+        const uint local_r = lane >> 1;
+        const uint local_c0 = (lane & 1u) << 3;
+        const uint row = m_tile * 16u + local_r;
+        float2 a0[{b_const}], a1[{b_const}];
+        for (uint j = 0u; j < {b_const}u; ++j) {{ a0[j] = 0.0f; a1[j] = 0.0f; }}
+        const device float* xb = x + local_c0;
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(packed) + ulong(m_tile) * ulong(n_sb) * 96ul + ulong(lane);
+        for (uint sb = 0u; sb < n_sb; ++sb) {{
+            uint4 c0 = w4[0]; uint4 c1 = w4[32]; uint4 c2 = w4[64];
+            uint k_sb = sb * 256u;
+            step4_u4_1ptr<{b_const}u>(c0.x, c0.y, c0.z, prev1, tg_lut, xb, k_sb,        n_cols, a0, a1);
+            step4_u4_1ptr<{b_const}u>(c0.w, c1.x, c1.y, prev1, tg_lut, xb, k_sb +  64u, n_cols, a0, a1);
+            step4_u4_1ptr<{b_const}u>(c1.z, c1.w, c2.x, prev1, tg_lut, xb, k_sb + 128u, n_cols, a0, a1);
+            step4_u4_1ptr<{b_const}u>(c2.y, c2.z, c2.w, prev1, tg_lut, xb, k_sb + 192u, n_cols, a0, a1);
+            w4 += 96u;
+        }}
+        float alpha = float(row_alpha[row]);
+        for (uint j = 0u; j < {b_const}u; ++j) {{
+            float2 s2 = a0[j] + a1[j];
+            float s = s2.x + s2.y;
+            s += metal::simd_shuffle_xor(s, ushort(1));
+            if ((lane & 1u) == 0u) {{
+                float val = s * alpha;
+                out[ulong(j) * ulong(m_rows) + ulong(row)] = {cap_expr};
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_aosoa_u4_dense_1ptr_b{b_const}_sg{num_sg}_sc{softcap_vocab}",
+        input_names=["x", "packed", "lut", "row_alpha"],
+        output_names=["out"],
+        header=_U4_300_STEP4_COMPACT_HEADER,
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
 def aosoa_u4_dense_gemv(
     x: mx.array,
     packed: mx.array,
@@ -426,11 +530,22 @@ def aosoa_u4_dense_gemv(
     b = int(x2.shape[0])
     if b <= 7:
         x32 = x2 if x2.dtype == mx.float32 else x2.astype(mx.float32)
-        num_sg = 8 if m <= 4096 else 2
+        use_g13 = resolve_inkling_opt_flag("COASTLINE_INKLING_G13_DENSE")
+        if use_g13 and b >= 2:
+            if m <= 4096:
+                num_sg = 4 if b <= 2 else 8
+            else:
+                num_sg = 4
+            k = _get_aosoa_u4_dense_gemv_compact_kernel(b, num_sg, int(softcap_vocab))
+        elif use_g13 and b == 1 and m > 4096:
+            num_sg = 4
+            k = _get_aosoa_u4_dense_gemv_kernel(1, num_sg, int(softcap_vocab))
+        else:
+            num_sg = 8 if m <= 4096 else 2
+            k = _get_aosoa_u4_dense_gemv_kernel(b, num_sg, int(softcap_vocab))
         n_mt = m // 16
         n_tg = (n_mt + num_sg - 1) // num_sg
         nt = num_sg * 32
-        k = _get_aosoa_u4_dense_gemv_kernel(b, num_sg, int(softcap_vocab))
         out = k(
             inputs=[x32, packed, lut, row_alpha],
             grid=(n_tg * nt, 1, 1),
@@ -662,6 +777,122 @@ def _get_aosoa_u4_qkvg_rel_sink_kernel(b_const: int, num_sg: int):
     ), tot_tg
 
 
+@functools.lru_cache(maxsize=None)
+def _get_aosoa_u4_qkvg_compact_kernel(b_const: int, num_sg: int):
+    """Low-register 1-pointer compact Q+G+K+V kernel for G13 (`B = 2..7`, avoids 6-ptr register spill)."""
+    nt = num_sg * 32
+    tg_q = (192 + num_sg - 1) // num_sg
+    tg_k = (64 + num_sg - 1) // num_sg
+    tot_tg = 2 * tg_q + 2 * tg_k
+    src = f"""
+        const uint tgx = threadgroup_position_in_grid.x;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const ushort prev1 = ushort((lane + 31u) & 31u);
+        uint local_tg; uint m_rows;
+        const device float* x_in; const device uchar* pk; const device half* pl; const device half* pa; device float* out_p;
+        if (tgx < {tg_q}u) {{
+            local_tg = tgx; m_rows = 3072u; x_in = xq; pk = qb; pl = ql; pa = qa; out_p = q_out;
+        }} else if (tgx < {2 * tg_q}u) {{
+            local_tg = tgx - {tg_q}u; m_rows = 3072u; x_in = xq; pk = gb; pl = gl; pa = ga; out_p = g_out;
+        }} else if (tgx < {2 * tg_q + tg_k}u) {{
+            local_tg = tgx - {2 * tg_q}u; m_rows = 1024u; x_in = xk; pk = kb; pl = kl; pa = ka; out_p = k_out;
+        }} else {{
+            local_tg = tgx - {2 * tg_q + tg_k}u; m_rows = 1024u; x_in = xv; pk = vb; pl = vl; pa = va; out_p = v_out;
+        }}
+        threadgroup half tg_lut[4096];
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(pl);
+        threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_lut);
+        for (uint i = tid; i < 512u; i += {nt}u) d4[i] = s4[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint m_tile = local_tg * {num_sg}u + sg;
+        if (m_tile * 16u >= m_rows) return;
+        const uint local_r = lane >> 1;
+        const uint local_c0 = (lane & 1u) << 3;
+        const uint row = m_tile * 16u + local_r;
+        float2 a0[{b_const}], a1[{b_const}];
+        for (uint j = 0u; j < {b_const}u; ++j) {{ a0[j] = 0.0f; a1[j] = 0.0f; }}
+        const device float* xb = x_in + local_c0;
+        const device uint4* w4 = reinterpret_cast<const device uint4*>(pk) + ulong(m_tile) * 9ul * 96ul + ulong(lane);
+        for (uint sb = 0u; sb < 9u; ++sb) {{
+            uint4 c0 = w4[0]; uint4 c1 = w4[32]; uint4 c2 = w4[64];
+            uint k_sb = sb * 256u;
+            step4_u4_1ptr<{b_const}u>(c0.x, c0.y, c0.z, prev1, tg_lut, xb, k_sb,        2304u, a0, a1);
+            step4_u4_1ptr<{b_const}u>(c0.w, c1.x, c1.y, prev1, tg_lut, xb, k_sb +  64u, 2304u, a0, a1);
+            step4_u4_1ptr<{b_const}u>(c1.z, c1.w, c2.x, prev1, tg_lut, xb, k_sb + 128u, 2304u, a0, a1);
+            step4_u4_1ptr<{b_const}u>(c2.y, c2.z, c2.w, prev1, tg_lut, xb, k_sb + 192u, 2304u, a0, a1);
+            w4 += 96u;
+        }}
+        float alpha = float(pa[row]);
+        for (uint j = 0u; j < {b_const}u; ++j) {{
+            float2 s2 = a0[j] + a1[j];
+            float s = s2.x + s2.y;
+            s += metal::simd_shuffle_xor(s, ushort(1));
+            if ((lane & 1u) == 0u) out_p[ulong(j) * ulong(m_rows) + ulong(row)] = s * alpha;
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_aosoa_u4_qkvg_1ptr_b{b_const}_sg{num_sg}",
+        input_names=["xq", "xk", "xv", "qb", "ql", "qa", "gb", "gl", "ga", "kb", "kl", "ka", "vb", "vl", "va"],
+        output_names=["q_out", "g_out", "k_out", "v_out"],
+        header=_U4_300_STEP4_COMPACT_HEADER,
+        source=src,
+        ensure_row_contiguous=True,
+    ), tot_tg
+
+
+@functools.lru_cache(maxsize=None)
+def _get_rel_sink_bf16_kernel(b_const: int, num_sg: int = 8):
+    """Dedicated 0-TG-SRAM BF16 RelLinear+Sink GEMV (0.00e+00 bit-identical across B=1..7!)."""
+    tg_rs = (408 + num_sg - 1) // num_sg
+    rs_inits = "\n".join(f"float2 r0_{j} = float2(0.0f), r1_{j} = float2(0.0f);" for j in range(b_const))
+    rs_fmas = "\n".join(
+        f"""{{
+            const device bfloat16_t* qx = q_raw + ulong({j}) * 2304ul + c;
+            r0_{j} = metal::fma(float2(float(qx[0]), float(qx[1])), w01, r0_{j});
+            r1_{j} = metal::fma(float2(float(qx[2]), float(qx[3])), w23, r1_{j});
+        }}"""
+        for j in range(b_const)
+    )
+    rs_writes = "\n".join(
+        f"""{{
+            float2 s2 = r0_{j} + r1_{j};
+            float dot = metal::simd_sum(s2.x + s2.y);
+            if (lane == 0u) {{
+                bfloat16_t bv = bfloat16_t(dot);
+                if (rs_row < 384u) r_raw[ulong({j}) * 384ul + ulong(rs_row)] = bv;
+                else sinks[ulong({j}) * 24ul + ulong(rs_row - 384u)] = float(bv);
+            }}
+        }}"""
+        for j in range(b_const)
+    )
+    src = f"""
+        const uint tgx = threadgroup_position_in_grid.x;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint rs_row = tgx * {num_sg}u + sg;
+        if (rs_row >= 408u) return;
+        const device bfloat16_t* wr = rel_sink_w + ulong(rs_row) * 2304ul;
+        {rs_inits}
+        for (uint c = lane * 4u; c < 2304u; c += 128u) {{
+            float2 w01 = float2(float(wr[c]), float(wr[c + 1u]));
+            float2 w23 = float2(float(wr[c + 2u]), float(wr[c + 3u]));
+            {rs_fmas}
+        }}
+        {rs_writes}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_rel_sink_bf16_b{b_const}_sg{num_sg}",
+        input_names=["q_raw", "rel_sink_w"],
+        output_names=["r_raw", "sinks"],
+        source=src,
+        ensure_row_contiguous=True,
+    ), tg_rs
+
+
 def aosoa_u4_dense_qkvg_rel_sink(
     xq: mx.array, xk: mx.array, xv: mx.array,
     q_raw: mx.array, rel_sink_w: mx.array,
@@ -674,6 +905,26 @@ def aosoa_u4_dense_qkvg_rel_sink(
     b = int(xq.shape[0])
     num_sg = 8
     nt = num_sg * 32
+    if b >= 2 and resolve_inkling_opt_flag("COASTLINE_INKLING_G13_DENSE"):
+        # On Apple G13 (M1), decoupling rel_sink (0 TG SRAM, bit-exact across B=1..7)
+        # and using compact 1-pointer QKVG for B >= 2 cuts B=2..6 QKVG+RelSink latency dramatically.
+        k, tot_tg = _get_aosoa_u4_qkvg_compact_kernel(b, num_sg)
+        q, g, kk, v = k(
+            inputs=[xq, xk, xv, qb, ql, qa, gb, gl, ga, kb, kl, ka, vb, vl, va],
+            grid=(tot_tg * nt, 1, 1),
+            threadgroup=(nt, 1, 1),
+            output_shapes=[(b, 3072), (b, 3072), (b, 1024), (b, 1024)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32, mx.float32],
+        )
+        k_rs, tg_rs = _get_rel_sink_bf16_kernel(b, 8)
+        r_raw, sinks = k_rs(
+            inputs=[q_raw, rel_sink_w],
+            grid=(tg_rs * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(b, 24, 16), (b, 24)],
+            output_dtypes=[mx.bfloat16, mx.float32],
+        )
+        return q, g, kk, v, r_raw, sinks
     k, tot_tg = _get_aosoa_u4_qkvg_rel_sink_kernel(b, num_sg)
     q, g, kk, v, r_raw, sinks = k(
         inputs=[xq, xk, xv, q_raw, rel_sink_w, qb, ql, qa, gb, gl, ga, kb, kl, ka, vb, vl, va],
@@ -697,7 +948,6 @@ def _get_aosoa_u4_lm_head_argmax_stage1(b_const: int, num_sg: int, softcap_vocab
     p_args2 = ", ".join(f"p{j} + 128u" for j in range(b_const))
     p_args3 = ", ".join(f"p{j} + 192u" for j in range(b_const))
     adv = " ".join(f"p{j} += 256u;" for j in range(b_const))
-    n_tg_const = (12504 + num_sg - 1) // num_sg
 
     reduce_blocks = []
     for j in range(b_const):
@@ -724,18 +974,20 @@ def _get_aosoa_u4_lm_head_argmax_stage1(b_const: int, num_sg: int, softcap_vocab
                         bv = sh_v[s_i]; bi = sh_i[s_i];
                     }}
                 }}
-                part_val[ulong({j}) * {n_tg_const}ul + ulong(tgx)] = bv;
-                part_idx[ulong({j}) * {n_tg_const}ul + ulong(tgx)] = bi;
+                part_val[ulong({j}) * ulong(n_tg) + ulong(tgx)] = bv;
+                part_idx[ulong({j}) * ulong(n_tg) + ulong(tgx)] = bi;
             }}
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }}""")
 
     src = f"""
         const uint tgx = threadgroup_position_in_grid.x;
+        const uint n_tg = threadgroups_per_grid.x;
         const uint tid = thread_position_in_threadgroup.x;
         const uint sg = tid >> 5;
         const uint lane = tid & 31u;
         const ushort prev1 = ushort((lane + 31u) & 31u);
+        const uint n_tiles = uint(row_alpha_shape[0]) >> 4;
         threadgroup half tg_lut[4096];
         threadgroup float sh_v[{num_sg}];
         threadgroup uint sh_i[{num_sg}];
@@ -748,10 +1000,10 @@ def _get_aosoa_u4_lm_head_argmax_stage1(b_const: int, num_sg: int, softcap_vocab
         const uint local_r = lane >> 1;
         const uint local_c0 = (lane & 1u) << 3;
         const uint row = m_tile * 16u + local_r;
-        const bool valid_row = (m_tile < 12504u) && (row < {softcap_vocab}u);
+        const bool valid_row = (m_tile < n_tiles) && (row < {softcap_vocab}u);
         {inits}
         float alpha = 0.0f;
-        if (m_tile < 12504u) {{
+        if (m_tile < n_tiles) {{
             {ptrs}
             const device uint4* w4 = reinterpret_cast<const device uint4*>(packed) + ulong(m_tile) * 9ul * 96ul + ulong(lane);
             for (uint sb = 0u; sb < 9u; ++sb) {{
@@ -774,7 +1026,7 @@ def _get_aosoa_u4_lm_head_argmax_stage1(b_const: int, num_sg: int, softcap_vocab
         header=_build_u4_300_step4_helper(b_const),
         source=src,
         ensure_row_contiguous=True,
-    ), n_tg_const
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -818,6 +1070,87 @@ def _get_argmax_stage2_kernel():
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _get_aosoa_u4_lm_head_argmax_compact_stage1(b_const: int, num_sg: int, softcap_vocab: int):
+    """Low-register 1-pointer compact fused lm_head + softcap + argmax stage 1 (`0.00e+00` exact, ~3x faster B=6 on G13)."""
+    nt = num_sg * 32
+    src = f"""
+        const uint tgx = threadgroup_position_in_grid.x;
+        const uint n_tg = threadgroups_per_grid.x;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const ushort prev1 = ushort((lane + 31u) & 31u);
+        const uint n_tiles = uint(row_alpha_shape[0]) >> 4;
+        threadgroup half tg_lut[4096];
+        threadgroup float sh_v[{num_sg}];
+        threadgroup uint sh_i[{num_sg}];
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
+        threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_lut);
+        for (uint i = tid; i < 512u; i += {nt}u) d4[i] = s4[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint m_tile = tgx * {num_sg}u + sg;
+        const uint local_r = lane >> 1;
+        const uint local_c0 = (lane & 1u) << 3;
+        const uint row = m_tile * 16u + local_r;
+        const bool valid_row = (m_tile < n_tiles) && (row < {softcap_vocab}u);
+        float2 a0[{b_const}], a1[{b_const}];
+        for (uint j = 0u; j < {b_const}u; ++j) {{ a0[j] = 0.0f; a1[j] = 0.0f; }}
+        float alpha = 0.0f;
+        if (m_tile < n_tiles) {{
+            const device float* xb = x + local_c0;
+            const device uint4* w4 = reinterpret_cast<const device uint4*>(packed) + ulong(m_tile) * 9ul * 96ul + ulong(lane);
+            for (uint sb = 0u; sb < 9u; ++sb) {{
+                uint4 c0 = w4[0]; uint4 c1 = w4[32]; uint4 c2 = w4[64];
+                uint k_sb = sb * 256u;
+                step4_u4_1ptr<{b_const}u>(c0.x, c0.y, c0.z, prev1, tg_lut, xb, k_sb,        2304u, a0, a1);
+                step4_u4_1ptr<{b_const}u>(c0.w, c1.x, c1.y, prev1, tg_lut, xb, k_sb +  64u, 2304u, a0, a1);
+                step4_u4_1ptr<{b_const}u>(c1.z, c1.w, c2.x, prev1, tg_lut, xb, k_sb + 128u, 2304u, a0, a1);
+                step4_u4_1ptr<{b_const}u>(c2.y, c2.z, c2.w, prev1, tg_lut, xb, k_sb + 192u, 2304u, a0, a1);
+                w4 += 96u;
+            }}
+            alpha = float(row_alpha[row]);
+        }}
+        for (uint j = 0u; j < {b_const}u; ++j) {{
+            float2 s2 = a0[j] + a1[j];
+            float s = s2.x + s2.y;
+            s += metal::simd_shuffle_xor(s, ushort(1));
+            float val = -INFINITY;
+            uint rid = 0xFFFFFFFFu;
+            if ((lane & 1u) == 0u && valid_row) {{
+                float z = s * alpha;
+                val = 30.0f * metal::precise::tanh(z * (1.0f / 30.0f));
+                rid = row;
+            }}
+            float smax = metal::simd_max(val);
+            uint cand = (val == smax) ? rid : 0xFFFFFFFFu;
+            uint sidx = metal::simd_min(cand);
+            if (lane == 0u) {{ sh_v[sg] = smax; sh_i[sg] = sidx; }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {{
+                float bv = sh_v[0]; uint bi = sh_i[0];
+                for (uint s_i = 1u; s_i < {num_sg}u; ++s_i) {{
+                    if (sh_v[s_i] > bv || (sh_v[s_i] == bv && sh_i[s_i] < bi)) {{
+                        bv = sh_v[s_i]; bi = sh_i[s_i];
+                    }}
+                }}
+                part_val[ulong(j) * ulong(n_tg) + ulong(tgx)] = bv;
+                part_idx[ulong(j) * ulong(n_tg) + ulong(tgx)] = bi;
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_aosoa_u4_lmhead_argmax1_1ptr_b{b_const}_sg{num_sg}_v{softcap_vocab}",
+        input_names=["x", "packed", "lut", "row_alpha"],
+        output_names=["part_val", "part_idx"],
+        header=_U4_300_STEP4_COMPACT_HEADER,
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
 def aosoa_u4_lm_head_argmax(
     x: mx.array,
     packed: mx.array,
@@ -831,9 +1164,29 @@ def aosoa_u4_lm_head_argmax(
     if x2.dtype != mx.float32:
         x2 = x2.astype(mx.float32)
     b = int(x2.shape[0])
-    num_sg = 2 if b == 1 else 4
+    padded_rows = int(row_alpha.shape[0])
+    if padded_rows <= 0 or (padded_rows % 16) != 0:
+        raise ValueError(f"row_alpha length ({padded_rows}) must be a positive multiple of 16.")
+    v_valid = int(unpadded_vocab)
+    if not (0 < v_valid <= padded_rows):
+        raise ValueError(f"unpadded_vocab ({v_valid}) must satisfy 0 < unpadded_vocab <= {padded_rows}.")
+    n_tiles = padded_rows // 16
+    expected_bytes = n_tiles * 9 * 3 * 32 * 16  # 144 K-tiles * 96 B/block = 13,824 B/tile
+    if int(packed.nbytes) != expected_bytes:
+        raise ValueError(
+            f"packed lm_head buffer size ({packed.nbytes} B) does not match {padded_rows} rows ({expected_bytes} B)."
+        )
+    if resolve_inkling_opt_flag("COASTLINE_INKLING_G13_DENSE"):
+        num_sg = 4
+        if b == 1:
+            k1 = _get_aosoa_u4_lm_head_argmax_stage1(1, num_sg, v_valid)
+        else:
+            k1 = _get_aosoa_u4_lm_head_argmax_compact_stage1(b, num_sg, v_valid)
+    else:
+        num_sg = 2 if b == 1 else 4
+        k1 = _get_aosoa_u4_lm_head_argmax_stage1(b, num_sg, v_valid)
+    n_tg = (n_tiles + num_sg - 1) // num_sg
     nt = num_sg * 32
-    k1, n_tg = _get_aosoa_u4_lm_head_argmax_stage1(b, num_sg, int(unpadded_vocab))
     pv, pi = k1(
         inputs=[x2, packed, lut, row_alpha],
         grid=(n_tg * nt, 1, 1),
@@ -1149,9 +1502,20 @@ static inline void sb8_bm(const device ushort* sb_base, uint n_sb, uint lane, ui
 }
 """
 
+# Compact unroll-disabled MoE header for Apple G13 (M1 Pro): cuts LLVM register pressure
+# and code bloat across the 9-rate switch while staying 0.000000 bit-exact.
+_MOE_AOSOA_COMPACT_HEADER = _MOE_AOSOA_HEADER.replace(
+    "for (uint t = 0u; t < 16u; ++t) {",
+    "#pragma clang loop unroll(disable)\n        for (uint t = 0u; t < 16u; ++t) {",
+).replace(
+    "for (uint t = 0u; t < 8u; ++t) {",
+    "#pragma clang loop unroll(disable)\n        for (uint t = 0u; t < 8u; ++t) {",
+)
+assert _MOE_AOSOA_COMPACT_HEADER.count("#pragma clang loop unroll(disable)") == 6
+
 
 @functools.lru_cache(maxsize=None)
-def _get_aosoa_moe_gu_b1_kernel(has_pass_alpha: bool, num_sg: int = 6):
+def _get_aosoa_moe_gu_b1_kernel(has_pass_alpha: bool, num_sg: int = 6, compact: bool = False):
     nt = num_sg * 32
     inputs = ["x", "ga", "go", "gr", "gc", "gl", "gal", "ua", "uo", "ur", "uc", "ul", "ual", "idx"]
     if has_pass_alpha:
@@ -1206,10 +1570,10 @@ def _get_aosoa_moe_gu_b1_kernel(has_pass_alpha: bool, num_sg: int = 6):
         }}
     """
     return mx.fast.metal_kernel(
-        name=f"coastline_aosoa_moe_gu_b1_pa{int(has_pass_alpha)}_sg{num_sg}",
+        name=f"coastline_aosoa_moe_gu_b1_pa{int(has_pass_alpha)}_sg{num_sg}_c{int(compact)}",
         input_names=inputs,
         output_names=["g_out", "u_out"],
-        header=_MOE_AOSOA_HEADER,
+        header=_MOE_AOSOA_COMPACT_HEADER if compact else _MOE_AOSOA_HEADER,
         source=src,
         ensure_row_contiguous=True,
     )
@@ -1225,10 +1589,11 @@ def aosoa_moe_gate_up_b1(
     u_pa: Optional[mx.array] = None,
 ) -> Tuple[mx.array, mx.array]:
     has_pa = (g_pa is not None) and (u_pa is not None)
-    num_sg = 3
+    g13_moe = resolve_inkling_opt_flag("COASTLINE_INKLING_G13_MOE")
+    num_sg = 8 if g13_moe else 3
     nt = num_sg * 32
     n_tg = (72 + num_sg - 1) // num_sg
-    k = _get_aosoa_moe_gu_b1_kernel(has_pa, num_sg)
+    k = _get_aosoa_moe_gu_b1_kernel(has_pa, num_sg, compact=g13_moe)
     inps = [x, ga, go, gr, gc, gl, gal, ua, uo, ur, uc, ul, ual, indices.reshape(-1).astype(mx.uint32)]
     if has_pa:
         inps.extend([g_pa, u_pa])
@@ -1314,6 +1679,103 @@ def _get_aosoa_moe_gu_bm_kernel(has_pass_alpha: bool, num_sg: int = 4):
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _get_aosoa_moe_gu_chunk2_kernel(has_pass_alpha: bool, num_sg: int = 6):
+    """Max-2-route chunked AoSoA MoE gate+up kernel (compiles only b1+b2, zero 7-ptr register spill on G13!)."""
+    nt = num_sg * 32
+    inputs = ["x", "ga", "go", "gr", "gc", "gl", "gal", "ua", "uo", "ur", "uc", "ul", "ual", "ue", "ro", "srt"]
+    if has_pass_alpha:
+        inputs.extend(["gpa", "upa"])
+        pa_sel = "const device half* ppa = is_up ? upa : gpa;"
+        pa_mul = " * float(ppa[ulong(e) * 1152ul + ulong(row)])"
+    else:
+        pa_sel = ""
+        pa_mul = ""
+    src = f"""
+        const uint max_u = uint(ue_shape[0]);
+        const uint y = threadgroup_position_in_grid.y;
+        const bool is_up = y >= max_u;
+        const uint u_idx = is_up ? (y - max_u) : y;
+        const uint start = ro[u_idx];
+        const uint end = ro[u_idx + 1u];
+        const uint cs = start + threadgroup_position_in_grid.z * 2u;
+        if (cs >= end) return;
+        const uint cn = min(2u, end - cs);
+        const uint e = uint(ue[u_idx]);
+        const device uchar* pa = is_up ? ua : ga; const device uint* po = is_up ? uo : go;
+        const device uchar* pr = is_up ? ur : gr; const device uchar* pc = is_up ? uc : gc;
+        const device half* pl = is_up ? ul : gl;  const device half* pal = is_up ? ual : gal;
+        {pa_sel}
+        device float* pout = is_up ? u_out : g_out;
+        const uint tid = thread_position_in_threadgroup.x;
+        threadgroup half tg_lut[4096];
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(pl + ulong(pc[e]) * 4096ul);
+        threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_lut);
+        for (uint i = tid; i < 512u; i += {nt}u) d4[i] = s4[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint m_tile = threadgroup_position_in_grid.x * {num_sg}u + sg;
+        if (m_tile >= 72u) return;
+        const uint rid = uint(pr[e]);
+        const uint q = AOSOA_Q[rid];
+        const device uint* sb = reinterpret_cast<const device uint*>(pa + ulong(po[e])) + ulong(m_tile) * 9ul * ulong(q) * 32ul;
+        const uint local_r = lane >> 1;
+        const uint local_c0 = (lane & 1u) << 3;
+        const uint r0 = srt[cs];
+        const device float* p0 = x + ulong(r0 >> 3) * 2304ul;
+        if (cn == 1u) {{
+            float sum = 0.0f;
+            switch (rid) {{
+                case 0u: sum = sb16_b1<0u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 1u: sum = sb16_b1<1u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 2u: sum = sb16_b1<2u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 3u: sum = sb16_b1<3u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 4u: sum = sb16_b1<4u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 5u: sum = sb16_b1<5u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 6u: sum = sb16_b1<6u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 7u: sum = sb16_b1<7u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                default: sum = sb16_b1<8u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+            }}
+            if ((lane & 1u) == 0u) {{
+                uint row = m_tile * 16u + local_r;
+                float alpha = float(pal[ulong(e) * 1152ul + ulong(row)]){pa_mul};
+                pout[ulong(r0) * 1152ul + ulong(row)] = sum * alpha;
+            }}
+        }} else {{
+            const uint r1 = srt[cs + 1u];
+            const device float* p1 = x + ulong(r1 >> 3) * 2304ul;
+            float sums[2];
+            switch (rid) {{
+                case 0u: sb16_b2<0u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 1u: sb16_b2<1u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 2u: sb16_b2<2u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 3u: sb16_b2<3u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 4u: sb16_b2<4u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 5u: sb16_b2<5u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 6u: sb16_b2<6u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 7u: sb16_b2<7u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                default: sb16_b2<8u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+            }}
+            if ((lane & 1u) == 0u) {{
+                uint row = m_tile * 16u + local_r;
+                float alpha = float(pal[ulong(e) * 1152ul + ulong(row)]){pa_mul};
+                pout[ulong(r0) * 1152ul + ulong(row)] = sums[0] * alpha;
+                pout[ulong(r1) * 1152ul + ulong(row)] = sums[1] * alpha;
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_aosoa_moe_gu_chunk2_pa{int(has_pass_alpha)}_sg{num_sg}",
+        input_names=inputs,
+        output_names=["g_out", "u_out"],
+        header=_MOE_AOSOA_COMPACT_HEADER,
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
 def aosoa_moe_gate_up_dedup_smallb(
     x: mx.array,
     ga: mx.array, go: mx.array, gr: mx.array, gc: mx.array, gl: mx.array, gal: mx.array,
@@ -1324,14 +1786,28 @@ def aosoa_moe_gate_up_dedup_smallb(
     u_pa: Optional[mx.array] = None,
 ) -> Tuple[mx.array, mx.array]:
     has_pa = (g_pa is not None) and (u_pa is not None)
-    num_sg = 4
-    nt = num_sg * 32
-    n_tg = (72 + num_sg - 1) // num_sg
     max_u = int(uniq_exp.shape[0])
-    k = _get_aosoa_moe_gu_bm_kernel(has_pa, num_sg)
     inps = [x, ga, go, gr, gc, gl, gal, ua, uo, ur, uc, ul, ual, uniq_exp, route_offs, sorted_rt]
     if has_pa:
         inps.extend([g_pa, u_pa])
+    if resolve_inkling_opt_flag("COASTLINE_INKLING_G13_MOE"):
+        num_sg = 6
+        nt = num_sg * 32
+        n_tg = (72 + num_sg - 1) // num_sg
+        n_z = (b + 1) // 2
+        k = _get_aosoa_moe_gu_chunk2_kernel(has_pa, num_sg)
+        g, u = k(
+            inputs=inps,
+            grid=(n_tg * nt, 2 * max_u, n_z),
+            threadgroup=(nt, 1, 1),
+            output_shapes=[(b, 8, 1152), (b, 8, 1152)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
+        return g, u
+    num_sg = 4
+    nt = num_sg * 32
+    n_tg = (72 + num_sg - 1) // num_sg
+    k = _get_aosoa_moe_gu_bm_kernel(has_pa, num_sg)
     g, u = k(
         inputs=inps,
         grid=(n_tg * nt, 2 * max_u, 1),
@@ -1343,7 +1819,7 @@ def aosoa_moe_gate_up_dedup_smallb(
 
 
 @functools.lru_cache(maxsize=None)
-def _get_aosoa_moe_down_b1_kernel(has_pass_alpha: bool, num_sg: int = 6):
+def _get_aosoa_moe_down_b1_kernel(has_pass_alpha: bool, num_sg: int = 6, compact: bool = False):
     nt = num_sg * 32
     inputs = ["x", "da", "doff", "dr", "dc", "dl", "dal", "idx"]
     if has_pass_alpha:
@@ -1390,10 +1866,10 @@ def _get_aosoa_moe_down_b1_kernel(has_pass_alpha: bool, num_sg: int = 6):
         }}
     """
     return mx.fast.metal_kernel(
-        name=f"coastline_aosoa_moe_dn_b1_pa{int(has_pass_alpha)}_sg{num_sg}",
+        name=f"coastline_aosoa_moe_dn_b1_pa{int(has_pass_alpha)}_sg{num_sg}_c{int(compact)}",
         input_names=inputs,
         output_names=["out"],
-        header=_MOE_AOSOA_HEADER,
+        header=_MOE_AOSOA_COMPACT_HEADER if compact else _MOE_AOSOA_HEADER,
         source=src,
         ensure_row_contiguous=True,
     )
@@ -1407,10 +1883,11 @@ def aosoa_moe_down_b1(
     pass_alpha: Optional[mx.array] = None,
 ) -> mx.array:
     has_pa = pass_alpha is not None
-    num_sg = 3
+    g13_moe = resolve_inkling_opt_flag("COASTLINE_INKLING_G13_MOE")
+    num_sg = 6 if g13_moe else 3
     nt = num_sg * 32
     n_tg = (144 + num_sg - 1) // num_sg
-    k = _get_aosoa_moe_down_b1_kernel(has_pa, num_sg)
+    k = _get_aosoa_moe_down_b1_kernel(has_pa, num_sg, compact=g13_moe)
     inps = [x, da, doff, dr, dc, dl, dal, indices.reshape(-1).astype(mx.uint32)]
     if has_pa:
         inps.append(pass_alpha)
@@ -1485,6 +1962,93 @@ def _get_aosoa_moe_down_bm_kernel(has_pass_alpha: bool, num_sg: int = 4):
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _get_aosoa_moe_down_chunk2_kernel(has_pass_alpha: bool, num_sg: int = 4):
+    """Max-2-route chunked AoSoA MoE down kernel (compiles only b1+b2, zero 7-ptr register spill on G13!)."""
+    nt = num_sg * 32
+    inputs = ["x", "da", "doff", "dr", "dc", "dl", "dal", "ue", "ro", "srt"]
+    if has_pass_alpha:
+        inputs.append("dpa")
+        pa_mul = " * float(dpa[ulong(e) * 2304ul + ulong(row)])"
+    else:
+        pa_mul = ""
+    src = f"""
+        const uint u_idx = threadgroup_position_in_grid.y;
+        const uint start = ro[u_idx];
+        const uint end = ro[u_idx + 1u];
+        const uint cs = start + threadgroup_position_in_grid.z * 2u;
+        if (cs >= end) return;
+        const uint cn = min(2u, end - cs);
+        const uint e = uint(ue[u_idx]);
+        const uint tid = thread_position_in_threadgroup.x;
+        threadgroup half tg_lut[4096];
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(dl + ulong(dc[e]) * 4096ul);
+        threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_lut);
+        for (uint i = tid; i < 512u; i += {nt}u) d4[i] = s4[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint m_tile = threadgroup_position_in_grid.x * {num_sg}u + sg;
+        if (m_tile >= 144u) return;
+        const uint rid = uint(dr[e]);
+        const uint q = AOSOA_Q[rid];
+        const device ushort* sb = reinterpret_cast<const device ushort*>(da + ulong(doff[e])) + ulong(m_tile) * 9ul * ulong(q) * 32ul;
+        const uint local_r = lane >> 1;
+        const uint local_c0 = (lane & 1u) << 3;
+        const uint r0 = srt[cs];
+        const device float* p0 = x + ulong(r0) * 1152ul;
+        if (cn == 1u) {{
+            float sum = 0.0f;
+            switch (rid) {{
+                case 0u: sum = sb8_b1<0u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 1u: sum = sb8_b1<1u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 2u: sum = sb8_b1<2u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 3u: sum = sb8_b1<3u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 4u: sum = sb8_b1<4u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 5u: sum = sb8_b1<5u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 6u: sum = sb8_b1<6u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                case 7u: sum = sb8_b1<7u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+                default: sum = sb8_b1<8u>(sb, 9u, lane, local_c0, tg_lut, p0); break;
+            }}
+            if ((lane & 1u) == 0u) {{
+                uint row = m_tile * 16u + local_r;
+                float alpha = float(dal[ulong(e) * 2304ul + ulong(row)]){pa_mul};
+                out[ulong(r0) * 2304ul + ulong(row)] = sum * alpha;
+            }}
+        }} else {{
+            const uint r1 = srt[cs + 1u];
+            const device float* p1 = x + ulong(r1) * 1152ul;
+            float sums[2];
+            switch (rid) {{
+                case 0u: sb8_b2<0u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 1u: sb8_b2<1u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 2u: sb8_b2<2u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 3u: sb8_b2<3u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 4u: sb8_b2<4u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 5u: sb8_b2<5u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 6u: sb8_b2<6u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                case 7u: sb8_b2<7u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+                default: sb8_b2<8u>(sb, 9u, lane, local_c0, tg_lut, p0, p1, sums); break;
+            }}
+            if ((lane & 1u) == 0u) {{
+                uint row = m_tile * 16u + local_r;
+                float alpha = float(dal[ulong(e) * 2304ul + ulong(row)]){pa_mul};
+                out[ulong(r0) * 2304ul + ulong(row)] = sums[0] * alpha;
+                out[ulong(r1) * 2304ul + ulong(row)] = sums[1] * alpha;
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_aosoa_moe_dn_chunk2_pa{int(has_pass_alpha)}_sg{num_sg}",
+        input_names=inputs,
+        output_names=["out"],
+        header=_MOE_AOSOA_COMPACT_HEADER,
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
 def aosoa_moe_down_dedup_smallb(
     x: mx.array,
     da: mx.array, doff: mx.array, dr: mx.array, dc: mx.array, dl: mx.array, dal: mx.array,
@@ -1493,14 +2057,27 @@ def aosoa_moe_down_dedup_smallb(
     pass_alpha: Optional[mx.array] = None,
 ) -> mx.array:
     has_pa = pass_alpha is not None
-    num_sg = 4
-    nt = num_sg * 32
-    n_tg = (144 + num_sg - 1) // num_sg
     max_u = int(uniq_exp.shape[0])
-    k = _get_aosoa_moe_down_bm_kernel(has_pa, num_sg)
     inps = [x, da, doff, dr, dc, dl, dal, uniq_exp, route_offs, sorted_rt]
     if has_pa:
         inps.append(pass_alpha)
+    if resolve_inkling_opt_flag("COASTLINE_INKLING_G13_MOE"):
+        num_sg = 4
+        nt = num_sg * 32
+        n_tg = (144 + num_sg - 1) // num_sg
+        n_z = (b + 1) // 2
+        k = _get_aosoa_moe_down_chunk2_kernel(has_pa, num_sg)
+        return k(
+            inputs=inps,
+            grid=(n_tg * nt, max_u, n_z),
+            threadgroup=(nt, 1, 1),
+            output_shapes=[(b, 8, 2304)],
+            output_dtypes=[mx.float32],
+        )[0]
+    num_sg = 4
+    nt = num_sg * 32
+    n_tg = (144 + num_sg - 1) // num_sg
+    k = _get_aosoa_moe_down_bm_kernel(has_pa, num_sg)
     return k(
         inputs=inps,
         grid=(n_tg * nt, max_u, 1),
@@ -1645,11 +2222,386 @@ def aosoa_unpack_moe_selected(
     )[0]
 
 
+# ---------------------------------------------------------------------------
+# 5. Fused Direct AoSoA-32 `simdgroup_half8x8` MoE Prefill Kernels (`T > 7`)
+#    (Zero FP16 DRAM weight unpack, zero 169 MB transient buffers!)
+# ---------------------------------------------------------------------------
+
+_MOE_PREFILL_SGMM_HEADER = "#include <metal_simdgroup_matrix>\n" + _MOE_AOSOA_HEADER + r"""
+template <uint RATE_ID, uint NB4>
+static inline void sb16_prefill_sgmm(
+    const device uint* sb_base, uint n_sb, uint lane, uint local_r, uint local_c0,
+    const threadgroup half* lp, const device half* x_tok, const threadgroup uint* tg_tok, uint n_tok,
+    threadgroup half* my_w, threadgroup half* tg_x, uint tid, uint nt,
+    thread simdgroup_matrix<float, 8, 8>* acc0, thread simdgroup_matrix<float, 8, 8>* acc1)
+{
+    constexpr uint BL = AosoaRate<RATE_ID>::BL;
+    constexpr uint MASK = AosoaRate<RATE_ID>::MASK;
+    constexpr uint TILE_T = NB4 * 8u;
+    const ushort prev1 = ushort((lane + 31u) & 31u);
+    const ushort prev2 = ushort((lane + 30u) & 31u);
+    const device uint* wp = sb_base + lane;
+    for (uint sb = 0u; sb < n_sb; ++sb) {
+        uint rem = 0u, nbits = 0u;
+        for (uint t = 0u; t < 16u; ++t) {
+            uint k_off = sb * 256u + t * 16u;
+            for (uint i = tid; i < TILE_T * 2u; i += nt) {
+                uint tr = i >> 1;
+                uint tc = (i & 1u) << 3;
+                threadgroup half4* d = reinterpret_cast<threadgroup half4*>(tg_x + tr * 16u + tc);
+                if (tr < n_tok) {
+                    const device half4* s = reinterpret_cast<const device half4*>(
+                        x_tok + ulong(tg_tok[tr]) * 2304ul + ulong(k_off + tc)
+                    );
+                    d[0] = s[0]; d[1] = s[1];
+                } else {
+                    d[0] = half4(0.0h); d[1] = half4(0.0h);
+                }
+            }
+            uint u = pop_bits32<BL, MASK>(rem, nbits, wp);
+            uint idx[8]; decode_idx8<RATE_ID>(u, prev1, prev2, idx);
+            threadgroup half* wr = my_w + local_r * 16u + local_c0;
+            *reinterpret_cast<threadgroup half4*>(wr)      = half4(lp[idx[0]], lp[idx[1]], lp[idx[2]], lp[idx[3]]);
+            *reinterpret_cast<threadgroup half4*>(wr + 4u) = half4(lp[idx[4]], lp[idx[5]], lp[idx[6]], lp[idx[7]]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_matrix<half, 8, 8> w00, w01, w10, w11;
+            simdgroup_load(w00, my_w, 16u);
+            simdgroup_load(w01, my_w + 8u, 16u);
+            simdgroup_load(w10, my_w + 128u, 16u);
+            simdgroup_load(w11, my_w + 136u, 16u);
+            for (uint b4 = 0u; b4 < NB4; ++b4) {
+                if (b4 * 8u >= n_tok) break;
+                simdgroup_matrix<half, 8, 8> xm0, xm1;
+                simdgroup_load(xm0, tg_x + b4 * 128u, 16u, ulong2(0, 0), true);
+                simdgroup_load(xm1, tg_x + b4 * 128u + 8u, 16u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0[b4], w00, xm0, acc0[b4]);
+                simdgroup_multiply_accumulate(acc0[b4], w01, xm1, acc0[b4]);
+                simdgroup_multiply_accumulate(acc1[b4], w10, xm0, acc1[b4]);
+                simdgroup_multiply_accumulate(acc1[b4], w11, xm1, acc1[b4]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+template <uint RATE_ID, uint NB4>
+static inline void sb8_prefill_sgmm(
+    const device ushort* sb_base, uint n_sb, uint lane, uint local_r, uint local_c0,
+    const threadgroup half* lp, const device half* x_exp, uint n_tok,
+    threadgroup half* my_w, threadgroup half* tg_x, uint tid, uint nt,
+    thread simdgroup_matrix<float, 8, 8>* acc0, thread simdgroup_matrix<float, 8, 8>* acc1)
+{
+    constexpr uint BL = AosoaRate<RATE_ID>::BL;
+    constexpr uint MASK = AosoaRate<RATE_ID>::MASK;
+    constexpr uint TILE_T = NB4 * 8u;
+    const ushort prev1 = ushort((lane + 31u) & 31u);
+    const ushort prev2 = ushort((lane + 30u) & 31u);
+    const device ushort* wp = sb_base + lane;
+    for (uint sb = 0u; sb < n_sb; ++sb) {
+        uint rem = 0u, nbits = 0u;
+        for (uint t = 0u; t < 8u; ++t) {
+            uint k_off = sb * 128u + t * 16u;
+            for (uint i = tid; i < TILE_T * 2u; i += nt) {
+                uint tr = i >> 1;
+                uint tc = (i & 1u) << 3;
+                threadgroup half4* d = reinterpret_cast<threadgroup half4*>(tg_x + tr * 16u + tc);
+                if (tr < n_tok) {
+                    const device half4* s = reinterpret_cast<const device half4*>(
+                        x_exp + ulong(tr) * 1152ul + ulong(k_off + tc)
+                    );
+                    d[0] = s[0]; d[1] = s[1];
+                } else {
+                    d[0] = half4(0.0h); d[1] = half4(0.0h);
+                }
+            }
+            uint u = pop_bits16<BL, MASK>(rem, nbits, wp);
+            uint idx[8]; decode_idx8<RATE_ID>(u, prev1, prev2, idx);
+            threadgroup half* wr = my_w + local_r * 16u + local_c0;
+            *reinterpret_cast<threadgroup half4*>(wr)      = half4(lp[idx[0]], lp[idx[1]], lp[idx[2]], lp[idx[3]]);
+            *reinterpret_cast<threadgroup half4*>(wr + 4u) = half4(lp[idx[4]], lp[idx[5]], lp[idx[6]], lp[idx[7]]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_matrix<half, 8, 8> w00, w01, w10, w11;
+            simdgroup_load(w00, my_w, 16u);
+            simdgroup_load(w01, my_w + 8u, 16u);
+            simdgroup_load(w10, my_w + 128u, 16u);
+            simdgroup_load(w11, my_w + 136u, 16u);
+            for (uint b4 = 0u; b4 < NB4; ++b4) {
+                if (b4 * 8u >= n_tok) break;
+                simdgroup_matrix<half, 8, 8> xm0, xm1;
+                simdgroup_load(xm0, tg_x + b4 * 128u, 16u, ulong2(0, 0), true);
+                simdgroup_load(xm1, tg_x + b4 * 128u + 8u, 16u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0[b4], w00, xm0, acc0[b4]);
+                simdgroup_multiply_accumulate(acc0[b4], w01, xm1, acc0[b4]);
+                simdgroup_multiply_accumulate(acc1[b4], w10, xm0, acc1[b4]);
+                simdgroup_multiply_accumulate(acc1[b4], w11, xm1, acc1[b4]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _get_aosoa_moe_gu_prefill_sgmm_kernel(has_pass_alpha: bool, nb4: int = 4, num_sg: int = 4):
+    nt = num_sg * 32
+    tile_t = nb4 * 8
+    inputs = [
+        "x", "ga", "go", "gr", "gc", "gl", "gal",
+        "ua", "uo", "ur", "uc", "ul", "ual",
+        "exp_ids", "exp_offs", "sorted_tok",
+    ]
+    if has_pass_alpha:
+        inputs.extend(["gpa", "upa"])
+        pa_sel = "const device half* ppa = is_up ? upa : gpa;"
+        pa_mul = " * float(ppa[ulong(e) * 1152ul + ulong(m_tile * 16u + lane)])"
+    else:
+        pa_sel = ""
+        pa_mul = ""
+    cases = "\n            ".join(
+        f"case {r}u: sb16_prefill_sgmm<{r}u, {nb4}u>(sb, 9u, lane, local_r, local_c0, tg_lut, x, tg_tok, n_tok, my_w, tg_x, tid, {nt}u, acc0, acc1); break;"
+        for r in range(9)
+    )
+    src = f"""
+        const uint n_u = uint(exp_ids_shape[0]);
+        const uint y = threadgroup_position_in_grid.y;
+        const bool is_up = y >= n_u;
+        const uint sel_idx = is_up ? (y - n_u) : y;
+        const uint tb = threadgroup_position_in_grid.z;
+        const uint r0 = exp_offs[sel_idx];
+        const uint r1 = exp_offs[sel_idx + 1u];
+        const uint t_start = r0 + tb * {tile_t}u;
+        if (t_start >= r1) return;
+        const uint n_tok = min({tile_t}u, r1 - t_start);
+        const uint e = uint(exp_ids[sel_idx]);
+
+        const device uchar* pa = is_up ? ua : ga; const device uint* po = is_up ? uo : go;
+        const device uchar* pr = is_up ? ur : gr; const device uchar* pc = is_up ? uc : gc;
+        const device half* pl = is_up ? ul : gl;  const device half* pal = is_up ? ual : gal;
+        {pa_sel}
+        device float* pout = is_up ? u_out : g_out;
+
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        threadgroup half tg_lut[4096];
+        threadgroup half tg_x[{tile_t} * 16];
+        threadgroup half tg_w[{num_sg} * 256];
+        threadgroup uint tg_tok[{tile_t}];
+
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(pl + ulong(pc[e]) * 4096ul);
+        threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_lut);
+        for (uint i = tid; i < 512u; i += {nt}u) d4[i] = s4[i];
+        if (tid < n_tok) tg_tok[tid] = sorted_tok[t_start + tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint m_tile = threadgroup_position_in_grid.x * {num_sg}u + sg;
+        const uint rid = uint(pr[e]);
+        const uint q = AOSOA_Q[rid];
+        const device uint* sb = reinterpret_cast<const device uint*>(pa + ulong(po[e])) + ulong(m_tile) * 9ul * ulong(q) * 32ul;
+        const uint local_r = lane >> 1;
+        const uint local_c0 = (lane & 1u) << 3;
+        threadgroup half* my_w = tg_w + sg * 256u;
+
+        simdgroup_matrix<float, 8, 8> acc0[{nb4}], acc1[{nb4}];
+        for (uint b4 = 0u; b4 < {nb4}u; ++b4) {{
+            acc0[b4] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc1[b4] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }}
+        switch (rid) {{
+            {cases}
+        }}
+
+        threadgroup float* mo = reinterpret_cast<threadgroup float*>(my_w);
+        float alpha = (lane < 16u) ? (float(pal[ulong(e) * 1152ul + ulong(m_tile * 16u + lane)]){pa_mul}) : 0.0f;
+        for (uint b4 = 0u; b4 < {nb4}u; ++b4) {{
+            if (b4 * 8u >= n_tok) break;
+            simdgroup_store(acc0[b4], mo, 8u);
+            simdgroup_store(acc1[b4], mo + 64u, 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            uint n_sub = min(8u, n_tok - b4 * 8u);
+            if (lane < 16u) {{
+                uint row = m_tile * 16u + lane;
+                for (uint j = 0u; j < n_sub; ++j) {{
+                    pout[ulong(t_start + b4 * 8u + j) * 1152ul + ulong(row)] = mo[lane * 8u + j] * alpha;
+                }}
+            }}
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_aosoa_moe_gu_prefill_sgmm_pa{int(has_pass_alpha)}_nb{nb4}_sg{num_sg}",
+        input_names=inputs,
+        output_names=["g_out", "u_out"],
+        header=_MOE_PREFILL_SGMM_HEADER,
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def aosoa_moe_gate_up_prefill_sgmm(
+    x_h: mx.array,
+    ga: mx.array, go: mx.array, gr: mx.array, gc: mx.array, gl: mx.array, gal: mx.array,
+    ua: mx.array, uo: mx.array, ur: mx.array, uc: mx.array, ul: mx.array, ual: mx.array,
+    exp_ids: mx.array, exp_offs: mx.array, sorted_tok: mx.array,
+    max_tok_per_exp: int,
+    *,
+    g_pa: Optional[mx.array] = None,
+    u_pa: Optional[mx.array] = None,
+) -> Tuple[mx.array, mx.array]:
+    """Fused direct AoSoA-32 `simdgroup_half8x8` MoE gate+up prefill (0 FP16 DRAM unpack!)."""
+    has_pa = (g_pa is not None) and (u_pa is not None)
+    nb4 = 2 if max_tok_per_exp <= 16 else 4
+    tile_t = nb4 * 8
+    num_sg = 4
+    nt = num_sg * 32
+    n_tg_x = 72 // num_sg
+    n_u = int(exp_ids.shape[0])
+    n_routes = int(sorted_tok.shape[0])
+    max_tb = max(1, (int(max_tok_per_exp) + tile_t - 1) // tile_t)
+    inps = [
+        x_h, ga, go, gr, gc, gl, gal, ua, uo, ur, uc, ul, ual,
+        exp_ids.astype(mx.uint32), exp_offs.astype(mx.uint32), sorted_tok.astype(mx.uint32),
+    ]
+    if has_pa:
+        inps.extend([g_pa, u_pa])
+    k = _get_aosoa_moe_gu_prefill_sgmm_kernel(has_pa, nb4, num_sg)
+    g_s, u_s = k(
+        inputs=inps,
+        grid=(n_tg_x * nt, 2 * n_u, max_tb),
+        threadgroup=(nt, 1, 1),
+        output_shapes=[(n_routes, 1152), (n_routes, 1152)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    return g_s, u_s
+
+
+@functools.lru_cache(maxsize=None)
+def _get_aosoa_moe_down_prefill_sgmm_kernel(has_pass_alpha: bool, nb4: int = 4, num_sg: int = 4):
+    nt = num_sg * 32
+    tile_t = nb4 * 8
+    inputs = ["x", "da", "doff", "dr", "dc", "dl", "dal", "exp_ids", "exp_offs", "sorted_rt"]
+    if has_pass_alpha:
+        inputs.append("dpa")
+        pa_mul = " * float(dpa[ulong(e) * 2304ul + ulong(m_tile * 16u + lane)])"
+    else:
+        pa_mul = ""
+    cases = "\n            ".join(
+        f"case {r}u: sb8_prefill_sgmm<{r}u, {nb4}u>(sb, 9u, lane, local_r, local_c0, tg_lut, x_exp, n_tok, my_w, tg_x, tid, {nt}u, acc0, acc1); break;"
+        for r in range(9)
+    )
+    src = f"""
+        const uint sel_idx = threadgroup_position_in_grid.y;
+        const uint tb = threadgroup_position_in_grid.z;
+        const uint r0 = exp_offs[sel_idx];
+        const uint r1 = exp_offs[sel_idx + 1u];
+        const uint t_start = r0 + tb * {tile_t}u;
+        if (t_start >= r1) return;
+        const uint n_tok = min({tile_t}u, r1 - t_start);
+        const uint e = uint(exp_ids[sel_idx]);
+
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        threadgroup half tg_lut[4096];
+        threadgroup half tg_x[{tile_t} * 16];
+        threadgroup half tg_w[{num_sg} * 256];
+        threadgroup uint tg_rt[{tile_t}];
+
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(dl + ulong(dc[e]) * 4096ul);
+        threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_lut);
+        for (uint i = tid; i < 512u; i += {nt}u) d4[i] = s4[i];
+        if (tid < n_tok) tg_rt[tid] = sorted_rt[t_start + tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint m_tile = threadgroup_position_in_grid.x * {num_sg}u + sg;
+        const uint rid = uint(dr[e]);
+        const uint q = AOSOA_Q[rid];
+        const device ushort* sb = reinterpret_cast<const device ushort*>(da + ulong(doff[e])) + ulong(m_tile) * 9ul * ulong(q) * 32ul;
+        const uint local_r = lane >> 1;
+        const uint local_c0 = (lane & 1u) << 3;
+        threadgroup half* my_w = tg_w + sg * 256u;
+        const device half* x_exp = x + ulong(t_start) * 1152ul;
+
+        simdgroup_matrix<float, 8, 8> acc0[{nb4}], acc1[{nb4}];
+        for (uint b4 = 0u; b4 < {nb4}u; ++b4) {{
+            acc0[b4] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc1[b4] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }}
+        switch (rid) {{
+            {cases}
+        }}
+
+        threadgroup float* mo = reinterpret_cast<threadgroup float*>(my_w);
+        float alpha = (lane < 16u) ? (float(dal[ulong(e) * 2304ul + ulong(m_tile * 16u + lane)]){pa_mul}) : 0.0f;
+        for (uint b4 = 0u; b4 < {nb4}u; ++b4) {{
+            if (b4 * 8u >= n_tok) break;
+            simdgroup_store(acc0[b4], mo, 8u);
+            simdgroup_store(acc1[b4], mo + 64u, 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            uint n_sub = min(8u, n_tok - b4 * 8u);
+            if (lane < 16u) {{
+                uint row = m_tile * 16u + lane;
+                for (uint j = 0u; j < n_sub; ++j) {{
+                    out[ulong(tg_rt[b4 * 8u + j]) * 2304ul + ulong(row)] = mo[lane * 8u + j] * alpha;
+                }}
+            }}
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_aosoa_moe_dn_prefill_sgmm_pa{int(has_pass_alpha)}_nb{nb4}_sg{num_sg}",
+        input_names=inputs,
+        output_names=["out"],
+        header=_MOE_PREFILL_SGMM_HEADER,
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def aosoa_moe_down_prefill_sgmm(
+    mid_sorted_h: mx.array,
+    da: mx.array, doff: mx.array, dr: mx.array, dc: mx.array, dl: mx.array, dal: mx.array,
+    exp_ids: mx.array, exp_offs: mx.array, sorted_rt: mx.array,
+    t_tokens: int,
+    max_tok_per_exp: int,
+    *,
+    pass_alpha: Optional[mx.array] = None,
+) -> mx.array:
+    """Fused direct AoSoA-32 `simdgroup_half8x8` MoE down prefill + scatter to `[T, 8, 2304]`."""
+    has_pa = pass_alpha is not None
+    nb4 = 2 if max_tok_per_exp <= 16 else 4
+    tile_t = nb4 * 8
+    num_sg = 4
+    nt = num_sg * 32
+    n_tg_x = 144 // num_sg
+    n_u = int(exp_ids.shape[0])
+    max_tb = max(1, (int(max_tok_per_exp) + tile_t - 1) // tile_t)
+    inps = [
+        mid_sorted_h, da, doff, dr, dc, dl, dal,
+        exp_ids.astype(mx.uint32), exp_offs.astype(mx.uint32), sorted_rt.astype(mx.uint32),
+    ]
+    if has_pa:
+        inps.append(pass_alpha)
+    k = _get_aosoa_moe_down_prefill_sgmm_kernel(has_pa, nb4, num_sg)
+    return k(
+        inputs=inps,
+        grid=(n_tg_x * nt, n_u, max_tb),
+        threadgroup=(nt, 1, 1),
+        output_shapes=[(t_tokens, 8, 2304)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 __all__ = [
     "aosoa_moe_down_b1",
     "aosoa_moe_down_dedup_smallb",
+    "aosoa_moe_down_prefill_sgmm",
     "aosoa_moe_gate_up_b1",
     "aosoa_moe_gate_up_dedup_smallb",
+    "aosoa_moe_gate_up_prefill_sgmm",
     "aosoa_u4_dense_gemv",
     "aosoa_u4_dense_qkvg",
     "aosoa_u4_dense_qkvg_rel_sink",
@@ -1658,4 +2610,5 @@ __all__ = [
     "aosoa_unpack_moe_selected",
     "repack_dense_300_u4",
     "repack_moe_arena_aosoa32",
+    "resolve_inkling_opt_flag",
 ]

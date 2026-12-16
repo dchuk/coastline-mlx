@@ -144,6 +144,7 @@ def load_model_and_tokenizer(
     repack_mode: str = "soa",
     use_dual_gemv: bool = True,
     engram_mode: str = "auto",
+    kv_quant: str = "auto",
     use_megakernel: bool = True,
     verbose: bool = True,
 ) -> Tuple[
@@ -166,6 +167,7 @@ def load_model_and_tokenizer(
         model, manifest = load_coastline_inkling2(
             model_dir,
             safetensors_path=safetensors_path,
+            kv_quant=kv_quant,
             verbose=verbose,
         )
         if spec_mode != "off":

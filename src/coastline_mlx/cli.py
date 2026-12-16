@@ -4,10 +4,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+
+
+def _maybe_apply_inkling_cb_boost(argv: Optional[Sequence[str]] = None) -> bool:
+    """Apply M1 Pro G13 MLX command-buffer boost ONLY when invoking Inkling (pre-MLX import).
+
+    Benchmarked +20.4% decode speedup on Inkling-2-Mini (11.3 -> 13.6 tok/s), while
+    regressing Qwen4 (-8.7%) and Loyal (-3.2%). Respects explicit user env overrides.
+    """
+    args_seq = sys.argv[1:] if argv is None else argv
+    if any("inkling" in str(a).lower() for a in args_seq):
+        os.environ.setdefault("MLX_MAX_OPS_PER_BUFFER", "400")
+        os.environ.setdefault("MLX_MAX_MB_PER_BUFFER", "1048576")
+        return True
+    return False
+
+
+_maybe_apply_inkling_cb_boost()
 
 import mlx.core as mx
 
@@ -28,8 +46,10 @@ from coastline_mlx.mtp import (
 )
 from coastline_mlx.server import (
     CoastlineEngine,
+    _apply_mlx_cache_limit,
     _decode_inkling2_display,
     _normalize_reasoning_effort,
+    _resolve_max_cache_gb,
     run_server,
 )
 
@@ -123,6 +143,19 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
         type=int,
         default=5,
         help="Maximum draft steps for dynamic schedules (default: 5)",
+    )
+    p.add_argument(
+        "--kv-quant",
+        type=str,
+        choices=["auto", "bf16", "tq4"],
+        default="auto",
+        help="KV cache quantization mode (Inkling-2-Mini global KV supports bf16/tq4/auto; default: auto)",
+    )
+    p.add_argument(
+        "--max-cache-gb",
+        type=float,
+        default=None,
+        help="MLX Metal buffer cache cap in GB via mx.set_cache_limit (Inkling defaults to 2.0 GB; 0 disables)",
     )
 
 
@@ -356,6 +389,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             speculative=args.speculative,
             mtp_model=args.mtp_model,
             engram_mode=args.engram_mode,
+            kv_quant=args.kv_quant,
             verbose=True,
         )
         return model, drafter, tokenizer, eos_ids
@@ -372,10 +406,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         mtp_k_min=args.mtp_k_min,
         mtp_k_max=args.mtp_k_max,
         default_max_tokens=args.default_max_tokens,
+        max_cache_gb=args.max_cache_gb,
     )
     print(
         f"[Coastline Server] Serving {served_name} on http://{args.host}:{args.port}/v1 "
-        f"(speculative={'on' if engine.drafter is not None else 'off'}, active RAM={_get_active_gb():.2f} GB)"
+        f"(speculative={'on' if engine.drafter is not None else 'off'}, "
+        f"kv={getattr(engine.model, 'kv_quant', 'bf16')}, "
+        f"active RAM={_get_active_gb():.2f} GB)"
     )
     run_server(engine, host=args.host, port=args.port)
     return 0
@@ -389,9 +426,11 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         speculative=args.speculative,
         mtp_model=args.mtp_model,
         engram_mode=args.engram_mode,
+        kv_quant=args.kv_quant,
         verbose=True,
     )
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
+    _apply_mlx_cache_limit(_resolve_max_cache_gb(args.max_cache_gb, is_inkling2=is_inkling2))
 
     def _encode_messages(msgs: List[Dict[str, str]]) -> List[int]:
         if (not args.no_chat_template) and hasattr(tokenizer, "apply_chat_template"):
@@ -504,9 +543,11 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         speculative=args.speculative,
         mtp_model=args.mtp_model,
         engram_mode=args.engram_mode,
+        kv_quant=args.kv_quant,
         verbose=True,
     )
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
+    _apply_mlx_cache_limit(_resolve_max_cache_gb(args.max_cache_gb, is_inkling2=is_inkling2))
     k_ink = min(max(int(args.mtp_steps), 1), 7)
 
     # Warmup compile all Metal pipelines

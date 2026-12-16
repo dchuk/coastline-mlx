@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 import uuid
@@ -31,6 +32,38 @@ from coastline_mlx.mtp import (
     speculative_stream_generate,
     stream_generate_tokens,
 )
+
+
+def _resolve_max_cache_gb(
+    max_cache_gb: Optional[float],
+    *,
+    is_inkling2: bool = False,
+) -> Optional[float]:
+    """Resolve MLX Metal buffer cache limit (GB) from explicit arg, env, or Inkling default (2.0 GB)."""
+    if max_cache_gb is not None:
+        val = float(max_cache_gb)
+        return val if val > 0.0 else None
+    raw = os.environ.get("COASTLINE_MAX_CACHE_GB")
+    if raw is not None and raw.strip():
+        norm = raw.strip().lower()
+        if norm in ("none", "off", "0", "unlimited"):
+            return None
+        val = float(norm)
+        return val if val > 0.0 else None
+    if is_inkling2:
+        return 2.0
+    return None
+
+
+def _apply_mlx_cache_limit(max_cache_gb: Optional[float]) -> Optional[int]:
+    """Apply `mx.set_cache_limit` when supported and requested; returns bytes or None."""
+    if max_cache_gb is None or float(max_cache_gb) <= 0.0:
+        return None
+    if not hasattr(mx, "set_cache_limit"):
+        return None
+    limit_bytes = int(float(max_cache_gb) * (1024**3))
+    mx.set_cache_limit(limit_bytes)
+    return limit_bytes
 
 
 def _normalize_reasoning_effort(
@@ -178,6 +211,7 @@ class CoastlineEngine:
         mtp_k_min: int = 3,
         mtp_k_max: int = 5,
         default_max_tokens: int = 512,
+        max_cache_gb: Optional[float] = None,
         _executor: Optional[ThreadPoolExecutor] = None,
     ) -> None:
         self.model = model
@@ -196,6 +230,8 @@ class CoastlineEngine:
         self.mtp_k_min = int(mtp_k_min)
         self.mtp_k_max = int(mtp_k_max)
         self.default_max_tokens = int(default_max_tokens)
+        self.max_cache_gb = _resolve_max_cache_gb(max_cache_gb, is_inkling2=self.is_inkling2)
+        _apply_mlx_cache_limit(self.max_cache_gb)
 
         self._gpu_lock = asyncio.Lock()
         if _executor is None:
@@ -349,6 +385,18 @@ class CoastlineEngine:
             mx.random.seed(int(seed))
 
         prompt_len = len(prompt_ids)
+        t_req_start = time.perf_counter()
+
+        def _log_prefill_progress(done_toks: int, total_toks: int, elapsed_s: float) -> None:
+            if total_toks < 1024:
+                return
+            tps = done_toks / max(elapsed_s, 1e-6)
+            print(
+                f"[Coastline Server] Prefill {done_toks}/{total_toks} tok "
+                f"({tps:.1f} tok/s, {elapsed_s:.1f}s)",
+                flush=True,
+            )
+
         if self.is_inkling2:
             if isinstance(self.drafter, CoastlineInkling2Drafter):
                 istats = Inkling2SpecStats()
@@ -365,6 +413,7 @@ class CoastlineEngine:
                     eos_token_ids=self.eos_token_ids,
                     adaptive_gate=(self.speculative_mode == "auto"),
                     stats_out=istats,
+                    prefill_progress_cb=_log_prefill_progress,
                 )
             else:
                 step_iter = stream_generate_inkling2(
@@ -375,6 +424,7 @@ class CoastlineEngine:
                     top_p=top_p,
                     top_k=top_k,
                     eos_token_ids=self.eos_token_ids,
+                    prefill_progress_cb=_log_prefill_progress,
                 )
         elif self.drafter is not None:
             stats = SpeculativeStats()
