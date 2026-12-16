@@ -27,6 +27,8 @@ Saxena (Prompt Lookup Decoding, 2023), and Velocity's Kinetic RAD-1 engine.
 from __future__ import annotations
 
 import math
+import os
+import random
 import threading
 from collections import deque
 from dataclasses import dataclass, field
@@ -34,6 +36,45 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import mlx.core as mx
 import numpy as np
+
+
+# ==============================================================================
+# 0. Feature Flags & Constants
+# ==============================================================================
+
+SPARSE_TOPK_MAX: int = 256
+
+
+def sparse_sample_enabled() -> bool:
+    """Return whether sparse top-k stochastic verification/sampling is enabled.
+
+    Controlled by `COASTLINE_SPARSE_SAMPLE` (default `"1"`, disable with `"0"` for A/B).
+    """
+    return os.environ.get("COASTLINE_SPARSE_SAMPLE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def rad1_chain_enabled() -> bool:
+    """Return whether Neural + N-gram hybrid tail chaining is enabled.
+
+    Controlled by `COASTLINE_RAD1_CHAIN` (default `"1"`, disable with `"0"` for A/B).
+    """
+    return os.environ.get("COASTLINE_RAD1_CHAIN", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def can_use_sparse_topk(top_k: int, vocab_size: int) -> bool:
+    """Return True when exact sparse top-k sampling/verification should be used."""
+    tk = int(top_k)
+    return sparse_sample_enabled() and 0 < tk <= SPARSE_TOPK_MAX and int(vocab_size) > 0
 
 
 # ==============================================================================
@@ -266,9 +307,16 @@ class CrossRequestSessionIndex:
                     for k in stale:
                         del tbl[k]
 
-    def propose(self, suffix_tokens: Sequence[int], limit: int) -> List[int]:
+    def propose(
+        self,
+        suffix_tokens: Sequence[int],
+        limit: int,
+        *,
+        min_ngram: Optional[int] = None,
+    ) -> List[int]:
         """Look up up to `limit` tokens following the longest matching suffix."""
-        if limit <= 0 or len(suffix_tokens) < self.min_ngram:
+        lo_g = self.min_ngram if min_ngram is None else max(self.min_ngram, int(min_ngram))
+        if limit <= 0 or len(suffix_tokens) < lo_g:
             return []
         with self._lock:
             if not self._buf:
@@ -277,7 +325,7 @@ class CrossRequestSessionIndex:
             base = self._base_offset
             buf_len = len(buf)
             s_len = len(suffix_tokens)
-            for g in range(self.max_ngram, self.min_ngram - 1, -1):
+            for g in range(self.max_ngram, lo_g - 1, -1):
                 if s_len < g:
                     continue
                 key = tuple(int(t) for t in suffix_tokens[s_len - g : s_len])
@@ -703,8 +751,386 @@ def propose_free_lookup(
     return [], False
 
 
+def propose_chain_suffix(
+    context_tokens: Sequence[int],
+    neural_drafts: Sequence[int],
+    *,
+    prompt_lookup: Optional[StatefulPromptLookup] = None,
+    session_index: Optional[CrossRequestSessionIndex] = None,
+    max_extra: int,
+    min_ngram: int = 3,
+) -> Tuple[List[int], str]:
+    """Extend a short neural draft with a high-precision free N-gram tail without mutating lookup state.
+
+    Forms a small virtual tail `context_tokens[-max_ngram:] + neural_drafts` and performs a
+    strictly read-only lookup (`max_ngram -> min_ngram`, default `4 -> 3`) against
+    `prompt_lookup._tables` first and then `session_index` (if available).
+
+    Returns `(extra_tokens, source_label)` where `source_label` is `"prompt"`, `"session"`,
+    or `""` if no high-confidence continuation exists.
+    """
+    extra_cap = int(max_extra)
+    if extra_cap <= 0 or not neural_drafts:
+        return [], ""
+
+    eff_min_g = max(1, int(min_ngram))
+    ctx_len = len(context_tokens)
+
+    # 1. Read-only lookup in `prompt_lookup._tables` (never mutates `_tables`, `_indexed_end`, or `_copy`)
+    if prompt_lookup is not None and ctx_len > 0:
+        max_g = int(prompt_lookup.max_ngram)
+        lo_g = max(eff_min_g, int(prompt_lookup.min_ngram))
+        if max_g >= lo_g:
+            prefix = context_tokens[-max_g:] if ctx_len >= max_g else context_tokens
+            virtual_tail = [int(t) for t in prefix] + [int(t) for t in neural_drafts]
+            v_len = len(virtual_tail)
+            for g in range(max_g, lo_g - 1, -1):
+                if v_len < g:
+                    continue
+                tbl = prompt_lookup._tables.get(g)
+                if not tbl:
+                    continue
+                key = tuple(virtual_tail[v_len - g : v_len])
+                hit = tbl.get(key)
+                if hit is not None and 0 <= hit < ctx_len:
+                    end = min(hit + extra_cap, ctx_len)
+                    extra = [int(t) for t in context_tokens[hit:end]]
+                    if extra:
+                        return extra, "prompt"
+
+    # 2. Fall back to cross-request rolling session index (thread-safe read-only query)
+    if session_index is not None:
+        s_max_g = int(session_index.max_ngram)
+        s_lo_g = max(eff_min_g, int(session_index.min_ngram))
+        if s_max_g >= s_lo_g:
+            s_prefix = context_tokens[-s_max_g:] if ctx_len >= s_max_g else context_tokens
+            s_tail = [int(t) for t in s_prefix] + [int(t) for t in neural_drafts]
+            if len(s_tail) >= s_lo_g:
+                s_extra = session_index.propose(
+                    s_tail[-s_max_g:],
+                    extra_cap,
+                    min_ngram=s_lo_g,
+                )
+                if s_extra:
+                    return s_extra, "session"
+
+    return [], ""
+
+
 # ==============================================================================
-# 5. Exact Point-Mass Verification for Lookup Drafts (Greedy & Sampled)
+# 5. Exact Sparse Top-K Stochastic Sampling & Verification (Lossless `temp > 0`)
+# ==============================================================================
+
+
+def _draw_uniform(rng: Optional[Any]) -> float:
+    if rng is None:
+        return float(random.random())
+    if hasattr(rng, "random"):
+        return float(rng.random())
+    if callable(rng):
+        return float(rng())
+    raise TypeError(f"Unsupported rng object: {type(rng)!r}")
+
+
+def extract_sparse_topk_rows(
+    logits_2d: mx.array,
+    *,
+    temp: float,
+    top_k: int,
+) -> Tuple[mx.array, mx.array]:
+    """Extract exact top-k `(indices, probs)` per row using ONE GPU `mx.argpartition`.
+
+    Eliminates full-vocab `mx.argsort` and full-vocab `mx.softmax`: selects the top-`k`
+    entries per row, gathers only `k` scaled logits, and runs exact FP32 `mx.softmax`
+    over just those `k` values -> `(tk_idx [R, k], tk_probs [R, k])`.
+    """
+    if logits_2d.ndim != 2:
+        raise ValueError(
+            f"extract_sparse_topk_rows expects 2D [R, V] logits, got shape {tuple(logits_2d.shape)}"
+        )
+    r, vocab = int(logits_2d.shape[0]), int(logits_2d.shape[1])
+    k = max(1, min(int(top_k), vocab))
+    scaled = logits_2d.astype(mx.float32) / float(temp)
+    scaled = mx.where(
+        mx.isfinite(scaled),
+        scaled,
+        mx.array(-float("inf"), dtype=mx.float32),
+    )
+    if k < vocab:
+        tk_idx = mx.argpartition(-scaled, kth=k - 1, axis=-1)[:, :k].astype(mx.int32)
+        tk_vals = mx.take_along_axis(scaled, tk_idx, axis=-1)
+    else:
+        tk_idx = mx.broadcast_to(mx.arange(vocab, dtype=mx.int32)[None, :], (r, vocab))
+        tk_vals = scaled
+    tk_probs = mx.softmax(tk_vals, axis=-1)
+    return tk_idx, tk_probs
+
+
+def sparse_dist_from_topk_row(
+    idx_row: Sequence[int],
+    prob_row: Sequence[float],
+    *,
+    top_p: float = 1.0,
+) -> Tuple[List[int], List[float]]:
+    """Sort a top-k `(idx, prob)` row descending, apply exact `top_p` nucleus cutoff, and renormalize.
+
+    Matches full-vocab `top_p` semantics: keeps the smallest descending prefix whose
+    cumulative probability is `>= top_p` (always at least 1 token), then renormalizes in FP64.
+    """
+    pairs = sorted(
+        (
+            (int(tid), float(p))
+            for tid, p in zip(idx_row, prob_row)
+            if math.isfinite(float(p)) and float(p) > 0.0
+        ),
+        key=lambda item: (-item[1], item[0]),
+    )
+    if not pairs:
+        fallback_id = int(idx_row[0]) if len(idx_row) > 0 else 0
+        return [fallback_id], [1.0]
+
+    total = sum(p for _, p in pairs)
+    if total <= 0.0:
+        return [pairs[0][0]], [1.0]
+    if abs(total - 1.0) > 1e-9:
+        pairs = [(tid, p / total) for tid, p in pairs]
+
+    tp = float(top_p)
+    if 0.0 < tp < 1.0:
+        cum = 0.0
+        keep = len(pairs)
+        for i, (_, p) in enumerate(pairs):
+            cum += p
+            if cum >= tp:
+                keep = i + 1
+                break
+        pairs = pairs[: max(1, keep)]
+        norm = sum(p for _, p in pairs)
+        if norm > 0.0:
+            pairs = [(tid, p / norm) for tid, p in pairs]
+
+    return [tid for tid, _ in pairs], [p for _, p in pairs]
+
+
+def sample_sparse_dist(
+    ids: Sequence[int],
+    probs: Sequence[float],
+    rng: Optional[Any] = None,
+) -> int:
+    """Sample one token ID from a sparse `(ids, probs)` distribution."""
+    if not ids:
+        return 0
+    # Sort by ascending token ID so CDF order matches dense full-vocab `np.cumsum`
+    # (seed-aligned coupling for identical uniform draws; O(k log k) for k <= 256).
+    ordered = sorted(zip(ids, probs), key=lambda item: int(item[0]))
+    total = sum(max(0.0, float(p)) for _, p in ordered)
+    if total <= 0.0:
+        return int(ordered[0][0])
+    u = _draw_uniform(rng) * total
+    acc = 0.0
+    for tid, p in ordered:
+        pw = max(0.0, float(p))
+        acc += pw
+        if acc > u:
+            return int(tid)
+    return int(ordered[-1][0])
+
+
+def sample_sparse_topk_token_mx(
+    logits_1d: mx.array,
+    *,
+    temp: float,
+    top_p: float = 1.0,
+    top_k: int = 20,
+) -> mx.array:
+    """Sample a scalar `int32` token on GPU using sparse top-k `argpartition` (zero full-vocab sort)."""
+    tk_idx, tk_probs = extract_sparse_topk_rows(
+        logits_1d.reshape(1, -1), temp=temp, top_k=top_k
+    )
+    idx_1d = tk_idx[0]
+    p_1d = mx.where(mx.isfinite(tk_probs[0]), tk_probs[0], 0.0)
+    if 0.0 < float(top_p) < 1.0 and int(p_1d.shape[0]) > 1:
+        order = mx.argsort(-p_1d)
+        sorted_p = p_1d[order]
+        sorted_idx = idx_1d[order]
+        cum = mx.cumsum(sorted_p)
+        keep = (cum - sorted_p) < float(top_p)
+        keep = mx.concatenate([mx.array([True]), keep[1:]])
+        p_filt = mx.where(keep, sorted_p, 0.0)
+        p_filt = p_filt / mx.maximum(mx.sum(p_filt), mx.array(1e-12, dtype=mx.float32))
+        log_p = mx.where(
+            keep,
+            mx.log(mx.maximum(p_filt, 1e-30)),
+            mx.array(-float("inf"), dtype=mx.float32),
+        )
+        slot = mx.random.categorical(log_p)
+        return sorted_idx[slot].astype(mx.int32)
+    log_p = mx.log(mx.maximum(p_1d, 1e-30))
+    slot = mx.random.categorical(log_p)
+    return idx_1d[slot].astype(mx.int32)
+
+
+def sample_single_logits_sparse(
+    logits_1d: mx.array,
+    *,
+    temp: float,
+    top_p: float = 1.0,
+    top_k: int = 20,
+    rng: Optional[Any] = None,
+    extra_eval: Optional[Sequence[Any]] = None,
+) -> int:
+    """Sample one token from `[V]` logits using exact sparse top-k + CPU top-p."""
+    tk_idx, tk_probs = extract_sparse_topk_rows(
+        logits_1d.reshape(1, -1), temp=temp, top_k=top_k
+    )
+    if extra_eval:
+        mx.eval(tk_idx, tk_probs, *extra_eval)
+    else:
+        mx.eval(tk_idx, tk_probs)
+    ids, probs = sparse_dist_from_topk_row(
+        tk_idx[0].tolist(), tk_probs[0].tolist(), top_p=top_p
+    )
+    return sample_sparse_dist(ids, probs, rng)
+
+
+def _to_sparse_prob_map(dist: Any) -> Dict[int, float]:
+    if isinstance(dist, dict):
+        return {int(k): max(0.0, float(v)) for k, v in dist.items() if float(v) > 0.0}
+    ids, probs = dist
+    return {
+        int(k): max(0.0, float(v))
+        for k, v in zip(ids, probs)
+        if float(v) > 0.0
+    }
+
+
+def verify_draft_dists_sampled_sparse(
+    drafts: Sequence[int],
+    target_dists: Sequence[Tuple[Sequence[int], Sequence[float]]],
+    *,
+    draft_dists: Optional[Sequence[Optional[Any]]] = None,
+    rng: Optional[Any] = None,
+) -> Tuple[int, int]:
+    """Exact Leviathan/Chen rejection sampling over precomputed sparse `(ids, probs)` rows.
+
+    Supports:
+      - Pure point-mass drafts (`draft_dists=None`),
+      - Pure neural sparse drafts (`draft_dists=[q_0, ..., q_{K-1}]`),
+      - Mixed neural + chained N-gram tail (`draft_dists=[q_0, ..., q_{m-1}, None, ...]`).
+    Every `None` entry in `draft_dists` is verified with the exact point-mass rule (`q = e_d`),
+    preserving the exact target marginal distribution across both neural and chained positions.
+    """
+    n_acc = 0
+    for j, d_tok in enumerate(drafts):
+        d = int(d_tok)
+        p_ids, p_probs = target_dists[j]
+        p_map = {int(tid): float(pt) for tid, pt in zip(p_ids, p_probs)}
+        p_d = p_map.get(d, 0.0)
+        q_entry = None if draft_dists is None else draft_dists[j]
+
+        if q_entry is None:
+            # Exact point-mass rule (`q = e_d`): accept with prob `p_j(d)`,
+            # on rejection sample from `(p_j - e_d)_+` (i.e. `p_j` with `d` zeroed).
+            if p_d > 0.0 and _draw_uniform(rng) < p_d:
+                n_acc += 1
+            else:
+                res_ids: List[int] = []
+                res_probs: List[float] = []
+                res_sum = 0.0
+                for tid, pt in zip(p_ids, p_probs):
+                    if int(tid) == d:
+                        continue
+                    if pt > 0.0:
+                        res_ids.append(int(tid))
+                        res_probs.append(float(pt))
+                        res_sum += float(pt)
+                if res_sum <= 1e-12:
+                    return n_acc, d
+                return n_acc, sample_sparse_dist(res_ids, res_probs, rng)
+        else:
+            # Exact Leviathan/Chen rule for sparse neural proposal `q_j`.
+            q_map = _to_sparse_prob_map(q_entry)
+            q_d = q_map.get(d, 0.0)
+            if p_d > 0.0 and q_d > 0.0 and _draw_uniform(rng) < min(1.0, p_d / q_d):
+                n_acc += 1
+            else:
+                # Residual support is strictly a subset of `p_j` (where `p_t > 0`)!
+                res_ids = []
+                res_probs = []
+                res_sum = 0.0
+                for tid, pt in zip(p_ids, p_probs):
+                    diff = float(pt) - q_map.get(int(tid), 0.0)
+                    if diff > 0.0:
+                        res_ids.append(int(tid))
+                        res_probs.append(diff)
+                        res_sum += diff
+                if res_sum > 1e-12:
+                    return n_acc, sample_sparse_dist(res_ids, res_probs, rng)
+                return n_acc, sample_sparse_dist(p_ids, p_probs, rng)
+
+    b_ids, b_probs = target_dists[len(drafts)]
+    return n_acc, sample_sparse_dist(b_ids, b_probs, rng)
+
+
+def verify_draft_rows_sampled_sparse(
+    rows_2d: mx.array,
+    drafts: Sequence[int],
+    *,
+    draft_dists: Optional[Sequence[Optional[Any]]] = None,
+    temp: float,
+    top_p: float = 1.0,
+    top_k: int = 20,
+    rng: Optional[Any] = None,
+    extra_eval: Optional[Sequence[Any]] = None,
+) -> Tuple[int, int]:
+    """Run ONE GPU sparse top-k extraction over `rows_2d [K+1, V]` and exact rejection sampling."""
+    tk_idx, tk_probs = extract_sparse_topk_rows(rows_2d, temp=temp, top_k=top_k)
+    if extra_eval:
+        mx.eval(tk_idx, tk_probs, *extra_eval)
+    else:
+        mx.eval(tk_idx, tk_probs)
+    idx_rows = tk_idx.tolist()
+    prob_rows = tk_probs.tolist()
+    target_dists = [
+        sparse_dist_from_topk_row(idx_rows[r], prob_rows[r], top_p=top_p)
+        for r in range(len(drafts) + 1)
+    ]
+    return verify_draft_dists_sampled_sparse(
+        drafts,
+        target_dists,
+        draft_dists=draft_dists,
+        rng=rng,
+    )
+
+
+def verify_point_mass_drafts_sampled_sparse(
+    rows_2d: mx.array,
+    drafts: Sequence[int],
+    *,
+    temp: float,
+    top_p: float = 1.0,
+    top_k: int = 20,
+    rng: Optional[Any] = None,
+    extra_eval: Optional[Sequence[Any]] = None,
+) -> Tuple[int, int]:
+    """Exact point-mass Leviathan/Chen rejection sampling using ONLY sparse top-k rows.
+
+    Runs in O(K * top_k) microseconds on CPU instead of O(K * V) full-vocab argsort/cumsum.
+    """
+    return verify_draft_rows_sampled_sparse(
+        rows_2d,
+        drafts,
+        draft_dists=None,
+        temp=temp,
+        top_p=top_p,
+        top_k=top_k,
+        rng=rng,
+        extra_eval=extra_eval,
+    )
+
+
+# ==============================================================================
+# 6. Dense Point-Mass Verification Fallback (`top_k <= 0` / `top_k > 256`)
 # ==============================================================================
 
 
@@ -760,10 +1186,23 @@ def verify_point_mass_drafts_sampled(
 
 
 __all__ = [
+    "SPARSE_TOPK_MAX",
+    "sparse_sample_enabled",
+    "rad1_chain_enabled",
+    "can_use_sparse_topk",
     "StatefulPromptLookup",
     "CrossRequestSessionIndex",
     "SourceReach",
     "EmpiricalSpecController",
     "propose_free_lookup",
+    "propose_chain_suffix",
+    "extract_sparse_topk_rows",
+    "sparse_dist_from_topk_row",
+    "sample_sparse_dist",
+    "sample_sparse_topk_token_mx",
+    "sample_single_logits_sparse",
+    "verify_draft_dists_sampled_sparse",
+    "verify_draft_rows_sampled_sparse",
+    "verify_point_mass_drafts_sampled_sparse",
     "verify_point_mass_drafts_sampled",
 ]

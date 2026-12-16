@@ -9,17 +9,21 @@ Hybrid 40-layer architecture:
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import gc
 import inspect
 import json
 import math
 import os
+import queue
+import sys
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -43,12 +47,17 @@ from coastline_mlx.kernels.transforms import (
     LM_HEAD_SEED,
 )
 from coastline_mlx.qwen4.fused import (
+    flush_qwen4_cache_deferred,
+    flush_qwen4_gdn_layer,
     fused_gdn_norm_sigmoid_rht4096,
     fused_hc_epilogue_rht8192_mix,
     fused_hc_mid_rht256_silu_rht256,
     fused_hc_prologue_8192,
     fused_hc_residual_inject_8192,
     fused_qsa_gate_rht4096,
+    qwen4_gdn_rollback_layer,
+    qwen4_gdn_step_or_deferred,
+    set_qwen4_gdn_ssm_state,
 )
 from coastline_mlx.qwen4.gemv import (
     build_paired_lut_200,
@@ -573,8 +582,176 @@ class Qwen4GatedResidual(nn.Module):
 
 
 # ==============================================================================
-# 4. Layer-2 PLE & Q4_0 Engram (Zero-Copy Metal mmap OR CPU np.memmap)
+# 4. Layer-2 PLE & Q4_0 Engram (Zero-Copy Metal mmap, MADV CPU mmap, or SSD Stream)
 # ==============================================================================
+
+_POSIX_MADV_RANDOM: int = 1
+_MADV_DONTNEED: int = 4
+_DARWIN_F_NOCACHE: int = 48
+_DARWIN_F_RDAHEAD: int = 45
+_ENGRAM_HASH_MULT: int = 2654435761
+_DARWIN_MADVISE_LOCK = threading.Lock()
+_DARWIN_MADVISE_FN: Optional[Any] = None
+_DARWIN_MADVISE_INIT: bool = False
+
+
+def _get_darwin_madvise() -> Optional[Any]:
+    """Return ctypes `libc.madvise(void*, size_t, int) -> int` on macOS/Darwin, else None."""
+    global _DARWIN_MADVISE_FN, _DARWIN_MADVISE_INIT
+    if sys.platform != "darwin":
+        return None
+    if _DARWIN_MADVISE_INIT:
+        return _DARWIN_MADVISE_FN
+    with _DARWIN_MADVISE_LOCK:
+        if not _DARWIN_MADVISE_INIT:
+            try:
+                libc = ctypes.CDLL(None)
+                fn = libc.madvise
+                fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+                fn.restype = ctypes.c_int
+                _DARWIN_MADVISE_FN = fn
+            except Exception:
+                _DARWIN_MADVISE_FN = None
+            _DARWIN_MADVISE_INIT = True
+    return _DARWIN_MADVISE_FN
+
+
+def _resolve_engram_bool_env(env_name: str, *, default: bool) -> bool:
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return bool(default)
+    norm = raw.strip().lower()
+    if norm in ("", "auto"):
+        return bool(default)
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"Invalid {env_name}={raw!r}; expected auto, 1/0, true/false, yes/no, or on/off."
+    )
+
+
+def _resolve_engram_opt() -> bool:
+    """Return True unless explicitly disabled via `COASTLINE_ENGRAM_OPT=0`."""
+    return _resolve_engram_bool_env("COASTLINE_ENGRAM_OPT", default=True)
+
+
+def _resolve_engram_ram_scales() -> bool:
+    """Resolve `COASTLINE_ENGRAM_RAM_SCALES` (`auto`: enabled on >= 24 GiB Macs in `ssd_stream`)."""
+    return _resolve_engram_bool_env(
+        "COASTLINE_ENGRAM_RAM_SCALES", default=(get_host_memory_gib() >= 24.0)
+    )
+
+
+def _resolve_engram_cache_mb() -> float:
+    """Resolve `COASTLINE_ENGRAM_CACHE_MB` (`auto`: 64 MiB on >= 24 GiB Macs, 16 MiB on < 24 GiB)."""
+    raw = os.environ.get("COASTLINE_ENGRAM_CACHE_MB")
+    if raw is None or raw.strip().lower() in ("", "auto"):
+        return 64.0 if get_host_memory_gib() >= 24.0 else 16.0
+    try:
+        val = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid COASTLINE_ENGRAM_CACHE_MB={raw!r}; expected positive number or 'auto'."
+        ) from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(
+            f"Invalid COASTLINE_ENGRAM_CACHE_MB={raw!r}; expected > 0."
+        )
+    return val
+
+
+def _resolve_engram_madv_cap_mb() -> float:
+    """Resolve `COASTLINE_ENGRAM_MADV_CAP_MB` (`auto`: 256 MiB on <= 36 GiB Macs, 0 on > 36 GiB)."""
+    raw = os.environ.get("COASTLINE_ENGRAM_MADV_CAP_MB")
+    if raw is None or raw.strip().lower() in ("", "auto"):
+        return 256.0 if get_host_memory_gib() <= 36.0 else 0.0
+    try:
+        val = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid COASTLINE_ENGRAM_MADV_CAP_MB={raw!r}; expected non-negative number or 'auto'."
+        ) from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(
+            f"Invalid COASTLINE_ENGRAM_MADV_CAP_MB={raw!r}; expected >= 0."
+        )
+    return val
+
+
+def _resolve_engram_async_batch() -> bool:
+    """Return True unless explicitly disabled via `COASTLINE_ENGRAM_ASYNC_BATCH=0`."""
+    return _resolve_engram_bool_env("COASTLINE_ENGRAM_ASYNC_BATCH", default=True)
+
+
+def _madv_worker_loop(
+    q: "queue.Queue[Optional[Tuple[int, List[int]]]]",
+    madvise_fn: Any,
+    page_size: int,
+    gen_box: List[int],
+    evicted_box: List[int],
+) -> None:
+    """Background 1-thread worker issuing `madvise(page, page_size, MADV_DONTNEED)`."""
+    ps_c = ctypes.c_size_t(page_size)
+    advice_c = ctypes.c_int(_MADV_DONTNEED)
+    while True:
+        item = q.get()
+        try:
+            if item is None:
+                return
+            gen, pages = item
+            if gen != gen_box[0]:
+                continue
+            for page_addr in pages:
+                if gen != gen_box[0]:
+                    break
+                try:
+                    rc = int(madvise_fn(ctypes.c_void_p(page_addr), ps_c, advice_c))
+                    if rc == 0:
+                        evicted_box[0] += 1
+                except Exception:
+                    pass
+        finally:
+            q.task_done()
+
+
+class _MadvWorker:
+    """Detached 1-thread `MADV_DONTNEED` worker (holds no reference to owning table)."""
+
+    def __init__(self, madvise_fn: Any, page_size: int) -> None:
+        self.q: "queue.Queue[Optional[Tuple[int, List[int]]]]" = queue.Queue()
+        self.gen_box: List[int] = [0]
+        self.evicted_box: List[int] = [0]
+        self._stopped = False
+        self.thread = threading.Thread(
+            target=_madv_worker_loop,
+            args=(self.q, madvise_fn, page_size, self.gen_box, self.evicted_box),
+            name="qwen4_engram_madv",
+            daemon=True,
+        )
+        self.thread.start()
+
+    @property
+    def evicted_count(self) -> int:
+        return int(self.evicted_box[0])
+
+    def enqueue(self, gen: int, pages: List[int]) -> None:
+        if not self._stopped and pages:
+            self.q.put((gen, pages))
+
+    def wait_idle(self) -> None:
+        if not self._stopped:
+            self.q.join()
+
+    def stop_and_join(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        self.gen_box[0] += 1
+        self.q.put(None)
+        if self.thread is not threading.current_thread():
+            self.thread.join()
 
 
 def _shift_right_ignore_eos_np(token_ids: np.ndarray, shift: int, eos_id: int) -> np.ndarray:
@@ -595,10 +772,52 @@ def _shift_right_ignore_eos_np(token_ids: np.ndarray, shift: int, eos_id: int) -
     return np.where(valid, shifted, eos_id)
 
 
+def compute_engram_indices(
+    token_ids: Union[Sequence[int], np.ndarray],
+    ngram_ctx: Optional[np.ndarray],
+    *,
+    layer_multipliers_np: np.ndarray,
+    vocab_sizes_np: np.ndarray,
+    offsets_np: np.ndarray,
+    ngram_size: int = 3,
+    heads_per_ngram: int = 8,
+    eos_id: int = 248044,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute `(B, T, 16)` Engram row indices & `(B, context_len + T)` history without mutating `ngram_ctx`."""
+    ids = np.asarray(token_ids, dtype=np.int64)
+    if ids.ndim == 1:
+        ids = ids.reshape(1, -1)
+    B, T = ids.shape
+    context_len = int(ngram_size) - 1
+    if ngram_ctx is not None:
+        prev_ctx = np.asarray(ngram_ctx, dtype=np.int64)
+        if prev_ctx.ndim == 1:
+            prev_ctx = prev_ctx.reshape(1, -1)
+        if prev_ctx.shape != (B, context_len):
+            prev_ctx = np.broadcast_to(prev_ctx.reshape(1, context_len), (B, context_len))
+    else:
+        prev_ctx = np.full((B, context_len), int(eos_id), dtype=np.int64)
+
+    history = np.concatenate([prev_ctx, ids], axis=-1)
+    shifted = [_shift_right_ignore_eos_np(history, s, int(eos_id)) for s in range(int(ngram_size))]
+    m = layer_multipliers_np
+    blocks = []
+    for ng in range(2, int(ngram_size) + 1):
+        s0 = (ng - 2) * int(heads_per_ngram)
+        s1 = s0 + int(heads_per_ngram)
+        mixed = shifted[0] * m[0]
+        for pos in range(1, ng):
+            mixed = np.bitwise_xor(mixed, shifted[pos] * m[pos])
+        vs = vocab_sizes_np[s0:s1].reshape(1, 1, -1)
+        off = offsets_np[s0:s1].reshape(1, 1, -1)
+        blocks.append(np.mod(mixed[..., None], vs) + off)
+    return np.concatenate(blocks, axis=-1)[:, -T:, :], history
+
+
 class Qwen4Q4_0EngramTable:
     """Zero-duplication Q4_0 Layer-2 Engram backing store (`metal_nocopy`, `cpu_mmap`, or `ssd_stream`)."""
 
-    _SSD_CACHE_SLOTS = 65536  # 65536 * 72 B = 4.7 MB fixed direct-mapped hot-row cache
+    _SSD_CACHE_SLOTS = 65536  # Legacy 65536 * 72 B = 4.7 MB fixed direct-mapped hot-row cache
 
     def __init__(self, safetensors_path: str | Path, mode: str = "cpu_mmap") -> None:
         self.path = Path(safetensors_path)
@@ -609,19 +828,66 @@ class Qwen4Q4_0EngramTable:
         self.q_packed_mm: Optional[np.memmap] = None
         self.scales_mm: Optional[np.memmap] = None
         self._ssd_fd: Optional[int] = None
-        self._ssd_pool: Optional[Any] = None
+        self._ssd_pool: Optional[ThreadPoolExecutor] = None
+        self._prefetch_pool: Optional[ThreadPoolExecutor] = None
         self._qp_offset: int = 0
         self._sc_offset: int = 0
         self._qp_row_bytes: int = 64
         self._sc_row_bytes: int = 8
+        self._num_rows: int = 0
+        self._lock = threading.Lock()
+        self._io_cv = threading.Condition(self._lock)
+        self._active_io: int = 0
+        self._closed: bool = False
+
+        # Legacy direct-mapped cache (used when COASTLINE_ENGRAM_OPT=0)
         self._cache_keys: Optional[np.ndarray] = None
         self._cache_qp: Optional[np.ndarray] = None
         self._cache_sc: Optional[np.ndarray] = None
+
+        # Optimized ssd_stream state (4-way cache, RAM scales, 4 KiB F_NOCACHE pread)
+        self._engram_opt: bool = _resolve_engram_opt()
+        self._ram_scales: bool = False
+        self._scales_ram: Optional[np.ndarray] = None
+        self._cache4_n_sets: int = 0
+        self._cache4_mask: int = 0
+        self._cache4_shift: int = 0
+        self._cache4_keys: Optional[np.ndarray] = None
+        self._cache4_qp: Optional[np.ndarray] = None
+        self._cache4_sc: Optional[np.ndarray] = None
+        self._cache4_rr: Optional[np.ndarray] = None
+
+        # Single-flight non-blocking prefetch state
+        self._in_flight: Dict[int, threading.Event] = {}
+        self._prefetch_futures: List[Tuple[Future, List[int], threading.Event]] = []
+        self._prefetch_epoch: int = 0
+        self._ngram_spec: Optional[Dict[str, Any]] = None
+
+        # cpu_mmap MADV_RANDOM + bounded MADV_DONTNEED RSS cap ring
+        self._page_size: int = 16384
+        try:
+            ps = int(os.sysconf("SC_PAGE_SIZE"))
+            if ps > 0:
+                self._page_size = ps
+        except (ValueError, OSError, AttributeError):
+            pass
+        self._madv_cap_mb: float = 0.0
+        self._madv_max_pages: int = 0
+        self._madv_random_applied: bool = False
+        self._madv_ring: Optional[np.ndarray] = None
+        self._madv_head: int = 0
+        self._madv_resident: Set[int] = set()
+        self._madv_lock = threading.Lock()
+        self._madv_worker: Optional[_MadvWorker] = None
+        self._madv_evicted_final: int = 0
+        self._qp_base_addr: int = 0
+        self._sc_base_addr: int = 0
 
         if self.mode == "metal_nocopy":
             tensors = mx.load(str(self.path), format="safetensors")
             self.q_packed_mx = tensors["q_packed"]
             self.scales_mx = tensors["scales"]
+            self._num_rows = int(self.q_packed_mx.shape[0])
             mx.eval(self.q_packed_mx, self.scales_mx)
         else:
             # Parse safetensors header (0 bytes in Metal buffer tables!)
@@ -631,6 +897,9 @@ class Qwen4Q4_0EngramTable:
             data_offset = 8 + hdr_len
             qp_info = hdr["q_packed"]
             sc_info = hdr["scales"]
+            qp_shape = tuple(int(x) for x in qp_info["shape"])
+            sc_shape = tuple(int(x) for x in sc_info["shape"])
+            self._num_rows = int(qp_shape[0])
             self._qp_offset = data_offset + int(qp_info["data_offsets"][0])
             self._sc_offset = data_offset + int(sc_info["data_offsets"][0])
 
@@ -640,63 +909,355 @@ class Qwen4Q4_0EngramTable:
                     dtype=np.uint8,
                     mode="r",
                     offset=self._qp_offset,
-                    shape=tuple(qp_info["shape"]),
+                    shape=qp_shape,
                 )
                 self.scales_mm = np.memmap(
                     self.path,
                     dtype=np.float16,
                     mode="r",
                     offset=self._sc_offset,
-                    shape=tuple(sc_info["shape"]),
+                    shape=sc_shape,
                 )
+                self._qp_base_addr = int(self.q_packed_mm.__array_interface__["data"][0])
+                self._sc_base_addr = int(self.scales_mm.__array_interface__["data"][0])
+                try:
+                    self._init_cpu_mmap_madv()
+                except Exception:
+                    self.close()
+                    raise
             else:
                 # Direct NVMe SSD streaming with F_NOCACHE (0 GB OS page-cache bloat on 16 GB Macs!)
                 fd = os.open(str(self.path), os.O_RDONLY)
-                if hasattr(fcntl, "F_NOCACHE"):
+                if sys.platform == "darwin":
+                    f_nocache = getattr(fcntl, "F_NOCACHE", _DARWIN_F_NOCACHE)
                     try:
-                        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+                        fcntl.fcntl(fd, f_nocache, 1)
                     except OSError:
                         pass
-                if hasattr(fcntl, "F_RDAHEAD"):
+                    f_rdahead = getattr(fcntl, "F_RDAHEAD", _DARWIN_F_RDAHEAD)
                     try:
-                        fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+                        fcntl.fcntl(fd, f_rdahead, 0)
                     except OSError:
                         pass
+                else:
+                    if hasattr(fcntl, "F_NOCACHE"):
+                        try:
+                            fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+                        except OSError:
+                            pass
+                    if hasattr(fcntl, "F_RDAHEAD"):
+                        try:
+                            fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+                        except OSError:
+                            pass
                 self._ssd_fd = fd
-                self._lock = threading.Lock()
-                self._closed = False
-                if resolve_qwen4_opt_flag("COASTLINE_QWEN4_SSD_POOL"):
-                    from concurrent.futures import ThreadPoolExecutor
+                try:
+                    if resolve_qwen4_opt_flag("COASTLINE_QWEN4_SSD_POOL"):
+                        self._ssd_pool = ThreadPoolExecutor(
+                            max_workers=16, thread_name_prefix="qwen4_engram_ssd"
+                        )
+                    if self._engram_opt:
+                        self._ram_scales = _resolve_engram_ram_scales()
+                        if self._ram_scales:
+                            self._scales_ram = self._load_scales_into_ram(fd, sc_shape)
+                        cache_mb = _resolve_engram_cache_mb()
+                        target_sets = max(
+                            16, int((cache_mb * 1024.0 * 1024.0) // (4 * self._qp_row_bytes))
+                        )
+                        n_sets = 1 << (target_sets.bit_length() - 1)
+                        set_bits = n_sets.bit_length() - 1
+                        self._cache4_n_sets = n_sets
+                        self._cache4_mask = n_sets - 1
+                        self._cache4_shift = max(0, 32 - set_bits)
+                        self._cache4_keys = np.full((n_sets, 4), -1, dtype=np.int64)
+                        self._cache4_qp = np.empty((n_sets, 4, 4, 16), dtype=np.uint8)
+                        self._cache4_sc = (
+                            None
+                            if self._ram_scales
+                            else np.empty((n_sets, 4, 4), dtype=np.float16)
+                        )
+                        self._cache4_rr = np.zeros(n_sets, dtype=np.uint8)
+                    else:
+                        self._cache_keys = np.full(self._SSD_CACHE_SLOTS, -1, dtype=np.int64)
+                        self._cache_qp = np.empty((self._SSD_CACHE_SLOTS, 4, 16), dtype=np.uint8)
+                        self._cache_sc = np.empty((self._SSD_CACHE_SLOTS, 4), dtype=np.float16)
+                except Exception:
+                    self.close()
+                    raise
 
-                    self._ssd_pool = ThreadPoolExecutor(max_workers=16)
-                self._cache_keys = np.full(self._SSD_CACHE_SLOTS, -1, dtype=np.int64)
-                self._cache_qp = np.empty((self._SSD_CACHE_SLOTS, 4, 16), dtype=np.uint8)
-                self._cache_sc = np.empty((self._SSD_CACHE_SLOTS, 4), dtype=np.float16)
+    def _init_cpu_mmap_madv(self) -> None:
+        """Apply Darwin `POSIX_MADV_RANDOM` & start bounded `MADV_DONTNEED` RSS cap ring."""
+        cap_mb = _resolve_engram_madv_cap_mb()
+        self._madv_cap_mb = cap_mb
+        if cap_mb <= 0.0:
+            return
+        madvise_fn = _get_darwin_madvise()
+        if madvise_fn is None:
+            return
+        assert self.q_packed_mm is not None and self.scales_mm is not None
+        ps = self._page_size
+        mask = ~(ps - 1)
+        ok = True
+        for mm in (self.q_packed_mm, self.scales_mm):
+            raw_addr = int(mm.__array_interface__["data"][0])
+            raw_nbytes = int(mm.nbytes)
+            if raw_nbytes <= 0:
+                continue
+            aligned_start = raw_addr & mask
+            aligned_end = (raw_addr + raw_nbytes + ps - 1) & mask
+            try:
+                rc = int(
+                    madvise_fn(
+                        ctypes.c_void_p(aligned_start),
+                        ctypes.c_size_t(aligned_end - aligned_start),
+                        ctypes.c_int(_POSIX_MADV_RANDOM),
+                    )
+                )
+                if rc != 0:
+                    ok = False
+            except Exception:
+                ok = False
+        self._madv_random_applied = ok
+        max_pages = max(1, int((cap_mb * 1024.0 * 1024.0) // ps))
+        self._madv_max_pages = max_pages
+        self._madv_ring = np.zeros(max_pages, dtype=np.uint64)
+        self._madv_head = 0
+        self._madv_resident = set()
+        self._madv_worker = _MadvWorker(madvise_fn, ps)
+
+    @property
+    def madv_evicted_pages(self) -> int:
+        worker = self._madv_worker
+        if worker is not None:
+            return worker.evicted_count
+        return int(self._madv_evicted_final)
+
+    def _madv_wait_idle(self) -> None:
+        """Wait for queued background `MADV_DONTNEED` evictions to drain (for deterministic tests)."""
+        worker = self._madv_worker
+        if worker is not None:
+            worker.wait_idle()
+
+    def _record_mmap_pages(self, flat_idx: np.ndarray) -> None:
+        """Record touched `cpu_mmap` pages in the bounded ring and evict overflow via `MADV_DONTNEED`."""
+        if self._madv_worker is None or self._madv_ring is None or flat_idx.size == 0:
+            return
+        ps = self._page_size
+        page_mask = np.uint64(~(ps - 1) & 0xFFFFFFFFFFFFFFFF)
+        idx_u64 = np.unique(flat_idx.astype(np.uint64))
+        qp_addr0 = np.uint64(self._qp_base_addr) + idx_u64 * np.uint64(self._qp_row_bytes)
+        qp_p0 = qp_addr0 & page_mask
+        qp_p1 = (qp_addr0 + np.uint64(self._qp_row_bytes - 1)) & page_mask
+        sc_addr0 = np.uint64(self._sc_base_addr) + idx_u64 * np.uint64(self._sc_row_bytes)
+        sc_p0 = sc_addr0 & page_mask
+        sc_p1 = (sc_addr0 + np.uint64(self._sc_row_bytes - 1)) & page_mask
+
+        parts = [qp_p0, sc_p0]
+        if bool(np.any(qp_p1 != qp_p0)):
+            parts.append(qp_p1[qp_p1 != qp_p0])
+        if bool(np.any(sc_p1 != sc_p0)):
+            parts.append(sc_p1[sc_p1 != sc_p0])
+        unique_pages = np.unique(np.concatenate(parts)).tolist()
+
+        with self._madv_lock:
+            worker = self._madv_worker
+            ring = self._madv_ring
+            if self._closed or worker is None or ring is None:
+                return
+            resident = self._madv_resident
+            max_pages = self._madv_max_pages
+            head = self._madv_head
+            evicted: List[int] = []
+            for p in unique_pages:
+                if p in resident:
+                    continue
+                old = int(ring[head])
+                if old != 0:
+                    resident.discard(old)
+                    evicted.append(old)
+                ring[head] = p
+                resident.add(p)
+                head += 1
+                if head >= max_pages:
+                    head = 0
+            self._madv_head = head
+            if evicted:
+                worker.enqueue(worker.gen_box[0], evicted)
+
+    def _load_scales_into_ram(self, fd: int, sc_shape: Tuple[int, ...]) -> np.ndarray:
+        """Load the full fp16 `scales` tensor into host RAM via 4 KiB-aligned `F_NOCACHE` pread."""
+        sc_total_bytes = int(np.prod(sc_shape)) * 2
+        scales_ram = np.empty(sc_shape, dtype=np.float16)
+        if sc_total_bytes == 0:
+            return scales_ram
+        dst = memoryview(scales_ram).cast("B")
+        chunk_bytes = 16 * 1024 * 1024  # 16 MiB (multiple of 4096)
+        copied = 0
+        file_pos = self._sc_offset
+        while copied < sc_total_bytes:
+            want = min(chunk_bytes, sc_total_bytes - copied)
+            sec_off = file_pos & ~4095
+            delta = file_pos - sec_off
+            sec_len = (delta + want + 4095) & ~4095
+            raw = os.pread(fd, sec_len, sec_off)
+            if len(raw) < delta + want:
+                raise OSError(
+                    f"Short SSD Engram pread while loading RAM scales at offset {file_pos}: "
+                    f"got {max(0, len(raw) - delta)}/{want}B"
+                )
+            dst[copied : copied + want] = raw[delta : delta + want]
+            copied += want
+            file_pos += want
+        return scales_ram
+
+    def bind_ngram_spec(
+        self,
+        *,
+        layer_multipliers_np: np.ndarray,
+        vocab_sizes_np: np.ndarray,
+        offsets_np: np.ndarray,
+        ngram_size: int = 3,
+        heads_per_ngram: int = 8,
+        eos_id: int = 248044,
+    ) -> None:
+        """Bind Layer-2 PLE n-gram hashing parameters so `prefetch_tokens_async` can compute row indices."""
+        self._ngram_spec = {
+            "layer_multipliers_np": np.asarray(layer_multipliers_np, dtype=np.int64),
+            "vocab_sizes_np": np.asarray(vocab_sizes_np, dtype=np.int64),
+            "offsets_np": np.asarray(offsets_np, dtype=np.int64),
+            "ngram_size": int(ngram_size),
+            "heads_per_ngram": int(heads_per_ngram),
+            "eos_id": int(eos_id),
+        }
+
+    def bind_ple_layer(self, ple_layer: Any) -> None:
+        """Bind n-gram hash parameters directly from a loaded `Qwen4PLELayer`."""
+        m = getattr(ple_layer, "layer_multipliers_np", None)
+        vs = getattr(ple_layer, "vocab_sizes_np", None)
+        off = getattr(ple_layer, "offsets_np", None)
+        if m is None or vs is None or off is None:
+            return
+        self.bind_ngram_spec(
+            layer_multipliers_np=m,
+            vocab_sizes_np=vs,
+            offsets_np=off,
+            ngram_size=int(getattr(ple_layer, "ngram_size", 3)),
+            heads_per_ngram=int(getattr(ple_layer, "heads_per_ngram", 8)),
+            eos_id=int(getattr(ple_layer, "eos_id", 248044)),
+        )
+
+    def has_ngram_spec(self) -> bool:
+        return self._ngram_spec is not None
 
     def close(self) -> None:
         lock = getattr(self, "_lock", None)
+        madv_lock = getattr(self, "_madv_lock", None)
+        madv_worker: Optional[_MadvWorker] = None
+        ssd_pool: Optional[ThreadPoolExecutor] = None
+        prefetch_pool: Optional[ThreadPoolExecutor] = None
+
+        # 1. Mark closed & invalidate madv generation before waiting on workers.
+        if madv_lock is not None:
+            with madv_lock:
+                self._closed = True
+                madv_worker = self._madv_worker
+                self._madv_worker = None
+                if madv_worker is not None:
+                    madv_worker.gen_box[0] += 1
+
+        if lock is not None:
+            with lock:
+                self._closed = True
+                self._prefetch_epoch += 1
+                self._cancel_pending_prefetch_locked()
+                # Wait for any active lock-free pread/mmap-touch I/O to finish before shutdown/unmap.
+                io_cv = getattr(self, "_io_cv", None)
+                if io_cv is not None:
+                    while getattr(self, "_active_io", 0) > 0:
+                        io_cv.wait()
+                ssd_pool = self._ssd_pool
+                self._ssd_pool = None
+                prefetch_pool = self._prefetch_pool
+                self._prefetch_pool = None
+        else:
+            self._closed = True
+
+        # 2. Join ALL background worker threads BEFORE closing fd or unmapping mmap!
+        if prefetch_pool is not None:
+            try:
+                prefetch_pool.shutdown(wait=True)
+            except Exception:
+                pass
+        if ssd_pool is not None:
+            try:
+                ssd_pool.shutdown(wait=True)
+            except Exception:
+                pass
+        if madv_worker is not None:
+            try:
+                madv_worker.stop_and_join()
+                self._madv_evicted_final = madv_worker.evicted_count
+            except Exception:
+                pass
+
+        # 3. Safe to close fd and unmap memmaps now that zero workers can touch them.
         if lock is not None:
             lock.acquire()
         try:
-            self._closed = True
-            if self._ssd_pool is not None:
-                try:
-                    self._ssd_pool.shutdown(wait=True)
-                except Exception:
-                    pass
-                self._ssd_pool = None
             if self._ssd_fd is not None:
                 try:
                     os.close(self._ssd_fd)
                 except OSError:
                     pass
                 self._ssd_fd = None
+            for mm_attr in ("q_packed_mm", "scales_mm"):
+                mm = getattr(self, mm_attr, None)
+                if mm is not None:
+                    try:
+                        raw_mm = getattr(mm, "_mmap", None)
+                        if raw_mm is not None:
+                            raw_mm.close()
+                    except Exception:
+                        pass
+                    setattr(self, mm_attr, None)
+            self._scales_ram = None
+            self._cache4_keys = None
+            self._cache4_qp = None
+            self._cache4_sc = None
+            self._cache4_rr = None
+            self._cache_keys = None
+            self._cache_qp = None
+            self._cache_sc = None
+            self._madv_ring = None
+            madv_res = getattr(self, "_madv_resident", None)
+            if madv_res is not None:
+                madv_res.clear()
         finally:
             if lock is not None:
                 lock.release()
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _aligned_pread(fd: int, size: int, offset: int) -> bytes:
+        """4 KiB sector-aligned `os.pread` for macOS APFS `F_NOCACHE` Direct-DMA."""
+        sec_off = offset & ~4095
+        delta = offset - sec_off
+        sec_len = (delta + size + 4095) & ~4095
+        raw = os.pread(fd, sec_len, sec_off)
+        return raw[delta : delta + size]
+
+    @staticmethod
+    def _decode_ssd_row_qp(q_buf: bytes, qp_rb: int, row_idx: int) -> np.ndarray:
+        if len(q_buf) != qp_rb:
+            raise OSError(
+                f"Short SSD Engram pread for row {row_idx}: q_packed={len(q_buf)}/{qp_rb}B"
+            )
+        return np.frombuffer(q_buf, dtype=np.uint8).reshape(4, 16)
 
     @staticmethod
     def _decode_ssd_row_pair(
@@ -712,13 +1273,282 @@ class Qwen4Q4_0EngramTable:
             np.frombuffer(s_buf, dtype=np.float16),
         )
 
-    def _read_ssd_rows(self, flat_idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        lock = getattr(self, "_lock", None)
-        if lock is None:
-            lock = threading.Lock()
-            self._lock = lock
-        with lock:
-            if getattr(self, "_closed", False) or self._ssd_fd is None:
+    def _cache4_set_indices(self, rows: np.ndarray) -> np.ndarray:
+        """Vectorized Fibonacci/multiplicative set hash `(row * 2654435761) >> shift & mask`."""
+        h = (rows.astype(np.uint64) * np.uint64(_ENGRAM_HASH_MULT)) >> np.uint64(self._cache4_shift)
+        return (h & np.uint64(self._cache4_mask)).astype(np.intp)
+
+    def _cache4_insert_locked(
+        self, row: int, q_arr: np.ndarray, s_arr: Optional[np.ndarray]
+    ) -> None:
+        assert self._cache4_keys is not None and self._cache4_qp is not None and self._cache4_rr is not None
+        s_idx = ((int(row) * _ENGRAM_HASH_MULT) >> self._cache4_shift) & self._cache4_mask
+        keys_row = self._cache4_keys[s_idx]
+        # Update in-place if already resident (prevents duplicate entries across ways).
+        for w in range(4):
+            if int(keys_row[w]) == row:
+                self._cache4_qp[s_idx, w] = q_arr
+                if self._cache4_sc is not None and s_arr is not None:
+                    self._cache4_sc[s_idx, w] = s_arr
+                return
+        # Prefer an empty (-1) way first, then round-robin victim way.
+        way = -1
+        for w in range(4):
+            if int(keys_row[w]) < 0:
+                way = w
+                break
+        if way < 0:
+            way = int(self._cache4_rr[s_idx])
+            self._cache4_rr[s_idx] = (way + 1) & 3
+        self._cache4_qp[s_idx, way] = q_arr
+        if self._cache4_sc is not None and s_arr is not None:
+            self._cache4_sc[s_idx, way] = s_arr
+        keys_row[way] = row
+
+    def _cancel_pending_prefetch_locked(self) -> None:
+        """Cancel queued (not-yet-running) prefetch futures and release their `_in_flight` markers."""
+        remaining: List[Tuple[Future, List[int], threading.Event]] = []
+        for fut, rows_chunk, ev in self._prefetch_futures:
+            if fut.done():
+                continue
+            if fut.cancel():
+                for r in rows_chunk:
+                    if self._in_flight.get(r) is ev:
+                        self._in_flight.pop(r, None)
+                ev.set()
+            else:
+                remaining.append((fut, rows_chunk, ev))
+        self._prefetch_futures = remaining
+
+    def clear_pending_prefetch(self) -> None:
+        """Cancel any unstarted background Engram prefetch jobs and bump prefetch epoch."""
+        with self._lock:
+            self._prefetch_epoch += 1
+            self._cancel_pending_prefetch_locked()
+
+    def wait_prefetch_idle(self, timeout: Optional[float] = None) -> None:
+        """Wait for currently queued background prefetch jobs to finish."""
+        with self._lock:
+            futs = [item[0] for item in self._prefetch_futures]
+        for fut in futs:
+            try:
+                fut.result(timeout=timeout)
+            except Exception:
+                pass
+
+    def _get_prefetch_pool_locked(self) -> ThreadPoolExecutor:
+        if self._ssd_pool is not None:
+            return self._ssd_pool
+        if self._prefetch_pool is None:
+            self._prefetch_pool = ThreadPoolExecutor(
+                max_workers=4, thread_name_prefix="qwen4_engram_pf"
+            )
+        return self._prefetch_pool
+
+    def _run_ssd_prefetch_chunk(
+        self, rows_chunk: List[int], ev: threading.Event, epoch: int
+    ) -> None:
+        fetched: List[Tuple[int, np.ndarray, Optional[np.ndarray]]] = []
+        entered_io = False
+        try:
+            with self._lock:
+                if self._closed or self._ssd_fd is None or self._prefetch_epoch != epoch:
+                    return
+                self._active_io += 1
+                entered_io = True
+                fd = self._ssd_fd
+                qp_base = self._qp_offset
+                sc_base = self._sc_offset
+                qp_rb = self._qp_row_bytes
+                sc_rb = self._sc_row_bytes
+                use_ram_scales = self._scales_ram is not None
+
+            aligned_pread = self._aligned_pread
+            decode_qp = self._decode_ssd_row_qp
+            decode_pair = self._decode_ssd_row_pair
+            for r in rows_chunk:
+                if self._closed or self._prefetch_epoch != epoch:
+                    break
+                try:
+                    q_buf = aligned_pread(fd, qp_rb, qp_base + r * qp_rb)
+                    if use_ram_scales:
+                        q_arr = decode_qp(q_buf, qp_rb, r)
+                        fetched.append((r, q_arr, None))
+                    else:
+                        s_buf = aligned_pread(fd, sc_rb, sc_base + r * sc_rb)
+                        q_arr, s_arr = decode_pair(q_buf, s_buf, qp_rb, sc_rb, r)
+                        fetched.append((r, q_arr, s_arr))
+                except OSError:
+                    # Best-effort prefetch: let foreground read surface I/O errors cleanly.
+                    continue
+        finally:
+            with self._lock:
+                if not self._closed and self._cache4_keys is not None:
+                    for r, q_arr, s_arr in fetched:
+                        self._cache4_insert_locked(r, q_arr, s_arr)
+                for r in rows_chunk:
+                    if self._in_flight.get(r) is ev:
+                        self._in_flight.pop(r, None)
+                if entered_io:
+                    self._active_io -= 1
+                    if self._active_io == 0:
+                        self._io_cv.notify_all()
+            ev.set()
+
+    def _run_mmap_prefetch_chunk(
+        self, rows_chunk: List[int], ev: threading.Event, epoch: int
+    ) -> None:
+        touched_rows: List[int] = []
+        entered_io = False
+        try:
+            with self._lock:
+                if (
+                    self._closed
+                    or self.q_packed_mm is None
+                    or self.scales_mm is None
+                    or self._prefetch_epoch != epoch
+                ):
+                    return
+                self._active_io += 1
+                entered_io = True
+                qp_mm = self.q_packed_mm
+                sc_mm = self.scales_mm
+
+            for r in rows_chunk:
+                if self._closed or self._prefetch_epoch != epoch:
+                    break
+                # Touch first & last byte of each row to fault both pages if row straddles a boundary.
+                _ = int(qp_mm[r, 0, 0]) + int(qp_mm[r, 3, 15])
+                _ = int(sc_mm[r, 0].view(np.uint16)) + int(sc_mm[r, 3].view(np.uint16))
+                touched_rows.append(r)
+            if touched_rows and not self._closed:
+                self._record_mmap_pages(np.asarray(touched_rows, dtype=np.int64))
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                for r in rows_chunk:
+                    if self._in_flight.get(r) is ev:
+                        self._in_flight.pop(r, None)
+                if entered_io:
+                    self._active_io -= 1
+                    if self._active_io == 0:
+                        self._io_cv.notify_all()
+            ev.set()
+
+    def prefetch_rows_async(self, row_indices: np.ndarray) -> None:
+        """Submit non-blocking single-flight background reads/page-touches for raw Engram row indices."""
+        if self.mode == "metal_nocopy" or self._closed:
+            return
+        flat = np.unique(np.asarray(row_indices, dtype=np.int64).reshape(-1))
+        if flat.size == 0:
+            return
+        if self._num_rows > 0:
+            flat = flat[(flat >= 0) & (flat < self._num_rows)]
+            if flat.size == 0:
+                return
+
+        if self.mode == "ssd_stream":
+            if not self._engram_opt:
+                return
+            with self._lock:
+                if self._closed or self._ssd_fd is None or self._cache4_keys is None:
+                    return
+                # Prune completed futures lazily.
+                if len(self._prefetch_futures) > 64:
+                    self._prefetch_futures = [
+                        item for item in self._prefetch_futures if not item[0].done()
+                    ]
+                set_idx = self._cache4_set_indices(flat)
+                hits = np.any(self._cache4_keys[set_idx] == flat[:, None], axis=1)
+                misses = flat[~hits]
+                if misses.size == 0:
+                    return
+                to_fetch = [int(r) for r in misses.tolist() if int(r) not in self._in_flight]
+                if not to_fetch:
+                    return
+                pool = self._get_prefetch_pool_locked()
+                epoch = self._prefetch_epoch
+                n_chunks = min(4, len(to_fetch)) if len(to_fetch) > 8 else 1
+                chunks = [to_fetch[i::n_chunks] for i in range(n_chunks)]
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    ev = threading.Event()
+                    for r in chunk:
+                        self._in_flight[r] = ev
+                    try:
+                        fut = pool.submit(self._run_ssd_prefetch_chunk, chunk, ev, epoch)
+                        self._prefetch_futures.append((fut, chunk, ev))
+                    except RuntimeError:
+                        for r in chunk:
+                            if self._in_flight.get(r) is ev:
+                                self._in_flight.pop(r, None)
+                        ev.set()
+        elif self.mode == "cpu_mmap":
+            with self._lock:
+                if self._closed or self.q_packed_mm is None or self.scales_mm is None:
+                    return
+                if len(self._prefetch_futures) > 64:
+                    self._prefetch_futures = [
+                        item for item in self._prefetch_futures if not item[0].done()
+                    ]
+                to_fetch = [int(r) for r in flat.tolist() if int(r) not in self._in_flight]
+                if not to_fetch:
+                    return
+                pool = self._get_prefetch_pool_locked()
+                epoch = self._prefetch_epoch
+                n_chunks = min(4, len(to_fetch)) if len(to_fetch) > 16 else 1
+                chunks = [to_fetch[i::n_chunks] for i in range(n_chunks)]
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    ev = threading.Event()
+                    for r in chunk:
+                        self._in_flight[r] = ev
+                    try:
+                        fut = pool.submit(self._run_mmap_prefetch_chunk, chunk, ev, epoch)
+                        self._prefetch_futures.append((fut, chunk, ev))
+                    except RuntimeError:
+                        for r in chunk:
+                            if self._in_flight.get(r) is ev:
+                                self._in_flight.pop(r, None)
+                        ev.set()
+
+    def prefetch_tokens_async(
+        self,
+        token_ids: Sequence[int],
+        ngram_ctx: Optional[np.ndarray] = None,
+        *,
+        ple_layer: Optional[Any] = None,
+    ) -> None:
+        """Compute exact next n-gram Engram row indices without mutating `ngram_ctx` and prefetch async."""
+        if self.mode == "metal_nocopy" or self._closed or len(token_ids) == 0:
+            return
+        if self.mode == "ssd_stream" and not self._engram_opt:
+            return
+        if self._ngram_spec is None and ple_layer is not None:
+            self.bind_ple_layer(ple_layer)
+        spec = self._ngram_spec
+        if spec is None:
+            return
+        indices, _ = compute_engram_indices(
+            token_ids,
+            ngram_ctx,
+            layer_multipliers_np=spec["layer_multipliers_np"],
+            vocab_sizes_np=spec["vocab_sizes_np"],
+            offsets_np=spec["offsets_np"],
+            ngram_size=spec["ngram_size"],
+            heads_per_ngram=spec["heads_per_ngram"],
+            eos_id=spec["eos_id"],
+        )
+        self.prefetch_rows_async(indices)
+
+    def _read_ssd_rows_legacy(self, flat_idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Legacy 4.7 MB direct-mapped 2-pread path (`COASTLINE_ENGRAM_OPT=0`)."""
+        flat_idx = np.asarray(flat_idx, dtype=np.int64).reshape(-1)
+        with self._lock:
+            if self._closed or self._ssd_fd is None:
                 raise RuntimeError("Qwen4Q4_0EngramTable SSD descriptor is closed.")
             assert (
                 self._cache_keys is not None
@@ -726,6 +1556,8 @@ class Qwen4Q4_0EngramTable:
                 and self._cache_sc is not None
             )
             n = int(flat_idx.shape[0])
+            if n == 0:
+                return np.empty((0, 4, 16), dtype=np.uint8), np.empty((0, 4), dtype=np.float16)
             mask = self._SSD_CACHE_SLOTS - 1
             slots = flat_idx & mask
             hits = self._cache_keys[slots] == flat_idx
@@ -795,8 +1627,6 @@ class Qwen4Q4_0EngramTable:
                             csc[sl] = s_arr
                             ck[sl] = r
             elif n_m > 32:
-                from concurrent.futures import ThreadPoolExecutor
-
                 n_workers = 8
                 indexed_rows = list(enumerate(rows_list))
                 chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
@@ -833,27 +1663,303 @@ class Qwen4Q4_0EngramTable:
             s_sel[miss_pos] = miss_sc[miss_inv]
             return p_sel, s_sel
 
-    def gather(self, indices_np: np.ndarray) -> mx.array:
-        """Gather `(B, T, 16)` int64 row indices -> `(B, T, 2048)` BF16."""
+    def _read_ssd_rows_opt(self, flat_idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Optimized 4-way set-associative cache + RAM scales + 4 KiB `F_NOCACHE` pread + prefetch join."""
+        flat_idx = np.asarray(flat_idx, dtype=np.int64).reshape(-1)
+        n = int(flat_idx.shape[0])
+        if n == 0:
+            return np.empty((0, 4, 16), dtype=np.uint8), np.empty((0, 4), dtype=np.float16)
+
+        set_idx = self._cache4_set_indices(flat_idx)
+        p_sel = np.empty((n, 4, 16), dtype=np.uint8)
+        s_sel: Optional[np.ndarray] = None
+        wait_events: Set[threading.Event] = set()
+        miss_pos: np.ndarray = np.empty((0,), dtype=np.intp)
+        miss_rows: np.ndarray = np.empty((0,), dtype=np.int64)
+        miss_inv: np.ndarray = np.empty((0,), dtype=np.intp)
+        fd: int = -1
+        pool: Optional[ThreadPoolExecutor] = None
+        use_ram_scales: bool = False
+        qp_base: int = 0
+        sc_base: int = 0
+        qp_rb: int = 64
+        sc_rb: int = 8
+
+        # Phase 1: Check 4-way cache under lock & copy hits into request-owned buffers.
+        with self._lock:
+            if self._closed or self._ssd_fd is None:
+                raise RuntimeError("Qwen4Q4_0EngramTable SSD descriptor is closed.")
+            assert self._cache4_keys is not None and self._cache4_qp is not None
+            scales_ram = self._scales_ram
+            if scales_ram is not None:
+                s_sel = np.ascontiguousarray(scales_ram[flat_idx])
+            else:
+                s_sel = np.empty((n, 4), dtype=np.float16)
+
+            cand_keys = self._cache4_keys[set_idx]      # (n, 4)
+            eq = cand_keys == flat_idx[:, None]         # (n, 4)
+            hits = np.any(eq, axis=1)                   # (n,)
+
+            if bool(np.all(hits)):
+                hit_ways = np.argmax(eq, axis=1)
+                p_sel = np.ascontiguousarray(self._cache4_qp[set_idx, hit_ways])
+                if scales_ram is None:
+                    assert self._cache4_sc is not None
+                    s_sel = np.ascontiguousarray(self._cache4_sc[set_idx, hit_ways])
+                return p_sel, s_sel
+
+            if bool(np.any(hits)):
+                hit_sets = set_idx[hits]
+                hit_ways = np.argmax(eq[hits], axis=1)
+                p_sel[hits] = self._cache4_qp[hit_sets, hit_ways]
+                if scales_ram is None:
+                    assert self._cache4_sc is not None
+                    s_sel[hits] = self._cache4_sc[hit_sets, hit_ways]
+
+            miss_pos = np.flatnonzero(~hits)
+            if self._in_flight:
+                for r in np.unique(flat_idx[miss_pos]).tolist():
+                    ev = self._in_flight.get(int(r))
+                    if ev is not None:
+                        wait_events.add(ev)
+
+            if not wait_events:
+                miss_rows, miss_inv = np.unique(flat_idx[miss_pos], return_inverse=True)
+                self._active_io += 1
+                fd = self._ssd_fd
+                pool = self._ssd_pool
+                use_ram_scales = scales_ram is not None
+                qp_base = self._qp_offset
+                sc_base = self._sc_offset
+                qp_rb = self._qp_row_bytes
+                sc_rb = self._sc_row_bytes
+
+        # Phase 2 & 3 (only if missed rows are in-flight from prefetch): wait outside lock, then re-check.
+        if wait_events:
+            for ev in wait_events:
+                ev.wait(timeout=0.05)
+            with self._lock:
+                if self._closed or self._ssd_fd is None:
+                    raise RuntimeError("Qwen4Q4_0EngramTable SSD descriptor is closed.")
+                assert self._cache4_keys is not None and self._cache4_qp is not None
+                scales_ram = self._scales_ram
+                if miss_pos.size > 0:
+                    rem_rows = flat_idx[miss_pos]
+                    rem_sets = set_idx[miss_pos]
+                    rem_eq = self._cache4_keys[rem_sets] == rem_rows[:, None]
+                    re_hits = np.any(rem_eq, axis=1)
+                    if bool(np.any(re_hits)):
+                        rh_pos = miss_pos[re_hits]
+                        rh_sets = rem_sets[re_hits]
+                        rh_ways = np.argmax(rem_eq[re_hits], axis=1)
+                        p_sel[rh_pos] = self._cache4_qp[rh_sets, rh_ways]
+                        if scales_ram is None:
+                            assert self._cache4_sc is not None and s_sel is not None
+                            s_sel[rh_pos] = self._cache4_sc[rh_sets, rh_ways]
+                        miss_pos = miss_pos[~re_hits]
+                if miss_pos.size == 0:
+                    assert s_sel is not None
+                    return p_sel, s_sel
+
+                miss_rows, miss_inv = np.unique(flat_idx[miss_pos], return_inverse=True)
+                self._active_io += 1
+                fd = self._ssd_fd
+                pool = self._ssd_pool
+                use_ram_scales = scales_ram is not None
+                qp_base = self._qp_offset
+                sc_base = self._sc_offset
+                qp_rb = self._qp_row_bytes
+                sc_rb = self._sc_row_bytes
+
+        # Phase 4: Perform 4 KiB sector-aligned `os.pread` OUTSIDE `_lock`.
+        n_m = int(miss_rows.shape[0])
+        miss_qp = np.empty((n_m, 4, 16), dtype=np.uint8)
+        miss_sc: Optional[np.ndarray] = None if use_ram_scales else np.empty((n_m, 4), dtype=np.float16)
+        rows_list = miss_rows.tolist()
+        aligned_pread = self._aligned_pread
+        decode_qp = self._decode_ssd_row_qp
+        decode_pair = self._decode_ssd_row_pair
+        io_ok = False
+        try:
+            if use_ram_scales:
+                # RAM-resident scales: strictly 1 aligned pread per missed row (2x lower NVMe IOPS!)
+                if pool is not None and n_m >= 2:
+                    if n_m <= 32:
+                        reqs = [(qp_rb, qp_base + r * qp_rb) for r in rows_list]
+                        bufs = list(pool.map(lambda p: aligned_pread(fd, p[0], p[1]), reqs))
+                        for idx_r, r in enumerate(rows_list):
+                            miss_qp[idx_r] = decode_qp(bufs[idx_r], qp_rb, r)
+                    else:
+                        n_workers = 16
+                        indexed_rows = list(enumerate(rows_list))
+                        chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
+
+                        def _fetch_qp_chunk(chunk: List[Tuple[int, int]]) -> List[Tuple[int, int, bytes]]:
+                            return [
+                                (idx_r, r, aligned_pread(fd, qp_rb, qp_base + r * qp_rb))
+                                for idx_r, r in chunk
+                            ]
+
+                        for batch in pool.map(_fetch_qp_chunk, chunks):
+                            for idx_r, r, q_buf in batch:
+                                miss_qp[idx_r] = decode_qp(q_buf, qp_rb, r)
+                elif n_m > 32:
+                    n_workers = 8
+                    indexed_rows = list(enumerate(rows_list))
+                    chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
+
+                    def _fetch_qp_chunk(chunk: List[Tuple[int, int]]) -> List[Tuple[int, int, bytes]]:
+                        return [
+                            (idx_r, r, aligned_pread(fd, qp_rb, qp_base + r * qp_rb))
+                            for idx_r, r in chunk
+                        ]
+
+                    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                        for batch in ex.map(_fetch_qp_chunk, chunks):
+                            for idx_r, r, q_buf in batch:
+                                miss_qp[idx_r] = decode_qp(q_buf, qp_rb, r)
+                else:
+                    for idx_r, r in enumerate(rows_list):
+                        q_buf = aligned_pread(fd, qp_rb, qp_base + r * qp_rb)
+                        miss_qp[idx_r] = decode_qp(q_buf, qp_rb, r)
+            else:
+                assert miss_sc is not None
+                if pool is not None and n_m >= 2:
+                    if n_m <= 32:
+                        reqs = [(qp_rb, qp_base + r * qp_rb) for r in rows_list] + [
+                            (sc_rb, sc_base + r * sc_rb) for r in rows_list
+                        ]
+                        bufs = list(pool.map(lambda p: aligned_pread(fd, p[0], p[1]), reqs))
+                        for idx_r, r in enumerate(rows_list):
+                            q_arr, s_arr = decode_pair(bufs[idx_r], bufs[n_m + idx_r], qp_rb, sc_rb, r)
+                            miss_qp[idx_r] = q_arr
+                            miss_sc[idx_r] = s_arr
+                    else:
+                        n_workers = 16
+                        indexed_rows = list(enumerate(rows_list))
+                        chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
+
+                        def _fetch_pair_chunk(
+                            chunk: List[Tuple[int, int]]
+                        ) -> List[Tuple[int, int, bytes, bytes]]:
+                            return [
+                                (
+                                    idx_r,
+                                    r,
+                                    aligned_pread(fd, qp_rb, qp_base + r * qp_rb),
+                                    aligned_pread(fd, sc_rb, sc_base + r * sc_rb),
+                                )
+                                for idx_r, r in chunk
+                            ]
+
+                        for batch in pool.map(_fetch_pair_chunk, chunks):
+                            for idx_r, r, q_buf, s_buf in batch:
+                                q_arr, s_arr = decode_pair(q_buf, s_buf, qp_rb, sc_rb, r)
+                                miss_qp[idx_r] = q_arr
+                                miss_sc[idx_r] = s_arr
+                elif n_m > 32:
+                    n_workers = 8
+                    indexed_rows = list(enumerate(rows_list))
+                    chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
+
+                    def _fetch_pair_chunk(
+                        chunk: List[Tuple[int, int]]
+                    ) -> List[Tuple[int, int, bytes, bytes]]:
+                        return [
+                            (
+                                idx_r,
+                                r,
+                                aligned_pread(fd, qp_rb, qp_base + r * qp_rb),
+                                aligned_pread(fd, sc_rb, sc_base + r * sc_rb),
+                            )
+                            for idx_r, r in chunk
+                        ]
+
+                    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                        for batch in ex.map(_fetch_pair_chunk, chunks):
+                            for idx_r, r, q_buf, s_buf in batch:
+                                q_arr, s_arr = decode_pair(q_buf, s_buf, qp_rb, sc_rb, r)
+                                miss_qp[idx_r] = q_arr
+                                miss_sc[idx_r] = s_arr
+                else:
+                    for idx_r, r in enumerate(rows_list):
+                        q_buf = aligned_pread(fd, qp_rb, qp_base + r * qp_rb)
+                        s_buf = aligned_pread(fd, sc_rb, sc_base + r * sc_rb)
+                        q_arr, s_arr = decode_pair(q_buf, s_buf, qp_rb, sc_rb, r)
+                        miss_qp[idx_r] = q_arr
+                        miss_sc[idx_r] = s_arr
+            io_ok = True
+        finally:
+            with self._lock:
+                if io_ok and not self._closed and self._cache4_keys is not None:
+                    for idx_r, r in enumerate(rows_list):
+                        self._cache4_insert_locked(
+                            r, miss_qp[idx_r], None if miss_sc is None else miss_sc[idx_r]
+                        )
+                self._active_io -= 1
+                if self._active_io == 0:
+                    self._io_cv.notify_all()
+
+        assert s_sel is not None
+        p_sel[miss_pos] = miss_qp[miss_inv]
+        if miss_sc is not None:
+            s_sel[miss_pos] = miss_sc[miss_inv]
+        return p_sel, s_sel
+
+    def _read_ssd_rows(self, flat_idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        if self._engram_opt:
+            return self._read_ssd_rows_opt(flat_idx)
+        return self._read_ssd_rows_legacy(flat_idx)
+
+    def lookup_rows(self, flat_idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Thread-safe raw Q4_0 row lookup `(N,) int64 -> ((N, 4, 16) uint8, (N, 4) fp16)`."""
+        flat_idx = np.asarray(flat_idx, dtype=np.int64).reshape(-1)
+        if self.mode == "cpu_mmap":
+            if flat_idx.size == 0:
+                return np.empty((0, 4, 16), dtype=np.uint8), np.empty((0, 4), dtype=np.float16)
+            with self._lock:
+                if self._closed or self.q_packed_mm is None or self.scales_mm is None:
+                    raise RuntimeError("Qwen4Q4_0EngramTable cpu_mmap mapping is closed.")
+                self._active_io += 1
+                qp_mm = self.q_packed_mm
+                sc_mm = self.scales_mm
+            try:
+                p_sel = np.ascontiguousarray(qp_mm[flat_idx])  # (N, 4, 16) uint8
+                s_sel = np.ascontiguousarray(sc_mm[flat_idx])  # (N, 4) fp16
+                self._record_mmap_pages(flat_idx)
+                return p_sel, s_sel
+            finally:
+                with self._lock:
+                    self._active_io -= 1
+                    if self._active_io == 0:
+                        self._io_cv.notify_all()
+        if self.mode == "ssd_stream":
+            return self._read_ssd_rows(flat_idx)
+        raise RuntimeError(f"lookup_rows is only supported for cpu_mmap/ssd_stream, not {self.mode!r}")
+
+    def gather_np(self, indices_np: np.ndarray) -> np.ndarray:
+        """Pure-CPU/IO gather + Q4_0 dequant `(B, T, 16)` int64 -> `(B, T, 2048)` float32 NumPy."""
         orig_shape = indices_np.shape  # (B, T, 16)
         flat_idx = indices_np.reshape(-1)
-        if self.mode == "metal_nocopy":
-            assert self.q_packed_mx is not None and self.scales_mx is not None
-            idx_mx = mx.array(flat_idx.astype(np.uint32))
-            y = q4_0_engram_gather_mlx(self.q_packed_mx, self.scales_mx, idx_mx, out_dtype=mx.bfloat16)
-            return y.reshape(*orig_shape[:-1], orig_shape[-1] * 128)
-        elif self.mode == "cpu_mmap":
-            assert self.q_packed_mm is not None and self.scales_mm is not None
-            p_sel = np.ascontiguousarray(self.q_packed_mm[flat_idx])  # (N, 4, 16) uint8
-            s_sel = np.ascontiguousarray(self.scales_mm[flat_idx])    # (N, 4) fp16
-        else:
-            p_sel, s_sel = self._read_ssd_rows(flat_idx)
+        p_sel, s_sel = self.lookup_rows(flat_idx)
         # Fast vectorized CPU dequant (for T=1, N=16 rows = 1,152 bytes -> ~5 us!)
         lo = (p_sel & 0x0F).astype(np.int16) - 8
         hi = (p_sel >> 4).astype(np.int16) - 8
         q_int = np.stack((lo, hi), axis=-1).reshape(-1, 4, 32)
         y_f32 = q_int.astype(np.float32) * s_sel.astype(np.float32)[..., None]
-        return mx.array(y_f32.reshape(*orig_shape[:-1], orig_shape[-1] * 128)).astype(mx.bfloat16)
+        return np.ascontiguousarray(y_f32.reshape(*orig_shape[:-1], orig_shape[-1] * 128))
+
+    def gather(self, indices_np: np.ndarray) -> mx.array:
+        """Gather `(B, T, 16)` int64 row indices -> `(B, T, 2048)` BF16."""
+        orig_shape = indices_np.shape  # (B, T, 16)
+        if self.mode == "metal_nocopy":
+            assert self.q_packed_mx is not None and self.scales_mx is not None
+            flat_idx = indices_np.reshape(-1)
+            idx_mx = mx.array(flat_idx.astype(np.uint32))
+            y = q4_0_engram_gather_mlx(self.q_packed_mx, self.scales_mx, idx_mx, out_dtype=mx.bfloat16)
+            return y.reshape(*orig_shape[:-1], orig_shape[-1] * 128)
+        y_f32 = self.gather_np(indices_np)
+        return mx.array(y_f32).astype(mx.bfloat16)
 
 
 class Qwen4PLELayer(nn.Module):
@@ -896,38 +2002,37 @@ class Qwen4PLELayer(nn.Module):
         snap_out: Optional[Dict[str, Any]] = None,
     ) -> np.ndarray:
         """Compute `(B, T, 16)` Engram row indices purely from `input_ids` + 2-token history."""
-        B, T = input_ids_np.shape
+        B, _T = input_ids_np.shape
         ids = input_ids_np.astype(np.int64)
         if ple_cache is not None and ple_cache.get("ngram_ctx_gpu_dirty") and ple_cache.get("ngram_ctx_mx") is not None:
             ple_cache["ngram_ctx"] = np.asarray(ple_cache["ngram_ctx_mx"], dtype=np.int64).reshape(B, self.context_len).copy()
             ple_cache["ngram_ctx_gpu_dirty"] = False
-        if ple_cache is not None and ple_cache.get("ngram_ctx") is not None:
-            prev_ctx = ple_cache["ngram_ctx"]
-        else:
-            prev_ctx = np.full((B, self.context_len), self.eos_id, dtype=np.int64)
+        prev_ctx = (
+            ple_cache["ngram_ctx"]
+            if (ple_cache is not None and ple_cache.get("ngram_ctx") is not None)
+            else None
+        )
+        assert self.layer_multipliers_np is not None and self.vocab_sizes_np is not None and self.offsets_np is not None
+        if self.engram_table is not None and not self.engram_table.has_ngram_spec():
+            self.engram_table.bind_ple_layer(self)
 
-        history = np.concatenate([prev_ctx, ids], axis=-1)
+        indices, history = compute_engram_indices(
+            ids,
+            prev_ctx,
+            layer_multipliers_np=self.layer_multipliers_np,
+            vocab_sizes_np=self.vocab_sizes_np,
+            offsets_np=self.offsets_np,
+            ngram_size=self.ngram_size,
+            heads_per_ngram=self.heads_per_ngram,
+            eos_id=self.eos_id,
+        )
         if snap_out is not None:
             snap_out["ngram_history"] = history
         if ple_cache is not None:
             ple_cache["ngram_ctx"] = history[:, -self.context_len:].copy()
             ple_cache["ngram_ctx_mx"] = mx.array(ple_cache["ngram_ctx"], dtype=mx.int64)
             ple_cache["ngram_ctx_gpu_dirty"] = False
-
-        shifted = [_shift_right_ignore_eos_np(history, s, self.eos_id) for s in range(self.ngram_size)]
-        assert self.layer_multipliers_np is not None and self.vocab_sizes_np is not None and self.offsets_np is not None
-        m = self.layer_multipliers_np
-        blocks = []
-        for ng in range(2, self.ngram_size + 1):
-            s0 = (ng - 2) * self.heads_per_ngram
-            s1 = s0 + self.heads_per_ngram
-            mixed = shifted[0] * m[0]
-            for pos in range(1, ng):
-                mixed = np.bitwise_xor(mixed, shifted[pos] * m[pos])
-            vs = self.vocab_sizes_np[s0:s1].reshape(1, 1, -1)
-            off = self.offsets_np[s0:s1].reshape(1, 1, -1)
-            blocks.append(np.mod(mixed[..., None], vs) + off)
-        return np.concatenate(blocks, axis=-1)[:, -T:, :]
+        return indices
 
     def compute_ngram_ids_gpu_t1(self, cur_tok_mx: mx.array, ple_cache: Optional[Dict[str, Any]]) -> mx.array:
         """Zero-sync pure-GPU T=1 n-gram index computation for pipelined `metal_nocopy` decode!"""
@@ -1136,16 +2241,15 @@ class Qwen4GatedDeltaNet(nn.Module):
         ):
             n_keep = self.conv_kernel_size - 1
             conv_state = cache[0] if (cache is not None and cache[0] is not None) else mx.zeros((1, n_keep, self.conv_dim), dtype=mx.bfloat16)
-            state = cache[1] if cache is not None else None
-            if state is None:
-                state = mx.zeros((1, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
             g, beta = fused_gdn_ab_gates_t1(hidden_states, self.in_proj_ab_weight, self.A_log, self.dt_bias)
             q_in, k_in, v, new_conv_state = fused_gdn_pre_delta_noab_t1(mixed_qkv, conv_state, self._conv_weight_2d)
             if cache is not None:
                 cache[0] = new_conv_state
-            out, new_state = fused_gated_delta_t1_f4(q_in, k_in, v, g, beta, state)
+            out, new_state, _, _ = qwen4_gdn_step_or_deferred(
+                q_in, k_in, v, g, beta, cache, t1_f4_fn=fused_gated_delta_t1_f4
+            )
             if cache is not None:
-                cache[1] = new_state
+                set_qwen4_gdn_ssm_state(cache, new_state, clear_pending=True)
             out_rot = fused_gdn_norm_sigmoid_rht4096(
                 out, z, self.norm.weight, self.basis_out_in.signs, eps=self.norm.eps
             )
@@ -1176,12 +2280,11 @@ class Qwen4GatedDeltaNet(nn.Module):
                 snap_out["conv_history"] = mx.concatenate([conv_state, mixed_qkv], axis=1)
             if cache is not None:
                 cache[0] = new_conv_state
-            if state is None:
-                state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
+            out, new_state, base_ssm, pending = qwen4_gdn_step_or_deferred(q_in, k_in, v, g, beta, cache)
             if want_snap:
-                snap_out["pre_ssm"] = state
+                snap_out["pre_ssm"] = base_ssm
+                snap_out["pending_prefix"] = pending
                 snap_out["ssm_snaps"] = None
-            out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
         elif use_fused and 2 <= L <= 8 and self._conv_weight_2d is not None:
             q_in, k_in, v, g, beta, conv_input = fused_gdn_pre_delta_multi(
                 mixed_qkv, a, b, conv_state, self._conv_weight_2d, self.A_log, self.dt_bias,
@@ -1191,19 +2294,14 @@ class Qwen4GatedDeltaNet(nn.Module):
             )
             if cache is not None:
                 cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
-            if state is None:
-                state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
+            out, new_state, base_ssm, pending = qwen4_gdn_step_or_deferred(q_in, k_in, v, g, beta, cache)
             if want_snap:
-                # Zero-copy GDN rollback: run standard `gated_delta_kernel` (0 snapshot bytes written!)
-                # and store tiny `(q_in, k_in, v, g, beta)` + `pre_ssm` ref (~15 KB vs 14 MB/layer).
-                # Full acceptance pays zero rollback work; partial rejection replays only `keep` steps lazily.
-                out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+                # Zero-copy deferred GDN rollback: keep untouched `base_ssm` + tiny replay tuple (~15 KB).
                 snap_out["conv_history"] = conv_input
-                snap_out["pre_ssm"] = state
+                snap_out["pre_ssm"] = base_ssm
+                snap_out["pending_prefix"] = pending
                 snap_out["replay_args"] = (q_in, k_in, v, g, beta)
                 snap_out["ssm_snaps"] = None
-            else:
-                out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
         else:
             conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
             if cache is not None:
@@ -1221,23 +2319,30 @@ class Qwen4GatedDeltaNet(nn.Module):
 
             g = mx.exp(-mx.exp(self.A_log) * nn.softplus(a.astype(mx.float32) + self.dt_bias))
             beta = mx.sigmoid(b.astype(mx.float32))
-            if state is None:
-                state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
-            if want_snap and L >= 2:
+            if L <= 8 and cache is not None:
+                out, new_state, base_ssm, pending = qwen4_gdn_step_or_deferred(q_in, k_in, v, g, beta, cache)
+            else:
+                if cache is not None:
+                    flush_qwen4_gdn_layer(cache)
+                state = cache[1] if cache is not None else None
+                if state is None:
+                    state = mx.zeros((B, self.num_v_heads, self.head_v_dim, self.head_k_dim), dtype=mx.float32)
+                base_ssm, pending = state, None
                 out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+            if want_snap and L >= 2:
                 snap_out["conv_history"] = conv_input
-                snap_out["pre_ssm"] = state
+                snap_out["pre_ssm"] = base_ssm
+                snap_out["pending_prefix"] = pending
                 snap_out["replay_args"] = (q_in, k_in, v, g, beta)
                 snap_out["ssm_snaps"] = None
-            else:
-                if want_snap:
-                    snap_out["conv_history"] = conv_input
-                    snap_out["pre_ssm"] = state
-                    snap_out["ssm_snaps"] = None
-                out, new_state = gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+            elif want_snap:
+                snap_out["conv_history"] = conv_input
+                snap_out["pre_ssm"] = base_ssm
+                snap_out["pending_prefix"] = pending
+                snap_out["ssm_snaps"] = None
 
         if cache is not None:
-            cache[1] = new_state
+            set_qwen4_gdn_ssm_state(cache, new_state, clear_pending=True)
 
         if use_fused and B == 1 and L == 1 and self.value_dim == 4096:
             out_rot = fused_gdn_norm_sigmoid_rht4096(
@@ -2271,6 +3376,10 @@ class CoastlineQwen4Cache:
         self._verify_idx_snaps.clear()
         self._verify_ple_snap.clear()
 
+    def flush_deferred(self) -> int:
+        """Materialize any deferred in-register GDN rollback tuples back into layer caches."""
+        return flush_qwen4_cache_deferred(self)
+
     def rollback(self, keep: int, verify_len: int) -> None:
         """Exact O(1) rollback after a `verify_len`-token speculative verify, keeping `keep` tokens."""
         keep = int(keep)
@@ -2292,29 +3401,7 @@ class CoastlineQwen4Cache:
                         conv_hist = snap["conv_history"]
                         n_keep = int(self.config.linear_conv_kernel_dim) - 1
                         c[0] = mx.contiguous(conv_hist[:, keep : keep + n_keep, :])
-                        if keep == 0:
-                            c[1] = snap["pre_ssm"]
-                        else:
-                            replay_args = snap.get("replay_args")
-                            if replay_args is not None:
-                                q_r, k_r, v_r, g_r, b_r = replay_args
-                                _, rewound = gated_delta_kernel(
-                                    q_r[:, :keep],
-                                    k_r[:, :keep],
-                                    v_r[:, :keep],
-                                    g_r[:, :keep],
-                                    b_r[:, :keep],
-                                    snap["pre_ssm"],
-                                    mask=None,
-                                )
-                                c[1] = rewound
-                            else:
-                                ssm_snaps = snap.get("ssm_snaps")
-                                if ssm_snaps is None:
-                                    raise RuntimeError(
-                                        f"Missing GDN ssm_snaps/replay_args for layer {i} at keep={keep}, verify_len={verify_len}."
-                                    )
-                                c[1] = mx.contiguous(ssm_snaps[keep - 1])
+                        qwen4_gdn_rollback_layer(c, snap, keep, verify_len)
 
                 for i, d in self.idx_caches.items():
                     isnap = self._verify_idx_snaps.get(i)
@@ -2354,6 +3441,7 @@ class CoastlineQwen4Model(nn.Module):
     """Full 40-layer Coastline Qwen4-35B-A3B 2.41-bit MLX Model."""
 
     _supports_tail_absorb_last_only = True
+    _supports_input_ids_np = True
 
     def __init__(
         self,
@@ -2371,6 +3459,38 @@ class CoastlineQwen4Model(nn.Module):
         self.hyper_connection_mixer = Qwen4GatedResidual(config, use_combine=False)
         self.lm_head: Optional[Qwen4QuantLMHead] = None
         self.use_fused = True
+        self._engram_exec: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen4_engram_async")
+            if (engram_table is not None and engram_table.mode != "metal_nocopy")
+            else None
+        )
+
+    def _get_engram_exec(self) -> ThreadPoolExecutor:
+        if self._engram_exec is None:
+            self._engram_exec = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="qwen4_engram_async"
+            )
+        return self._engram_exec
+
+    def close(self) -> None:
+        ex = getattr(self, "_engram_exec", None)
+        if ex is not None:
+            self._engram_exec = None
+            try:
+                ex.shutdown(wait=True)
+            except Exception:
+                pass
+        if self.engram_table is not None:
+            self.engram_table.close()
+
+    def __del__(self) -> None:
+        ex = getattr(self, "_engram_exec", None)
+        if ex is not None:
+            self._engram_exec = None
+            try:
+                ex.shutdown(wait=False)
+            except Exception:
+                pass
 
     def make_cache(self, *, kv_quant: Optional[str] = None) -> CoastlineQwen4Cache:
         return CoastlineQwen4Cache(self.config, kv_quant=self.kv_quant if kv_quant is None else kv_quant)
@@ -2380,6 +3500,12 @@ class CoastlineQwen4Model(nn.Module):
             if lyr.ple is not None:
                 return lyr.ple
         return None
+
+    def _first_ple_layer_info(self) -> Tuple[Optional[int], Optional[Qwen4PLELayer]]:
+        for idx, lyr in enumerate(self.layers):
+            if lyr.ple is not None:
+                return idx, lyr.ple
+        return None, None
 
     def forward_hidden(
         self,
@@ -2412,16 +3538,33 @@ class CoastlineQwen4Model(nn.Module):
                     attn_cache_ref = c
                     break
 
-        async_pipe = (
-            resolve_qwen4_opt_flag("COASTLINE_QWEN4_ASYNC_PIPE")
-            and B == 1
-            and T == 1
-            and not capture_snapshots
-            and self.engram_table is not None
-            and self.engram_table.mode != "metal_nocopy"
-            and input_ids_np is None
+        async_pipe_raw = os.environ.get("COASTLINE_QWEN4_ASYNC_PIPE")
+        async_pipe_explicit_off = (
+            async_pipe_raw is not None
+            and async_pipe_raw.strip().lower() in ("0", "false", "no", "off")
         )
-        ple_lyr = self._ple_layer()
+        async_batch_on = _resolve_engram_async_batch()
+        if (
+            async_pipe_explicit_off
+            or self.engram_table is None
+            or self.engram_table.mode == "metal_nocopy"
+            or B != 1
+        ):
+            async_pipe = False
+        elif async_batch_on:
+            # Overlap Engram CPU/NVMe gather with pre-PLE layers for ALL B=1, 1<=T<=8 steps
+            # (including DFlash2 B=2..8 verify with capture_snapshots=True and input_ids_np!).
+            async_pipe = 1 <= T <= 8
+        else:
+            # Legacy A/B mode (`COASTLINE_ENGRAM_ASYNC_BATCH=0`): restrict async overlap to T==1 only.
+            async_pipe = (
+                resolve_qwen4_opt_flag("COASTLINE_QWEN4_ASYNC_PIPE")
+                and T == 1
+                and not capture_snapshots
+            )
+
+        first_ple_idx, ple_lyr = self._first_ple_layer_info()
+        ple_snap_dict = cache._verify_ple_snap if (capture_snapshots and cache is not None) else None
 
         def _finalize_output(h_out: mx.array) -> Union[mx.array, Tuple[mx.array, mx.array]]:
             if not tap_order:
@@ -2432,18 +3575,33 @@ class CoastlineQwen4Model(nn.Module):
             taps = mx.concatenate([captured_taps[k] for k in tap_order], axis=-1)
             return h_out, taps
 
-        if async_pipe and ple_lyr is not None and len(self.layers) > 1 and self.layers[0].ple is None:
-            # Validate cuts BEFORE mutating Layer 0 or PLE history so bad env values fail cleanly.
+        if async_pipe and ple_lyr is not None and first_ple_idx is not None and first_ple_idx >= 1:
+            # Validate cuts BEFORE mutating pre-PLE layers or PLE history so bad env values fail cleanly.
             async_cuts = _resolve_async_pipe_cuts()
-            # Snapshot Layer 0 state & PLE n-gram history so an Engram I/O error never leaves partial state.
-            l0_cache = cache.layer_caches[0] if cache is not None else None
-            l0_snap = None
-            if l0_cache is not None and isinstance(l0_cache, ArraysCache):
-                l0_snap = list(l0_cache.state)
-            elif l0_cache is not None and isinstance(l0_cache, KVCache):
-                l0_snap = (l0_cache.keys, l0_cache.values, int(l0_cache.offset))
-            elif l0_cache is not None and isinstance(l0_cache, TQ4KVCache):
-                l0_snap = int(l0_cache.offset)
+            n_layers = len(self.layers)
+
+            # Snapshot pre-PLE layer caches & PLE n-gram history for atomic rollback on Engram I/O error.
+            pre_layer_snaps: List[Tuple[int, Any, Any]] = []
+            if cache is not None:
+                for _pi in range(first_ple_idx):
+                    _lc = cache.layer_caches[_pi]
+                    _ls: Any = None
+                    if isinstance(_lc, ArraysCache):
+                        _c_raw = list(getattr(_lc, "_cache_list", _lc.cache))
+                        _ls = (_c_raw, _lc.left_padding, _lc.lengths, getattr(_lc, "_pending_replay", None))
+                    elif isinstance(_lc, KVCache):
+                        _ls = (_lc.keys, _lc.values, int(_lc.offset))
+                    elif isinstance(_lc, TQ4KVCache):
+                        _ls = int(_lc.offset)
+                    _ic = cache.idx_caches.get(_pi)
+                    _is = dict(_ic) if isinstance(_ic, dict) else None
+                    if (
+                        isinstance(_is, dict)
+                        and "pending_chunks" in _is
+                        and isinstance(_is["pending_chunks"], list)
+                    ):
+                        _is["pending_chunks"] = list(_is["pending_chunks"])
+                    pre_layer_snaps.append((_pi, _ls, _is))
             ple_c = cache.ple_cache if cache is not None else None
             ple_snap = (
                 (
@@ -2455,34 +3613,117 @@ class CoastlineQwen4Model(nn.Module):
                 else None
             )
 
-            # 1. Queue embed + Layer 0 on GPU immediately (depends only on GPU `input_ids`, no PLE needed!)
-            h = mx.tile(self.embed_tokens(input_ids), (1, 1, self.config.hc_count))
-            mask = create_attention_mask(h, attn_cache_ref)
+            # Eager submit launches Engram CPU/NVMe gather on `_engram_exec` BEFORE Embed + pre-PLE layers
+            # when `input_ids_np` is supplied or `T > 1` or `capture_snapshots=True`.
+            # For lazy T==1 without `input_ids_np`, queue Embed + pre-PLE layers + `mx.async_eval` FIRST
+            # so a pending upstream GPU argmax doesn't stall Layer-0 submission!
+            eager_launch = (input_ids_np is not None) or (T > 1) or capture_snapshots
+            engram_future: Optional[Future] = None
+            pre_pro: Optional[Tuple[mx.array, mx.array]] = None
             try:
-                h = self.layers[0](
-                    h,
-                    mask=mask,
-                    layer_cache=l0_cache,
-                    idx_cache=cache.idx_caches.get(0) if cache is not None else None,
-                    ple_embeddings=None,
-                    ple_cache=None,
-                    use_fused=self.use_fused,
-                )
-                if tap_order and tap_mode == "layer_output_mean" and 0 in tap_set:
-                    captured_taps[0] = mx.mean(h.reshape(B, T, self.config.hc_count, self.config.hidden_size), axis=2)
-                mx.async_eval(h)
-                # 2. Fetch Engram on CPU/NVMe CONCURRENTLY while GPU runs embed + Layer 0 (~1.2 ms)!
-                ids_np = np.array([[int(input_ids.item())]], dtype=np.int64)
-                ngram_ids = ple_lyr.compute_ngram_ids(ids_np, ple_c)
-                ple_embeddings = self.engram_table.gather(ngram_ids)
+                if eager_launch:
+                    ids_np = (
+                        np.asarray(input_ids_np, dtype=np.int64).reshape(B, T)
+                        if input_ids_np is not None
+                        else np.asarray(input_ids, dtype=np.int64).reshape(B, T)
+                    )
+                    # Deterministic main-thread ngram_ctx update & verify snapshot BEFORE async I/O.
+                    ngram_ids = ple_lyr.compute_ngram_ids(ids_np, ple_c, snap_out=ple_snap_dict)
+                    engram_future = self._get_engram_exec().submit(
+                        self.engram_table.gather_np, ngram_ids
+                    )
+
+                # 1. Queue Embed + pre-PLE layers (0 .. first_ple_idx - 1) on Metal GPU immediately!
+                h = mx.tile(self.embed_tokens(input_ids), (1, 1, self.config.hc_count))
+                mask = create_attention_mask(h, attn_cache_ref)
+                for i in range(first_ple_idx):
+                    layer = self.layers[i]
+                    next_hc = None
+                    if (
+                        B == 1
+                        and T == 1
+                        and not capture_snapshots
+                        and layer.supports_hc_fuse_decode(self.use_fused)
+                    ):
+                        cand_hc = (
+                            self.layers[i + 1].attn_hyper_connection
+                            if (i + 1 < n_layers and self.layers[i + 1].ple is None)
+                            else None
+                        )
+                        if cand_hc is not None and cand_hc.use_hc_fuse and cand_hc.supports_hc_v2():
+                            next_hc = cand_hc
+                    tap_box: Optional[List[mx.array]] = (
+                        []
+                        if (tap_order and tap_mode == "post_next_hc_mix" and i > 0 and (i - 1) in tap_set)
+                        else None
+                    )
+                    gdn_snap_dict: Optional[Dict[str, Any]] = None
+                    idx_snap_dict: Optional[Dict[str, Any]] = None
+                    if capture_snapshots and cache is not None:
+                        if layer.is_linear:
+                            gdn_snap_dict = {}
+                            cache._verify_gdn_snaps[i] = gdn_snap_dict
+                        else:
+                            idx_snap_dict = {}
+                            cache._verify_idx_snaps[i] = idx_snap_dict
+                    res = layer(
+                        h,
+                        mask=mask,
+                        layer_cache=cache.layer_caches[i] if cache is not None else None,
+                        idx_cache=cache.idx_caches.get(i) if cache is not None else None,
+                        ple_embeddings=None,
+                        ple_cache=None,
+                        use_fused=self.use_fused,
+                        pre_prologue=pre_pro,
+                        next_hc=next_hc,
+                        capture_snapshots=capture_snapshots,
+                        gdn_snap_out=gdn_snap_dict,
+                        idx_snap_out=idx_snap_dict,
+                        ple_snap_out=None,
+                        tap_out=tap_box,
+                    )
+                    if next_hc is not None:
+                        h, pre_pro = res
+                    else:
+                        h, pre_pro = res, None
+                    if tap_box:
+                        captured_taps[i - 1] = tap_box[0]
+                    if tap_order and tap_mode == "layer_output_mean" and i in tap_set:
+                        captured_taps[i] = mx.mean(
+                            h.reshape(B, T, self.config.hc_count, self.config.hidden_size), axis=2
+                        )
+                if pre_pro is not None:
+                    mx.async_eval(h, pre_pro[0], pre_pro[1])
+                else:
+                    mx.async_eval(h)
+
+                # 2. Join background Engram gather (or run concurrently while GPU executes Layer 0).
+                if engram_future is not None:
+                    y_f32 = engram_future.result()
+                    ple_embeddings = mx.array(y_f32).astype(mx.bfloat16)
+                else:
+                    ids_np = np.array([[int(input_ids.item())]], dtype=np.int64)
+                    ngram_ids = ple_lyr.compute_ngram_ids(ids_np, ple_c, snap_out=ple_snap_dict)
+                    ple_embeddings = self.engram_table.gather(ngram_ids)
             except Exception:
-                if l0_cache is not None and l0_snap is not None:
-                    if isinstance(l0_cache, ArraysCache):
-                        l0_cache.state = l0_snap
-                    elif isinstance(l0_cache, KVCache):
-                        l0_cache.keys, l0_cache.values, l0_cache.offset = l0_snap
-                    elif isinstance(l0_cache, TQ4KVCache):
-                        l0_cache.trim(max(0, int(l0_cache.offset) - int(l0_snap)))
+                if engram_future is not None:
+                    engram_future.cancel()
+                if cache is not None:
+                    for _pi, _ls, _is in pre_layer_snaps:
+                        _lc = cache.layer_caches[_pi]
+                        if _ls is not None:
+                            if isinstance(_lc, ArraysCache):
+                                _lc.state = (list(_ls[0]), _ls[1], _ls[2])
+                                if hasattr(_lc, "_pending_replay"):
+                                    _lc._pending_replay = _ls[3]
+                            elif isinstance(_lc, KVCache):
+                                _lc.keys, _lc.values, _lc.offset = _ls
+                            elif isinstance(_lc, TQ4KVCache):
+                                _lc.trim(max(0, int(_lc.offset) - int(_ls)))
+                        if _is is not None and _pi in cache.idx_caches:
+                            cache.idx_caches[_pi].clear()
+                            cache.idx_caches[_pi].update(_is)
+                    cache.clear_verify_snapshots()
                 if ple_c is not None and ple_snap is not None:
                     if ple_snap[0] is None:
                         ple_c.pop("ngram_ctx", None)
@@ -2495,13 +3736,16 @@ class CoastlineQwen4Model(nn.Module):
                     ple_c["ngram_ctx_gpu_dirty"] = ple_snap[2]
                 raise
 
-            # 3. Run Layers 1..39, flushing early so CPU graph build hides behind GPU!
-            n_layers = len(self.layers)
-            pre_pro: Optional[Tuple[mx.array, mx.array]] = None
-            for i in range(1, n_layers):
+            # 3. Run remaining layers (first_ple_idx .. n_layers - 1), flushing early cuts asynchronously.
+            for i in range(first_ple_idx, n_layers):
                 layer = self.layers[i]
                 next_hc = None
-                if layer.supports_hc_fuse_decode(self.use_fused):
+                if (
+                    B == 1
+                    and T == 1
+                    and not capture_snapshots
+                    and layer.supports_hc_fuse_decode(self.use_fused)
+                ):
                     cand_hc = (
                         self.layers[i + 1].attn_hyper_connection
                         if (i + 1 < n_layers and self.layers[i + 1].ple is None)
@@ -2509,9 +3753,18 @@ class CoastlineQwen4Model(nn.Module):
                     )
                     if cand_hc is not None and cand_hc.use_hc_fuse and cand_hc.supports_hc_v2():
                         next_hc = cand_hc
-                tap_box: Optional[List[mx.array]] = (
+                tap_box = (
                     [] if (tap_order and tap_mode == "post_next_hc_mix" and (i - 1) in tap_set) else None
                 )
+                gdn_snap_dict = None
+                idx_snap_dict = None
+                if capture_snapshots and cache is not None:
+                    if layer.is_linear:
+                        gdn_snap_dict = {}
+                        cache._verify_gdn_snaps[i] = gdn_snap_dict
+                    else:
+                        idx_snap_dict = {}
+                        cache._verify_idx_snaps[i] = idx_snap_dict
                 res = layer(
                     h,
                     mask=mask,
@@ -2522,6 +3775,10 @@ class CoastlineQwen4Model(nn.Module):
                     use_fused=self.use_fused,
                     pre_prologue=pre_pro,
                     next_hc=next_hc,
+                    capture_snapshots=capture_snapshots,
+                    gdn_snap_out=gdn_snap_dict,
+                    idx_snap_out=idx_snap_dict,
+                    ple_snap_out=ple_snap_dict if layer.ple is not None else None,
                     tap_out=tap_box,
                 )
                 if next_hc is not None:
@@ -2545,7 +3802,6 @@ class CoastlineQwen4Model(nn.Module):
 
         # Pre-Layer-0 Engram gather (zero mid-network sync!)
         ple_embeddings: Optional[mx.array] = None
-        ple_snap_dict = cache._verify_ple_snap if (capture_snapshots and cache is not None) else None
         if ple_lyr is not None and self.engram_table is not None:
             if (
                 self.engram_table.mode == "metal_nocopy"
@@ -2922,6 +4178,8 @@ def load_coastline_qwen4(
             lyr.ple.layer_multipliers_mx = mx.array(lyr.ple.layer_multipliers_np, dtype=mx.int64)
             lyr.ple.vocab_sizes_mx = mx.array(lyr.ple.vocab_sizes_np, dtype=mx.int64)
             lyr.ple.offsets_mx = mx.array(lyr.ple.offsets_np, dtype=mx.int64)
+            if engram_tbl is not None:
+                engram_tbl.bind_ple_layer(lyr.ple)
 
         # GDN or QSA (tg8k sg=4 wins 2.07x on cold-DRAM 3.00 bpw dense projections!)
         d_lm = "tg8k" if use_megakernel else None

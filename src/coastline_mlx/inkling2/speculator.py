@@ -16,6 +16,7 @@ Features:
 from __future__ import annotations
 
 import os
+import random
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,7 +39,15 @@ from coastline_mlx.rad1 import (
     CrossRequestSessionIndex,
     EmpiricalSpecController,
     StatefulPromptLookup,
+    can_use_sparse_topk,
+    extract_sparse_topk_rows,
+    propose_chain_suffix,
     propose_free_lookup,
+    rad1_chain_enabled,
+    sample_single_logits_sparse,
+    sample_sparse_topk_token_mx,
+    sparse_dist_from_topk_row,
+    verify_draft_dists_sampled_sparse,
     verify_point_mass_drafts_sampled,
 )
 
@@ -67,6 +76,9 @@ class Inkling2SpecStats:
     lookup_rounds: int = 0
     lookup_drafted: int = 0
     lookup_accepted: int = 0
+    chained_rounds: int = 0
+    chained_drafted: int = 0
+    chained_accepted: int = 0
     draft_sec: float = 0.0
     verify_sec: float = 0.0
     rollback_sec: float = 0.0
@@ -103,6 +115,9 @@ class Inkling2SpecStats:
             "lookup_rounds": self.lookup_rounds,
             "lookup_drafted": self.lookup_drafted,
             "lookup_accepted": self.lookup_accepted,
+            "chained_rounds": self.chained_rounds,
+            "chained_drafted": self.chained_drafted,
+            "chained_accepted": self.chained_accepted,
             "acceptance_rate": round(self.acceptance_rate, 4),
             "acceptance_rate_pct": round(self.acceptance_rate * 100.0, 2),
             "mean_emitted_per_cycle": round(self.mean_emitted_per_cycle, 3),
@@ -486,7 +501,7 @@ class CoastlineInkling2Drafter:
         temp: float = 0.0,
         top_p: float = 1.0,
         top_k: int = 0,
-    ) -> Tuple[List[int], List[float], Optional[List[mx.array]]]:
+    ) -> Tuple[List[int], List[float], Optional[List[Any]]]:
         """Run one exact 4-bit DSpark block round proposing `k_draft` (1..7) tokens.
 
         Returns `(draft_tokens, top1_probs, draft_probs_list_or_None)`.
@@ -576,7 +591,10 @@ class CoastlineInkling2Drafter:
         prev_tok = anchor_arr
         draft_toks_mx: List[mx.array] = []
         top1_probs_mx: List[mx.array] = []
-        draft_probs_list: Optional[List[mx.array]] = [] if temp > 0.0 else None
+        use_sparse_draft = (temp > 0.0) and can_use_sparse_topk(top_k, self.VOCAB_VALID)
+        draft_probs_list: Optional[List[mx.array]] = [] if (temp > 0.0 and not use_sparse_draft) else None
+        sparse_idx_mx: List[mx.array] = []
+        sparse_p_mx: List[mx.array] = []
 
         fw_q, fw_s, fw_b = self._fold_q
         fold_bias = self._fold_bias
@@ -599,13 +617,45 @@ class CoastlineInkling2Drafter:
                     latent, fw_q, fw_s, fw_b, transpose=True, group_size=64, bits=4, mode="affine"
                 )[0, : self.VOCAB_VALID].astype(mx.float32)
                 z = self.SOFTCAP * mx.tanh((base_logits[step] + fold_bias + dyn) * (1.0 / self.SOFTCAP))
-                q_probs = _filtered_probs(z, temp=temp, top_p=top_p, top_k=top_k)
-                tid = mx.random.categorical(mx.log(mx.maximum(q_probs, 1e-30)))
-                # Use proposal peak probability (independent of sampled `tid`) so adaptive
-                # gating never introduces outcome-conditioned selection bias at temp > 0.
-                prob = mx.max(q_probs)
-                assert draft_probs_list is not None
-                draft_probs_list.append(q_probs)
+                if use_sparse_draft:
+                    tk_idx, tk_probs = extract_sparse_topk_rows(z[None, :], temp=temp, top_k=top_k)
+                    idx_1d = tk_idx[0]
+                    p_1d = mx.where(mx.isfinite(tk_probs[0]), tk_probs[0], 0.0)
+                    if 0.0 < float(top_p) < 1.0 and int(p_1d.shape[0]) > 1:
+                        order = mx.argsort(-p_1d)
+                        sorted_p = p_1d[order]
+                        sorted_idx = idx_1d[order]
+                        cum = mx.cumsum(sorted_p)
+                        keep = (cum - sorted_p) < float(top_p)
+                        keep = mx.concatenate([mx.array([True]), keep[1:]])
+                        p_filt = mx.where(keep, sorted_p, 0.0)
+                        p_filt = p_filt / mx.maximum(mx.sum(p_filt), mx.array(1e-12, dtype=mx.float32))
+                        log_p = mx.where(
+                            keep,
+                            mx.log(mx.maximum(p_filt, 1e-30)),
+                            mx.array(-float("inf"), dtype=mx.float32),
+                        )
+                        slot = mx.random.categorical(log_p)
+                        tid = sorted_idx[slot].astype(mx.int32)
+                        # Peak proposal probability (independent of sampled `tid`, zero selection bias).
+                        prob = p_filt[0]
+                        sparse_idx_mx.append(sorted_idx)
+                        sparse_p_mx.append(p_filt)
+                    else:
+                        log_p = mx.log(mx.maximum(p_1d, 1e-30))
+                        slot = mx.random.categorical(log_p)
+                        tid = idx_1d[slot].astype(mx.int32)
+                        prob = mx.max(p_1d)
+                        sparse_idx_mx.append(idx_1d)
+                        sparse_p_mx.append(p_1d)
+                else:
+                    q_probs = _filtered_probs(z, temp=temp, top_p=top_p, top_k=top_k)
+                    tid = mx.random.categorical(mx.log(mx.maximum(q_probs, 1e-30)))
+                    # Use proposal peak probability (independent of sampled `tid`) so adaptive
+                    # gating never introduces outcome-conditioned selection bias at temp > 0.
+                    prob = mx.max(q_probs)
+                    assert draft_probs_list is not None
+                    draft_probs_list.append(q_probs)
 
             prev_tok = tid.reshape(1)
             draft_toks_mx.append(tid)
@@ -613,6 +663,15 @@ class CoastlineInkling2Drafter:
 
         toks_arr = mx.stack(draft_toks_mx)
         probs_arr = mx.stack(top1_probs_mx)
+        if use_sparse_draft:
+            q_idx_arr = mx.stack(sparse_idx_mx)
+            q_p_arr = mx.stack(sparse_p_mx)
+            mx.eval(toks_arr, probs_arr, q_idx_arr, q_p_arr)
+            sparse_dists: List[Dict[int, float]] = [
+                {int(t): float(p) for t, p in zip(ir, pr) if float(p) > 0.0}
+                for ir, pr in zip(q_idx_arr.tolist(), q_p_arr.tolist())
+            ]
+            return [int(x) for x in toks_arr.tolist()], [float(x) for x in probs_arr.tolist()], sparse_dists
         if draft_probs_list is not None:
             mx.eval(toks_arr, probs_arr, *draft_probs_list)
         else:
@@ -688,6 +747,8 @@ def sample_inkling2_token(
 ) -> int:
     if temp <= 0.0:
         return int(mx.argmax(logits_1d, axis=-1).item())
+    if can_use_sparse_topk(top_k, int(logits_1d.shape[-1])):
+        return sample_single_logits_sparse(logits_1d, temp=temp, top_p=top_p, top_k=top_k)
     probs = _filtered_probs(logits_1d, temp=temp, top_p=top_p, top_k=top_k)
     return int(mx.random.categorical(mx.log(mx.maximum(probs, 1e-30))).item())
 
@@ -809,6 +870,10 @@ def stream_generate_inkling2(
                 idx1, _ = model.compute_greedy_argmax(h1)
                 return idx1.astype(mx.int32).reshape(1, 1)
             logits1 = model(in_id_1x1, cache=cache, last_only=True)
+            if can_use_sparse_topk(top_k, int(logits1.shape[-1])):
+                return sample_sparse_topk_token_mx(
+                    logits1[0, -1], temp=temp, top_p=top_p, top_k=top_k
+                ).reshape(1, 1)
             probs1 = _filtered_probs(logits1[0, -1], temp=temp, top_p=top_p, top_k=top_k)
             return mx.random.categorical(mx.log(mx.maximum(probs1, 1e-30))).astype(mx.int32).reshape(1, 1)
 
@@ -1064,6 +1129,11 @@ def speculative_stream_generate_inkling2(
                 idx_1, _ = model.compute_greedy_argmax(h_1)
                 return idx_1.astype(mx.int32).reshape(1, 1), taps_1
             logits_1, taps_1 = model(in_id_1x1, cache=cache, last_only=True, capture_taps=True)
+            if can_use_sparse_topk(top_k, int(logits_1.shape[-1])):
+                tid_1 = sample_sparse_topk_token_mx(
+                    logits_1[0, -1], temp=temp, top_p=top_p, top_k=top_k
+                ).reshape(1, 1)
+                return tid_1, taps_1
             probs_1 = _filtered_probs(logits_1[0, -1], temp=temp, top_p=top_p, top_k=top_k)
             tid_1 = mx.random.categorical(mx.log(mx.maximum(probs_1, 1e-30))).astype(mx.int32).reshape(1, 1)
             return tid_1, taps_1
@@ -1132,21 +1202,24 @@ def speculative_stream_generate_inkling2(
                 pending_taps = None
                 _append_taps(merged)
 
+        verify_rng = random.Random()
         while gen < max_tokens:
             rem = max_tokens - gen
             if rem <= 1:
                 yield from _run_plain_burst(tok, 1, pending_taps)
                 break
 
-            # Cap drafts at BLOCK_SIZE - 2 (= 6) so verify batch B = K + 1 <= 7 stays inside
-            # the bit-exact rollback-capable small-B decode path.
-            max_verify_k = min(rem - 1, drafter.BLOCK_SIZE - 2)
+            # Cap drafts at min(BLOCK_SIZE - 2, 6) so verify batch B = K + 1 <= 7 stays inside
+            # the bit-exact rollback-capable small-B decode path (`1 <= B <= 7`).
+            max_verify_k = min(rem - 1, drafter.BLOCK_SIZE - 2, 6)
             k_cur = min(int(k_draft), max_verify_k)
 
             draft_source = "neural"
             draft_toks: List[int] = []
-            draft_probs: Optional[List[mx.array]] = None
+            draft_probs: Optional[List[Any]] = None
             draft_elapsed = 0.0
+            neural_k = 0
+            chained_k = 0
 
             # 2a) RAD-1: Check zero-cost StatefulPromptLookup + CrossRequestSessionIndex FIRST!
             if enable_rad1 and prompt_lookup is not None and rad1_ctrl is not None:
@@ -1214,6 +1287,37 @@ def speculative_stream_generate_inkling2(
                     if draft_probs is not None:
                         draft_probs = draft_probs[:k_eff]
 
+                neural_k = len(draft_toks)
+                # 2c) Neural + N-Gram Hybrid Tail Chaining: default OFF on MoE Inkling (M1 Pro A/B
+                # showed MoE verify cost scales linearly with active experts, regressing -17.5% on
+                # low-acceptance tails; opt-in via explicit `COASTLINE_RAD1_CHAIN=1` / `COASTLINE_INKLING_RAD1_CHAIN=1`).
+                import os as _os
+                _inkling_chain_raw = _os.environ.get(
+                    "COASTLINE_INKLING_RAD1_CHAIN",
+                    _os.environ.get("COASTLINE_RAD1_CHAIN", "0"),
+                ).strip().lower()
+                _inkling_chain_on = _inkling_chain_raw in ("1", "true", "yes", "on")
+                if (
+                    enable_rad1
+                    and _inkling_chain_on
+                    and neural_k > 0
+                    and neural_k < max_verify_k
+                    and (prompt_lookup is not None or session_index is not None)
+                ):
+                    extra_toks, _chain_src = propose_chain_suffix(
+                        context_tokens,
+                        draft_toks,
+                        prompt_lookup=prompt_lookup,
+                        session_index=session_index,
+                        max_extra=max_verify_k - neural_k,
+                        min_ngram=3,
+                    )
+                    if extra_toks:
+                        draft_toks = draft_toks + extra_toks
+                        chained_k = len(extra_toks)
+                        if draft_probs is not None:
+                            draft_probs = list(draft_probs) + [None] * chained_k
+
             k_eff = len(draft_toks)
             ver_ids = [tok, *draft_toks]
             b_ver = len(ver_ids)  # K_eff + 1 <= 7
@@ -1221,6 +1325,9 @@ def speculative_stream_generate_inkling2(
             # 3) Multi-row deduplicated Small-B target verify with O(1) rollback snapshot
             t_v0 = time.perf_counter()
             cache.begin_verify_snapshot(b_ver)
+            use_sparse_ver = False
+            tk_idx = tk_probs = None
+            ver_logits_2d = None
             if temp <= 0.0:
                 h_ver, ver_taps = model.forward_hidden(
                     mx.array([ver_ids], dtype=mx.int32), cache=cache, capture_taps=True,
@@ -1234,7 +1341,24 @@ def speculative_stream_generate_inkling2(
                     mx.array([ver_ids], dtype=mx.int32), cache=cache, last_only=False, capture_taps=True,
                 )
                 ver_logits_2d = ver_logits[0]  # [B_ver, 200058]
-                mx.eval(ver_logits_2d, ver_taps)
+                use_sparse_ver = can_use_sparse_topk(top_k, int(ver_logits_2d.shape[-1])) and (
+                    draft_source == "lookup"
+                    or (
+                        draft_probs is not None
+                        and (
+                            len(draft_probs) == 0
+                            or draft_probs[0] is None
+                            or isinstance(draft_probs[0], dict)
+                        )
+                    )
+                )
+                if use_sparse_ver:
+                    tk_idx, tk_probs = extract_sparse_topk_rows(
+                        ver_logits_2d, temp=temp, top_k=top_k
+                    )
+                    mx.eval(tk_idx, tk_probs, ver_taps)
+                else:
+                    mx.eval(ver_logits_2d, ver_taps)
                 ver_elapsed = time.perf_counter() - t_v0
                 stats.verify_sec += ver_elapsed
 
@@ -1251,32 +1375,67 @@ def speculative_stream_generate_inkling2(
                         break
                 else:
                     bonus_tok = tgt_argmax[k_eff]
+            elif use_sparse_ver:
+                assert tk_idx is not None and tk_probs is not None
+                idx_rows = tk_idx.tolist()
+                prob_rows = tk_probs.tolist()
+                target_dists = [
+                    sparse_dist_from_topk_row(idx_rows[r], prob_rows[r], top_p=top_p)
+                    for r in range(b_ver)
+                ]
+                n_acc, bonus_tok = verify_draft_dists_sampled_sparse(
+                    draft_toks,
+                    target_dists,
+                    draft_dists=(None if draft_source == "lookup" else draft_probs),
+                    rng=verify_rng,
+                )
             elif draft_source == "lookup":
+                assert ver_logits_2d is not None
                 p_rows = [
                     _filtered_probs(ver_logits_2d[j], temp=temp, top_p=top_p, top_k=top_k)
                     for j in range(b_ver)
                 ]
                 mx.eval(*p_rows)
-                n_acc, bonus_tok = verify_point_mass_drafts_sampled(draft_toks, p_rows)
+                n_acc, bonus_tok = verify_point_mass_drafts_sampled(draft_toks, p_rows, rng=verify_rng)
             else:
-                assert draft_probs is not None
+                assert ver_logits_2d is not None and draft_probs is not None
                 for j in range(k_eff):
                     p_j = _filtered_probs(ver_logits_2d[j], temp=temp, top_p=top_p, top_k=top_k)
                     q_j = draft_probs[j]
                     d_tok = draft_toks[j]
-                    pv = float(p_j[d_tok].item())
-                    qv = max(float(q_j[d_tok].item()), 1e-12)
-                    if float(mx.random.uniform().item()) < min(1.0, pv / qv):
-                        n_acc += 1
-                    else:
-                        res = mx.maximum(p_j - q_j, 0.0)
-                        res_sum = float(mx.sum(res).item())
-                        if res_sum > 1e-12:
-                            res = res / res_sum
-                            bonus_tok = int(mx.random.categorical(mx.log(mx.maximum(res, 1e-30))).item())
+                    if q_j is None:
+                        # Chained N-gram tail position: exact point-mass rule (`q = e_d`)
+                        pv = float(p_j[d_tok].item())
+                        if pv > 0.0 and verify_rng.random() < pv:
+                            n_acc += 1
                         else:
-                            bonus_tok = int(mx.random.categorical(mx.log(mx.maximum(p_j, 1e-30))).item())
-                        break
+                            p_np = np.asarray(p_j, dtype=np.float64).copy()
+                            p_np[d_tok] = 0.0
+                            total = float(p_np.sum())
+                            if total <= 1e-12:
+                                bonus_tok = d_tok
+                            else:
+                                u = verify_rng.random() * total
+                                cdf = np.cumsum(p_np)
+                                bonus_tok = min(
+                                    int(np.searchsorted(cdf, u, side="right")),
+                                    int(p_np.shape[0]) - 1,
+                                )
+                            break
+                    else:
+                        pv = float(p_j[d_tok].item())
+                        qv = max(float(q_j[d_tok].item()), 1e-12)
+                        if verify_rng.random() < min(1.0, pv / qv):
+                            n_acc += 1
+                        else:
+                            res = mx.maximum(p_j - q_j, 0.0)
+                            res_sum = float(mx.sum(res).item())
+                            if res_sum > 1e-12:
+                                res = res / res_sum
+                                bonus_tok = int(mx.random.categorical(mx.log(mx.maximum(res, 1e-30))).item())
+                            else:
+                                bonus_tok = int(mx.random.categorical(mx.log(mx.maximum(p_j, 1e-30))).item())
+                            break
                 else:
                     p_last = _filtered_probs(ver_logits_2d[k_eff], temp=temp, top_p=top_p, top_k=top_k)
                     bonus_tok = int(mx.random.categorical(mx.log(mx.maximum(p_last, 1e-30))).item())
@@ -1286,8 +1445,8 @@ def speculative_stream_generate_inkling2(
                     width=b_ver,
                     verify_sec=ver_elapsed,
                     source=draft_source,
-                    drafted=k_eff,
-                    accepted=n_acc,
+                    drafted=(neural_k if draft_source == "neural" else k_eff),
+                    accepted=(min(n_acc, neural_k) if draft_source == "neural" else n_acc),
                     draft_sec=draft_elapsed,
                 )
                 if (
@@ -1306,6 +1465,10 @@ def speculative_stream_generate_inkling2(
                 stats.lookup_rounds += 1
                 stats.lookup_drafted += k_eff
                 stats.lookup_accepted += n_acc
+            elif chained_k > 0:
+                stats.chained_rounds += 1
+                stats.chained_drafted += chained_k
+                stats.chained_accepted += max(0, n_acc - neural_k)
 
             # Yield accepted drafts + bonus token BEFORE committing rollback so mid-block EOS
             # or generator close commits ONLY `keep = emitted_drafts + 1` tokens!

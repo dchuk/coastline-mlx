@@ -54,6 +54,13 @@ from coastline_mlx.kernels.fused import (
     fused_qknorm_rope_multi,
     fused_rmsnorm_gated_basis_6144,
 )
+from coastline_mlx.kernels.gdn_deferred import (
+    MAX_DEFERRED_REPLAY,
+    can_use_deferred_gdn_kernel,
+    deferred_gdn_enabled,
+    fused_gated_delta_deferred_step,
+    replay_gated_delta_state,
+)
 from coastline_mlx.kernels.gemv import (
     cquant_dual_gemv_175,
     cquant_dual_gemv_v5_hyb_175,
@@ -231,18 +238,139 @@ class CoastlineGDNCache(ArraysCache):
     During speculative verify (`capture_snapshots=True` on `L` tokens):
       - `conv_history`: `[B, K_conv - 1 + L, conv_dim]` so `conv_state` after token
         `t` (`0 .. L - 1`) is `conv_history[:, t + 1 : t + 1 + n_keep, :]`.
-      - `ssm_snapshots`: `[L - 1, B, Hv, Dv, Dk]` storing FP32 recurrent states after
-        steps `0 .. L - 2` (state after step `L - 1` is already stored in `self[1]`).
+      - Zero-copy deferred replay (`COASTLINE_DEFERRED_GDN=1`): on partial accept
+        (`0 <= n_accepted < L - 1`), leaves `self._cache_list[1]` at the untouched
+        `pre_ssm` (0 DRAM state write!) and stashes only tiny `(k_rep, v_rep, g_rep,
+        beta_rep)` inputs (up to `MAX_DEFERRED_REPLAY` chained tokens) to be fused
+        in-register into the next decode or verify step via `fused_gated_delta_deferred_step`.
+      - Accessing `self[1]`, `self.cache`, or `self.flush_deferred()` materializes any
+        pending replay automatically; `self.state` and `self.get_ssm_and_pending()` do
+        NOT flush so `mx.async_eval([c.state ...])` in the decode loop stays zero-copy.
     """
 
     def __init__(self, left_padding: Optional[List[int]] = None) -> None:
+        self._cache_list: List[Optional[mx.array]] = [None, None]
+        self._pending_replay: Optional[Tuple[mx.array, mx.array, mx.array, mx.array]] = None
+        self._verify_pending_prefix: Optional[
+            Tuple[mx.array, mx.array, mx.array, mx.array]
+        ] = None
         super().__init__(size=2, left_padding=left_padding)
         self.conv_history: Optional[mx.array] = None
         self.ssm_snapshots: Optional[mx.array] = None
         self.pre_ssm: Optional[mx.array] = None
-        self.replay_args: Optional[Tuple[mx.array, mx.array, mx.array, mx.array, mx.array]] = None
+        self.replay_args: Optional[Tuple[mx.array, ...]] = None
         self._snap_len: int = 0
         self._conv_keep: int = 3
+
+    @property
+    def cache(self) -> List[Optional[mx.array]]:
+        """Concrete `[conv_state, ssm_state]`, flushing any pending deferred replay first."""
+        if self._pending_replay is not None:
+            self.flush_deferred()
+        return self._cache_list
+
+    @cache.setter
+    def cache(self, value: List[Optional[mx.array]]) -> None:
+        self._cache_list = value
+        self._pending_replay = None
+        self._verify_pending_prefix = None
+
+    @property
+    def state(self):
+        # Never flush here so `mx.async_eval([c.state for c in target_cache])` stays zero-copy.
+        return self._cache_list, self.left_padding, self.lengths
+
+    @state.setter
+    def state(self, v) -> None:
+        cache_list, self.left_padding, self.lengths = v
+        self._cache_list = cache_list
+        self._pending_replay = None
+        self._verify_pending_prefix = None
+
+    @property
+    def batch_size(self) -> int:
+        for c in self._cache_list:
+            if c is not None:
+                return c.shape[0]
+        if self.left_padding is not None:
+            return self.left_padding.size
+        if self.lengths is not None:
+            return self.lengths.size
+        return 1
+
+    def empty(self) -> bool:
+        return self._cache_list[0] is None
+
+    @property
+    def nbytes(self) -> int:
+        total = sum(c.nbytes for c in self._cache_list if c is not None)
+        if self._pending_replay is not None:
+            total += sum(arr.nbytes for arr in self._pending_replay)
+        return total
+
+    @property
+    def has_pending_replay(self) -> bool:
+        return self._pending_replay is not None
+
+    @property
+    def pending_replay_len(self) -> int:
+        if self._pending_replay is None:
+            return 0
+        return int(self._pending_replay[0].shape[1])
+
+    @property
+    def raw_ssm_state(self) -> Optional[mx.array]:
+        """Return raw base SSM state (`_cache_list[1]`) WITHOUT flushing deferred replay."""
+        return self._cache_list[1]
+
+    def get_ssm_and_pending(
+        self,
+    ) -> Tuple[Optional[mx.array], Optional[Tuple[mx.array, mx.array, mx.array, mx.array]]]:
+        """Return `(base_ssm, pending_replay)` WITHOUT triggering a flush."""
+        return self._cache_list[1], self._pending_replay
+
+    def set_ssm_state(self, state: Optional[mx.array], *, clear_pending: bool = True) -> None:
+        """Update SSM state slot directly."""
+        self._cache_list[1] = state
+        if clear_pending:
+            self._pending_replay = None
+
+    def __getitem__(self, idx: int) -> Optional[mx.array]:
+        if idx == 1 and self._pending_replay is not None:
+            self.flush_deferred()
+        return self._cache_list[idx]
+
+    def __setitem__(self, idx: int, value: Optional[mx.array]) -> None:
+        self._cache_list[idx] = value
+        if idx == 1:
+            self._pending_replay = None
+
+    def flush_deferred(self) -> bool:
+        """Materialize any pending deferred replay into `self._cache_list[1]` and clear it."""
+        pending = self._pending_replay
+        if pending is None:
+            return False
+        k_rep, v_rep, g_rep, beta_rep = pending
+        rewound = replay_gated_delta_state(
+            k_rep, v_rep, g_rep, beta_rep, state_in=self._cache_list[1]
+        )
+        self._cache_list[1] = rewound
+        self._pending_replay = None
+        return True
+
+    def filter(self, batch_indices) -> None:
+        self.flush_deferred()
+        super().filter(batch_indices)
+
+    def extend(self, other) -> None:
+        self.flush_deferred()
+        if hasattr(other, "flush_deferred"):
+            other.flush_deferred()
+        super().extend(other)
+
+    def extract(self, idx):
+        self.flush_deferred()
+        return super().extract(idx)
 
     @classmethod
     def from_state(cls, state):
@@ -251,6 +379,8 @@ class CoastlineGDNCache(ArraysCache):
         obj.ssm_snapshots = None
         obj.pre_ssm = None
         obj.replay_args = None
+        obj._pending_replay = None
+        obj._verify_pending_prefix = None
         obj._snap_len = 0
         obj._conv_keep = 3
         return obj
@@ -266,6 +396,7 @@ class CoastlineGDNCache(ArraysCache):
         self.ssm_snapshots = ssm_snapshots
         self.pre_ssm = None
         self.replay_args = None
+        self._verify_pending_prefix = None
         self._snap_len = int(step_len)
         self._conv_keep = int(n_keep)
 
@@ -273,15 +404,17 @@ class CoastlineGDNCache(ArraysCache):
         self,
         conv_history: mx.array,
         pre_ssm: Optional[mx.array],
-        replay_args: Tuple[mx.array, mx.array, mx.array, mx.array, mx.array],
+        replay_args: Tuple[mx.array, ...],
         step_len: int,
         n_keep: int = 3,
+        pending_prefix: Optional[Tuple[mx.array, mx.array, mx.array, mx.array]] = None,
     ) -> None:
         """Zero-copy GDN rollback state (0 extra FP32 snapshot bytes written during verify!)."""
         self.conv_history = conv_history
         self.ssm_snapshots = None
         self.pre_ssm = pre_ssm
         self.replay_args = replay_args
+        self._verify_pending_prefix = pending_prefix
         self._snap_len = int(step_len)
         self._conv_keep = int(n_keep)
 
@@ -290,6 +423,7 @@ class CoastlineGDNCache(ArraysCache):
         self.ssm_snapshots = None
         self.pre_ssm = None
         self.replay_args = None
+        self._verify_pending_prefix = None
         self._snap_len = 0
 
     def rollback(self, n_accepted: int) -> None:
@@ -311,25 +445,56 @@ class CoastlineGDNCache(ArraysCache):
                 f"(expected 0 <= n_accepted < {self._snap_len})"
             )
 
-        self[0] = mx.contiguous(
+        self._cache_list[0] = mx.contiguous(
             self.conv_history[:, idx + 1 : idx + 1 + self._conv_keep, :]
         )
-        if idx < self._snap_len - 1:
+        if idx == self._snap_len - 1:
+            # Full accept: `self._cache_list[1]` already holds exact final state!
+            self._pending_replay = None
+        else:
             if self.replay_args is not None:
-                keep = idx + 1
-                q_r, k_r, v_r, g_r, b_r = self.replay_args
-                _, rewound = mlx_lm_gated_delta_kernel(
-                    q_r[:, :keep],
-                    k_r[:, :keep],
-                    v_r[:, :keep],
-                    g_r[:, :keep],
-                    b_r[:, :keep],
-                    state=self.pre_ssm,
-                    mask=None,
-                )
-                self[1] = rewound
+                keep_new = idx + 1
+                if len(self.replay_args) == 5:
+                    _q_r, k_r, v_r, g_r, b_r = self.replay_args
+                else:
+                    k_r, v_r, g_r, b_r = self.replay_args
+
+                if self._verify_pending_prefix is not None:
+                    kp, vp, gp, bp = self._verify_pending_prefix
+                    k_tot = mx.concatenate([kp, k_r[:, :keep_new]], axis=1)
+                    v_tot = mx.concatenate([vp, v_r[:, :keep_new]], axis=1)
+                    g_tot = mx.concatenate([gp, g_r[:, :keep_new]], axis=1)
+                    b_tot = mx.concatenate([bp, b_r[:, :keep_new]], axis=1)
+                else:
+                    k_tot = k_r[:, :keep_new]
+                    v_tot = v_r[:, :keep_new]
+                    g_tot = g_r[:, :keep_new]
+                    b_tot = b_r[:, :keep_new]
+
+                total_keep = int(k_tot.shape[1])
+                head_k_dim = int(k_tot.shape[-1])
+                if (
+                    deferred_gdn_enabled()
+                    and total_keep <= MAX_DEFERRED_REPLAY
+                    and can_use_deferred_gdn_kernel(head_k_dim)
+                ):
+                    # Deferred in-register rollback: keep `pre_ssm` untouched (0 DRAM write!)
+                    self._cache_list[1] = self.pre_ssm
+                    self._pending_replay = (
+                        mx.contiguous(k_tot),
+                        mx.contiguous(v_tot),
+                        mx.contiguous(g_tot),
+                        mx.contiguous(b_tot),
+                    )
+                else:
+                    rewound = replay_gated_delta_state(
+                        k_tot, v_tot, g_tot, b_tot, state_in=self.pre_ssm
+                    )
+                    self._cache_list[1] = rewound
+                    self._pending_replay = None
             elif self.ssm_snapshots is not None:
-                self[1] = mx.contiguous(self.ssm_snapshots[idx])
+                self._cache_list[1] = mx.contiguous(self.ssm_snapshots[idx])
+                self._pending_replay = None
             else:
                 raise RuntimeError(
                     f"Missing ssm_snapshots/replay_args for rollback to n_accepted={idx} "
@@ -338,6 +503,27 @@ class CoastlineGDNCache(ArraysCache):
 
         # Drop temporary verify snapshots immediately so Metal frees peak RAM right away
         self.clear_snapshots()
+
+
+def flush_hybrid_cache(cache: Any) -> int:
+    """Materialize any deferred GDN replay across a hybrid cache (list or Qwen4 cache).
+
+    Returns the number of GDN layers flushed. Safe no-op when nothing is pending.
+    """
+    if cache is None:
+        return 0
+    if hasattr(cache, "flush_deferred"):
+        res = cache.flush_deferred()
+        return int(res) if isinstance(res, (bool, int)) else 0
+    layers = cache.layer_caches if hasattr(cache, "layer_caches") else cache
+    if not isinstance(layers, (list, tuple)):
+        return 0
+    flushed = 0
+    for c in layers:
+        if c is not None and hasattr(c, "flush_deferred"):
+            if c.flush_deferred():
+                flushed += 1
+    return flushed
 
 
 def rollback_hybrid_cache(
@@ -782,8 +968,8 @@ class CoastlineGatedDeltaNet(nn.Module):
         else:
             conv_state = mx.zeros((B, n_keep, self.conv_dim), dtype=mixed_qkv.dtype)
 
-        state = cache[1] if cache is not None else None
-        if not capture_snapshots and isinstance(cache, CoastlineGDNCache):
+        is_gdn_cache = isinstance(cache, CoastlineGDNCache)
+        if not capture_snapshots and is_gdn_cache:
             cache.clear_snapshots()
 
         can_use_fused_pre = (
@@ -861,23 +1047,49 @@ class CoastlineGatedDeltaNet(nn.Module):
             else:
                 cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
 
-            if state is None:
-                state = mx.zeros(
-                    (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
-                    dtype=mx.float32,
+            if can_use_delta_kernel and is_gdn_cache:
+                state, pending = cache.get_ssm_and_pending()
+                if state is None:
+                    state = mx.zeros(
+                        (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
+                        dtype=mx.float32,
+                    )
+                if pending is not None:
+                    out, state_out = fused_gated_delta_deferred_step(
+                        q_in, k_in, v, g, beta, state, *pending
+                    )
+                else:
+                    out, state_out = mlx_lm_gated_delta_kernel(
+                        q_in, k_in, v, g, beta, state, mask=None
+                    )
+                cache.set_replay_snapshots(
+                    conv_input,
+                    state,
+                    (q_in, k_in, v, g, beta),
+                    step_len=L,
+                    n_keep=n_keep,
+                    pending_prefix=pending,
                 )
-
-            if can_use_delta_kernel:
-                out, state, state_snaps = fused_gated_delta_with_snapshots(
-                    q_in, k_in, v, g, beta, state
-                )
+                state = state_out
             else:
-                out, state, state_snaps = _gated_delta_ops_with_snapshots(
-                    q_in, k_in, v, g, beta, state, mask=mask
-                )
-
-            if hasattr(cache, "set_snapshots"):
-                cache.set_snapshots(conv_input, state_snaps, step_len=L, n_keep=n_keep)
+                if is_gdn_cache:
+                    cache.flush_deferred()
+                state = cache.raw_ssm_state if is_gdn_cache else cache[1]
+                if state is None:
+                    state = mx.zeros(
+                        (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
+                        dtype=mx.float32,
+                    )
+                if can_use_delta_kernel:
+                    out, state, state_snaps = fused_gated_delta_with_snapshots(
+                        q_in, k_in, v, g, beta, state
+                    )
+                else:
+                    out, state, state_snaps = _gated_delta_ops_with_snapshots(
+                        q_in, k_in, v, g, beta, state, mask=mask
+                    )
+                if hasattr(cache, "set_snapshots"):
+                    cache.set_snapshots(conv_input, state_snaps, step_len=L, n_keep=n_keep)
         elif L == 1 and can_use_fused_pre and can_use_delta_kernel:
             w_2d = (
                 self._conv_weight_2d
@@ -920,12 +1132,22 @@ class CoastlineGatedDeltaNet(nn.Module):
                 )
                 if cache is not None:
                     cache[0] = new_conv_state
+            if is_gdn_cache:
+                state, pending = cache.get_ssm_and_pending()
+            else:
+                state = cache[1] if cache is not None else None
+                pending = None
             if state is None:
                 state = mx.zeros(
                     (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
                     dtype=mx.float32,
                 )
-            out, state = mlx_lm_gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+            if pending is not None:
+                out, state = fused_gated_delta_deferred_step(
+                    q_in, k_in, v, g, beta, state, *pending
+                )
+            else:
+                out, state = mlx_lm_gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
         elif not capture_snapshots and 2 <= L <= 9 and can_use_fused_pre and can_use_delta_kernel:
             w_2d = (
                 self._conv_weight_2d
@@ -949,13 +1171,26 @@ class CoastlineGatedDeltaNet(nn.Module):
             )
             if cache is not None:
                 cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+            if is_gdn_cache:
+                state, pending = cache.get_ssm_and_pending()
+            else:
+                state = cache[1] if cache is not None else None
+                pending = None
             if state is None:
                 state = mx.zeros(
                     (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
                     dtype=mx.float32,
                 )
-            out, state = mlx_lm_gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
+            if pending is not None:
+                out, state = fused_gated_delta_deferred_step(
+                    q_in, k_in, v, g, beta, state, *pending
+                )
+            else:
+                out, state = mlx_lm_gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
         else:
+            if is_gdn_cache:
+                cache.flush_deferred()
+            state = cache.raw_ssm_state if is_gdn_cache else (cache[1] if cache is not None else None)
             conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
             if cache is not None:
                 if getattr(cache, "lengths", None) is not None:
@@ -1049,7 +1284,10 @@ class CoastlineGatedDeltaNet(nn.Module):
                 cache.set_snapshots(conv_input, None, step_len=1, n_keep=n_keep)
 
         if cache is not None:
-            cache[1] = state
+            if is_gdn_cache:
+                cache.set_ssm_state(state, clear_pending=True)
+            else:
+                cache[1] = state
             cache.advance(L)
 
         # Fuse RMSNormGated (raw weight, NO +1.0!) + H_R(6144) into one 24 KB TG-resident Metal kernel
@@ -1697,6 +1935,7 @@ __all__ = [
     "CoastlineZeroCenteredRMSNorm",
     "CoastlineRMSNormGated",
     "CoastlineGDNCache",
+    "flush_hybrid_cache",
     "rollback_hybrid_cache",
     "CoastlineFullAttention",
     "CoastlineGatedDeltaNet",

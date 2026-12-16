@@ -108,6 +108,9 @@ def serialize_cache_to_tensors(
     Trims pre-allocated KV buffers to their live `offset` so disk footprint is minimal.
     Caller must have materialized all arrays in `cache` beforehand.
     """
+    from coastline_mlx.model import flush_hybrid_cache
+
+    flush_hybrid_cache(cache)
     tensors: Dict[str, mx.array] = {}
     meta: Dict[str, Any] = {"offset": _get_offset(cache)}
 
@@ -233,6 +236,9 @@ def serialize_snapshot_to_tensors(
     delays Time-To-First-Token on Turn 1.
     """
     off = int(snap.offset)
+    from coastline_mlx.model import flush_hybrid_cache
+
+    flush_hybrid_cache(cache)
     tensors: Dict[str, mx.array] = {}
     meta: Dict[str, Any] = {"offset": off}
 

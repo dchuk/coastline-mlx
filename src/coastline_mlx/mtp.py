@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,7 +38,15 @@ from coastline_mlx.rad1 import (
     CrossRequestSessionIndex,
     EmpiricalSpecController,
     StatefulPromptLookup,
+    can_use_sparse_topk,
+    extract_sparse_topk_rows,
+    propose_chain_suffix,
     propose_free_lookup,
+    rad1_chain_enabled,
+    sample_sparse_dist,
+    sample_sparse_topk_token_mx,
+    sparse_dist_from_topk_row,
+    verify_draft_dists_sampled_sparse,
 )
 
 # Qwen3.8-27B (248,320 vocab -> 15,520 tiles) mandatory special/EOS/think tiles:
@@ -518,6 +527,8 @@ class CoastlineMTPDrafter(nn.Module):
         dynamic_mode: str = "fixed",
         conf_threshold: float = 0.45,
         k_min: int = 2,
+        allow_sparse: bool = True,
+        rng: Optional[Any] = None,
     ) -> "DraftResult":
         """Autoregressively draft up to `K = num_draft_tokens` speculative tokens.
 
@@ -551,8 +562,17 @@ class CoastlineMTPDrafter(nn.Module):
 
         draft_tokens: List[int] = []
         draft_tok_arrs: List[mx.array] = []
-        draft_probs: Optional[List[mx.array]] = [] if temp > 0.0 else None
-        draft_slot_indices: Optional[List[int]] = [] if (temp > 0.0 and use_shortlist) else None
+        vocab_hint = int(target_model.config.vocab_size) if hasattr(target_model, "config") else 1
+        use_sparse_draft = (
+            temp > 0.0
+            and bool(allow_sparse)
+            and can_use_sparse_topk(top_k, vocab_hint)
+        )
+        draft_probs: Optional[List[mx.array]] = [] if (temp > 0.0 and not use_sparse_draft) else None
+        draft_sparse_probs: Optional[List[Dict[int, float]]] = [] if use_sparse_draft else None
+        draft_slot_indices: Optional[List[int]] = (
+            [] if (temp > 0.0 and use_shortlist and not use_sparse_draft) else None
+        )
         conf_prob_arrs: List[mx.array] = []
         conf_prob_vals: List[float] = []
 
@@ -670,7 +690,45 @@ class CoastlineMTPDrafter(nn.Module):
                     if chk_val < float(conf_threshold):
                         break
             else:
-                if use_shortlist:
+                if use_sparse_draft:
+                    assert draft_sparse_probs is not None
+                    if use_shortlist:
+                        assert shortlist_tiles is not None and shortlist_tiles_list is not None
+                        sl_logits = target_model.lm_head.forward_shortlist(h_next, shortlist_tiles)
+                        tk_idx, tk_probs = extract_sparse_topk_rows(
+                            sl_logits[0], temp=temp, top_k=top_k
+                        )
+                        mx.eval(tk_idx, tk_probs)
+                        if profile_steps:
+                            mx.synchronize()
+                            lm_head_sec += time.perf_counter() - t1
+                        slot_ids, slot_ps = sparse_dist_from_topk_row(
+                            tk_idx[0].tolist(), tk_probs[0].tolist(), top_p=top_p
+                        )
+                        global_ids = [
+                            int(shortlist_tiles_list[s >> 4]) * 16 + (s & 15) for s in slot_ids
+                        ]
+                        q_sparse = dict(zip(global_ids, slot_ps))
+                        draft_sparse_probs.append(q_sparse)
+                        next_tok = sample_sparse_dist(global_ids, slot_ps, rng)
+                        step_prob = float(slot_ps[0])
+                    else:
+                        logits = target_model.lm_head(h_next, variant=variant)
+                        tk_idx, tk_probs = extract_sparse_topk_rows(
+                            logits[0], temp=temp, top_k=top_k
+                        )
+                        mx.eval(tk_idx, tk_probs)
+                        if profile_steps:
+                            mx.synchronize()
+                            lm_head_sec += time.perf_counter() - t1
+                        g_ids, g_ps = sparse_dist_from_topk_row(
+                            tk_idx[0].tolist(), tk_probs[0].tolist(), top_p=top_p
+                        )
+                        q_sparse = dict(zip(g_ids, g_ps))
+                        draft_sparse_probs.append(q_sparse)
+                        next_tok = sample_sparse_dist(g_ids, g_ps, rng)
+                        step_prob = float(g_ps[0])
+                elif use_shortlist:
                     assert shortlist_tiles is not None and shortlist_tiles_list is not None
                     sl_logits = target_model.lm_head.forward_shortlist(h_next, shortlist_tiles)
                     probs = _compute_filtered_probs(
@@ -729,6 +787,7 @@ class CoastlineMTPDrafter(nn.Module):
             tokens=draft_tokens,
             tokens_arr=draft_tokens_arr,
             probs=draft_probs,
+            sparse_probs=draft_sparse_probs,
             slot_indices=draft_slot_indices,
             actual_k=actual_k,
             draft_ms=draft_ms,
@@ -743,6 +802,7 @@ class DraftResult:
     tokens: List[int]
     tokens_arr: Optional[mx.array] = None
     probs: Optional[List[mx.array]] = None
+    sparse_probs: Optional[List[Dict[int, float]]] = None
     slot_indices: Optional[List[int]] = None
     actual_k: int = 0
     draft_ms: float = 0.0
@@ -891,6 +951,9 @@ class SpeculativeStats:
     lookup_rounds: int = 0
     lookup_drafted: int = 0
     lookup_accepted: int = 0
+    chained_rounds: int = 0
+    chained_drafted: int = 0
+    chained_accepted: int = 0
     total_draft_ms: float = 0.0
     total_mtp_layer_ms: float = 0.0
     total_draft_lm_head_ms: float = 0.0
@@ -954,6 +1017,9 @@ class SpeculativeStats:
             "mean_emitted_per_cycle": round(self.mean_accepted_per_cycle, 3),
             "mean_draft_accepted": round(self.mean_draft_accepted, 3),
             "acceptance_rate_pct": round(self.acceptance_rate_pct, 2),
+            "chained_rounds": self.chained_rounds,
+            "chained_drafted": self.chained_drafted,
+            "chained_accepted": self.chained_accepted,
             "avg_draft_ms": round(self.total_draft_ms / c, 2),
             "avg_mtp_layer_ms": round(self.total_mtp_layer_ms / c, 2),
             "avg_draft_lm_head_ms": round(self.total_draft_lm_head_ms / c, 2),
@@ -1181,6 +1247,12 @@ def speculative_stream_generate(
                 first_tok_arr = mx.argmax(first_logits[0, 0], axis=-1)
                 mx.eval(first_tok_arr, last_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
                 first_tok = int(first_tok_arr.item())
+            elif can_use_sparse_topk(top_k, int(first_logits.shape[-1])):
+                first_tok_arr = sample_sparse_topk_token_mx(
+                    first_logits[0, 0], temp=temp, top_p=top_p, top_k=top_k
+                )
+                mx.eval(first_tok_arr, last_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
+                first_tok = int(first_tok_arr.item())
             else:
                 p0 = _compute_filtered_probs(first_logits[0, 0], temp=temp, top_p=top_p, top_k=top_k)
                 mx.eval(p0, last_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
@@ -1270,6 +1342,7 @@ def speculative_stream_generate(
         )
         context_tokens: List[int] = [int(x) for x in prompt_arr.tolist()] + [int(first_tok)]
         max_lookup_cap = 7 if is_loyal_model else min(K, 7)
+        verify_rng = random.Random()
 
         while gen_count < int(max_tokens):
             cycle += 1
@@ -1332,6 +1405,12 @@ def speculative_stream_generate(
                     nt_arr = mx.argmax(lg_1_pen, axis=-1)
                     mx.eval(nt_arr, h_1, [c.state for c in mtp_cache])
                     nt = int(nt_arr.item())
+                elif can_use_sparse_topk(top_k, int(lg_1_pen.shape[-1])):
+                    nt_arr = sample_sparse_topk_token_mx(
+                        lg_1_pen, temp=temp, top_p=top_p, top_k=top_k
+                    )
+                    mx.eval(nt_arr, h_1, [c.state for c in mtp_cache])
+                    nt = int(nt_arr.item())
                 else:
                     p_last = _compute_filtered_probs(lg_1_pen, temp=temp, top_p=top_p, top_k=top_k)
                     mx.eval(p_last, h_1, [c.state for c in mtp_cache])
@@ -1369,6 +1448,9 @@ def speculative_stream_generate(
             # 2. Draft up to `eff_k` tokens via free RAD-1 Lookup OR MTP-4bit
             draft_res: Optional[DraftResult] = None
             draft_elapsed_sec = 0.0
+            neural_k = 0
+            chained_k = 0
+            draft_tok_list: Optional[List[int]] = None
             if lookup_draft_toks is not None:
                 actual_k = len(lookup_draft_toks)
                 draft_tok_list = lookup_draft_toks
@@ -1389,23 +1471,65 @@ def speculative_stream_generate(
                     dynamic_mode=dynamic_mode,
                     conf_threshold=conf_threshold,
                     k_min=k_min,
+                    allow_sparse=(eff_presence == 0.0),
+                    rng=verify_rng,
                 )
-                actual_k = draft_res.actual_k
+                neural_k = draft_res.actual_k
+                actual_k = neural_k
                 draft_elapsed_sec = draft_res.draft_ms * 1e-3
                 stats.total_draft_ms += draft_res.draft_ms
                 stats.total_mtp_layer_ms += draft_res.mtp_layer_ms
                 stats.total_draft_lm_head_ms += draft_res.lm_head_ms
                 stats.total_sync_ms += draft_res.sync_ms
 
+                # 2c. Neural + N-Gram Hybrid Tail Chaining (extends short neural drafts up to B=8 tile!)
+                max_chain_total = min(7, remaining - 1)
+                if (
+                    enable_rad1
+                    and rad1_chain_enabled()
+                    and neural_k > 0
+                    and neural_k < max_chain_total
+                    and (prompt_lookup is not None or session_index is not None)
+                ):
+                    has_ngrams = (
+                        prompt_lookup is not None
+                        and any(
+                            bool(prompt_lookup._tables.get(g))
+                            for g in range(3, prompt_lookup.max_ngram + 1)
+                        )
+                    ) or (session_index is not None and session_index.num_tokens >= 4)
+                    if has_ngrams:
+                        if draft_res.tokens_arr is not None:
+                            mx.eval(draft_res.tokens_arr)
+                            neural_drafts = [int(x) for x in draft_res.tokens_arr[0].tolist()]
+                        else:
+                            neural_drafts = list(draft_res.tokens)
+                        extra_toks, _chain_src = propose_chain_suffix(
+                            context_tokens,
+                            neural_drafts,
+                            prompt_lookup=prompt_lookup,
+                            session_index=session_index,
+                            max_extra=max_chain_total - neural_k,
+                            min_ngram=3,
+                        )
+                        if extra_toks:
+                            draft_tok_list = neural_drafts + extra_toks
+                            chained_k = len(extra_toks)
+                            actual_k = len(draft_tok_list)
+                        else:
+                            draft_tok_list = neural_drafts
+
             # 3. Single batched Target Verification pass on `L = actual_k + 1` tokens with Zero-Copy GDN rollback
             t_v0 = time.perf_counter()
-            if draft_res is not None and draft_res.tokens_arr is not None:
+            if draft_tok_list is not None:
+                verify_ids = mx.array([[cur_tok] + draft_tok_list], dtype=mx.int32)
+            elif draft_res is not None and draft_res.tokens_arr is not None:
                 verify_ids = mx.concatenate(
                     [mx.array([[cur_tok]], dtype=mx.int32), draft_res.tokens_arr], axis=1
                 )  # [1, actual_k + 1] — zero mid-cycle sync!
-            elif draft_res is not None:
-                verify_ids = mx.array([[cur_tok] + draft_res.tokens], dtype=mx.int32)
             else:
+                assert draft_res is not None
+                draft_tok_list = list(draft_res.tokens)
                 verify_ids = mx.array([[cur_tok] + draft_tok_list], dtype=mx.int32)
             verify_logits, verify_hiddens = target_model(
                 verify_ids,
@@ -1418,15 +1542,14 @@ def speculative_stream_generate(
 
             if temp <= 0.0:
                 if eff_presence != 0.0:
-                    if draft_res is not None and draft_res.tokens_arr is not None:
+                    if draft_tok_list is None:
+                        assert draft_res is not None and draft_res.tokens_arr is not None
                         mx.eval(draft_res.tokens_arr, verify_logits, verify_hiddens)
                         t_v1 = time.perf_counter()
                         draft_tok_list = [int(x) for x in draft_res.tokens_arr[0].tolist()]
                     else:
                         mx.eval(verify_logits, verify_hiddens)
                         t_v1 = time.perf_counter()
-                        if draft_res is not None:
-                            draft_tok_list = draft_res.tokens
                     step_seen = set(seen_generated)
                     n_accepted = 0
                     bonus_tok = -1
@@ -1444,15 +1567,14 @@ def speculative_stream_generate(
                         bonus_tok = int(mx.argmax(lg_b, axis=-1).item())
                 else:
                     target_preds = mx.argmax(verify_logits[0], axis=-1)  # [actual_k + 1]
-                    if draft_res is not None and draft_res.tokens_arr is not None:
+                    if draft_tok_list is None:
+                        assert draft_res is not None and draft_res.tokens_arr is not None
                         mx.eval(draft_res.tokens_arr, target_preds, verify_hiddens)
                         t_v1 = time.perf_counter()
                         draft_tok_list = [int(x) for x in draft_res.tokens_arr[0].tolist()]
                     else:
                         mx.eval(target_preds, verify_hiddens)
                         t_v1 = time.perf_counter()
-                        if draft_res is not None:
-                            draft_tok_list = draft_res.tokens
                     pred_list = [int(x) for x in target_preds.tolist()]
 
                     n_accepted = 0
@@ -1463,108 +1585,175 @@ def speculative_stream_generate(
                             break
                     bonus_tok = pred_list[n_accepted]
             elif draft_source == "lookup":
-                mx.eval(verify_logits, verify_hiddens)
-                t_v1 = time.perf_counter()
-                step_seen = set(seen_generated) if eff_presence != 0.0 else None
-                n_accepted = 0
-                bonus_tok = -1
-                for i in range(actual_k):
-                    p_tgt = _compute_filtered_probs(
-                        verify_logits[0, i],
-                        temp=temp,
-                        top_p=top_p,
-                        top_k=top_k,
-                        presence_penalty=eff_presence,
-                        seen_tokens=step_seen,
+                assert draft_tok_list is not None
+                if eff_presence == 0.0 and can_use_sparse_topk(top_k, int(verify_logits.shape[-1])):
+                    tk_idx, tk_probs = extract_sparse_topk_rows(
+                        verify_logits[0], temp=temp, top_k=top_k
                     )
-                    d_tok = draft_tok_list[i]
-                    pt_d = float(p_tgt[d_tok].item())
-                    if pt_d > 0.0 and float(mx.random.uniform().item()) < pt_d:
-                        n_accepted += 1
-                        if step_seen is not None:
-                            step_seen.add(int(d_tok))
-                    else:
-                        p_res = mx.array(p_tgt, dtype=mx.float32)
-                        p_res[d_tok] = 0.0
-                        res_sum = float(mx.sum(p_res).item())
-                        if res_sum > 1e-12:
-                            bonus_tok = _sample_from_probs(p_res / res_sum)
-                        else:
-                            bonus_tok = d_tok
-                        break
-                if bonus_tok < 0:
-                    p_bonus = _compute_filtered_probs(
-                        verify_logits[0, actual_k],
-                        temp=temp,
-                        top_p=top_p,
-                        top_k=top_k,
-                        presence_penalty=eff_presence,
-                        seen_tokens=step_seen,
+                    mx.eval(tk_idx, tk_probs, verify_hiddens)
+                    t_v1 = time.perf_counter()
+                    idx_rows = tk_idx.tolist()
+                    prob_rows = tk_probs.tolist()
+                    target_dists = [
+                        sparse_dist_from_topk_row(idx_rows[r], prob_rows[r], top_p=top_p)
+                        for r in range(actual_k + 1)
+                    ]
+                    n_accepted, bonus_tok = verify_draft_dists_sampled_sparse(
+                        draft_tok_list,
+                        target_dists,
+                        draft_dists=None,
+                        rng=verify_rng,
                     )
-                    bonus_tok = _sample_from_probs(p_bonus)
-            else:
-                mx.eval(verify_logits, verify_hiddens)
-                t_v1 = time.perf_counter()
-                assert draft_res is not None and draft_res.probs is not None
-                draft_tok_list = draft_res.tokens
-                step_seen = set(seen_generated) if eff_presence != 0.0 else None
-                n_accepted = 0
-                bonus_tok = -1
-                for i in range(actual_k):
-                    p_tgt = _compute_filtered_probs(
-                        verify_logits[0, i],
-                        temp=temp,
-                        top_p=top_p,
-                        top_k=top_k,
-                        presence_penalty=eff_presence,
-                        seen_tokens=step_seen,
-                    )
-                    p_dft = draft_res.probs[i]
-                    d_tok = draft_tok_list[i]
-                    u = float(mx.random.uniform().item())
-                    if shortlist_row_ids is not None and draft_res.slot_indices is not None:
-                        accepted, res_probs = exact_shortlist_rejection_step(
-                            p_tgt,
-                            p_dft,
-                            shortlist_row_ids,
-                            draft_token=d_tok,
-                            draft_slot_idx=draft_res.slot_indices[i],
-                            u=u,
+                else:
+                    mx.eval(verify_logits, verify_hiddens)
+                    t_v1 = time.perf_counter()
+                    step_seen = set(seen_generated) if eff_presence != 0.0 else None
+                    n_accepted = 0
+                    bonus_tok = -1
+                    for i in range(actual_k):
+                        p_tgt = _compute_filtered_probs(
+                            verify_logits[0, i],
+                            temp=temp,
+                            top_p=top_p,
+                            top_k=top_k,
+                            presence_penalty=eff_presence,
+                            seen_tokens=step_seen,
                         )
-                        if accepted:
-                            n_accepted += 1
-                            if step_seen is not None:
-                                step_seen.add(int(d_tok))
-                        else:
-                            assert res_probs is not None
-                            bonus_tok = _sample_from_probs(res_probs)
-                            break
-                    else:
+                        d_tok = draft_tok_list[i]
                         pt_d = float(p_tgt[d_tok].item())
-                        pd_d = float(p_dft[d_tok].item())
-                        accept_prob = min(1.0, pt_d / max(pd_d, 1e-30))
-                        if u < accept_prob:
+                        if pt_d > 0.0 and verify_rng.random() < pt_d:
                             n_accepted += 1
                             if step_seen is not None:
                                 step_seen.add(int(d_tok))
                         else:
-                            residual = mx.maximum(p_tgt - p_dft, 0.0)
-                            res_sum = float(mx.sum(residual).item())
+                            p_res = mx.array(p_tgt, dtype=mx.float32)
+                            p_res[d_tok] = 0.0
+                            res_sum = float(mx.sum(p_res).item())
                             if res_sum > 1e-12:
-                                bonus_tok = _sample_from_probs(residual / res_sum)
+                                bonus_tok = _sample_from_probs(p_res / res_sum)
                             else:
-                                bonus_tok = _sample_from_probs(p_tgt)
+                                bonus_tok = d_tok
                             break
-                if bonus_tok < 0:
-                    p_bonus = _compute_filtered_probs(
-                        verify_logits[0, actual_k],
-                        temp=temp,
-                        top_p=top_p,
-                        top_k=top_k,
-                        presence_penalty=eff_presence,
-                        seen_tokens=step_seen,
+                    if bonus_tok < 0:
+                        p_bonus = _compute_filtered_probs(
+                            verify_logits[0, actual_k],
+                            temp=temp,
+                            top_p=top_p,
+                            top_k=top_k,
+                            presence_penalty=eff_presence,
+                            seen_tokens=step_seen,
+                        )
+                        bonus_tok = _sample_from_probs(p_bonus)
+            else:
+                assert draft_res is not None
+                if draft_tok_list is None:
+                    draft_tok_list = list(draft_res.tokens)
+                use_sparse_ver = (
+                    eff_presence == 0.0
+                    and can_use_sparse_topk(top_k, int(verify_logits.shape[-1]))
+                    and draft_res.sparse_probs is not None
+                )
+                if use_sparse_ver:
+                    assert draft_res.sparse_probs is not None
+                    tk_idx, tk_probs = extract_sparse_topk_rows(
+                        verify_logits[0], temp=temp, top_k=top_k
                     )
-                    bonus_tok = _sample_from_probs(p_bonus)
+                    mx.eval(tk_idx, tk_probs, verify_hiddens)
+                    t_v1 = time.perf_counter()
+                    idx_rows = tk_idx.tolist()
+                    prob_rows = tk_probs.tolist()
+                    target_dists = [
+                        sparse_dist_from_topk_row(idx_rows[r], prob_rows[r], top_p=top_p)
+                        for r in range(actual_k + 1)
+                    ]
+                    draft_dists_ver: List[Optional[Dict[int, float]]] = list(
+                        draft_res.sparse_probs
+                    ) + [None] * chained_k
+                    n_accepted, bonus_tok = verify_draft_dists_sampled_sparse(
+                        draft_tok_list,
+                        target_dists,
+                        draft_dists=draft_dists_ver,
+                        rng=verify_rng,
+                    )
+                else:
+                    mx.eval(verify_logits, verify_hiddens)
+                    t_v1 = time.perf_counter()
+                    assert draft_res.probs is not None
+                    step_seen = set(seen_generated) if eff_presence != 0.0 else None
+                    n_accepted = 0
+                    bonus_tok = -1
+                    for i in range(actual_k):
+                        p_tgt = _compute_filtered_probs(
+                            verify_logits[0, i],
+                            temp=temp,
+                            top_p=top_p,
+                            top_k=top_k,
+                            presence_penalty=eff_presence,
+                            seen_tokens=step_seen,
+                        )
+                        d_tok = draft_tok_list[i]
+                        if i >= neural_k:
+                            # Chained N-gram tail position: exact point-mass rule (`q = e_d`)
+                            pt_d = float(p_tgt[d_tok].item())
+                            if pt_d > 0.0 and verify_rng.random() < pt_d:
+                                n_accepted += 1
+                                if step_seen is not None:
+                                    step_seen.add(int(d_tok))
+                            else:
+                                p_res = mx.array(p_tgt, dtype=mx.float32)
+                                p_res[d_tok] = 0.0
+                                res_sum = float(mx.sum(p_res).item())
+                                if res_sum > 1e-12:
+                                    bonus_tok = _sample_from_probs(p_res / res_sum)
+                                else:
+                                    bonus_tok = d_tok
+                                break
+                        else:
+                            p_dft = draft_res.probs[i]
+                            u = verify_rng.random()
+                            if shortlist_row_ids is not None and draft_res.slot_indices is not None:
+                                accepted, res_probs = exact_shortlist_rejection_step(
+                                    p_tgt,
+                                    p_dft,
+                                    shortlist_row_ids,
+                                    draft_token=d_tok,
+                                    draft_slot_idx=draft_res.slot_indices[i],
+                                    u=u,
+                                )
+                                if accepted:
+                                    n_accepted += 1
+                                    if step_seen is not None:
+                                        step_seen.add(int(d_tok))
+                                else:
+                                    assert res_probs is not None
+                                    bonus_tok = _sample_from_probs(res_probs)
+                                    break
+                            else:
+                                pt_d = float(p_tgt[d_tok].item())
+                                pd_d = float(p_dft[d_tok].item())
+                                accept_prob = min(1.0, pt_d / max(pd_d, 1e-30))
+                                if u < accept_prob:
+                                    n_accepted += 1
+                                    if step_seen is not None:
+                                        step_seen.add(int(d_tok))
+                                else:
+                                    residual = mx.maximum(p_tgt - p_dft, 0.0)
+                                    res_sum = float(mx.sum(residual).item())
+                                    if res_sum > 1e-12:
+                                        bonus_tok = _sample_from_probs(residual / res_sum)
+                                    else:
+                                        bonus_tok = _sample_from_probs(p_tgt)
+                                    break
+                    if bonus_tok < 0:
+                        p_bonus = _compute_filtered_probs(
+                            verify_logits[0, actual_k],
+                            temp=temp,
+                            top_p=top_p,
+                            top_k=top_k,
+                            presence_penalty=eff_presence,
+                            seen_tokens=step_seen,
+                        )
+                        bonus_tok = _sample_from_probs(p_bonus)
 
             ver_sec = t_v1 - t_v0
             stats.total_verify_ms += ver_sec * 1000.0
@@ -1573,8 +1762,8 @@ def speculative_stream_generate(
                     width=actual_k + 1,
                     verify_sec=ver_sec,
                     source=draft_source,
-                    drafted=actual_k,
-                    accepted=n_accepted,
+                    drafted=(neural_k if draft_source == "neural" else actual_k),
+                    accepted=(min(n_accepted, neural_k) if draft_source == "neural" else n_accepted),
                     draft_sec=draft_elapsed_sec,
                 )
 
@@ -1637,6 +1826,10 @@ def speculative_stream_generate(
                 stats.lookup_rounds += 1
                 stats.lookup_drafted += actual_k
                 stats.lookup_accepted += n_accepted
+            elif chained_k > 0:
+                stats.chained_rounds += 1
+                stats.chained_drafted += chained_k
+                stats.chained_accepted += max(0, n_accepted - neural_k)
             if n_accepted < len(stats.accepted_hist):
                 stats.accepted_hist[n_accepted] += 1
             if actual_k < len(stats.k_hist):
@@ -1716,8 +1909,13 @@ def sample_next_token(
     if temp <= 0.0:
         return mx.argmax(logits_1d, axis=-1).reshape(1)
 
+    vocab_size = int(logits_1d.shape[-1])
+    if can_use_sparse_topk(top_k, vocab_size):
+        return sample_sparse_topk_token_mx(
+            logits_1d, temp=temp, top_p=top_p, top_k=top_k
+        ).reshape(1)
+
     scaled = logits_1d.astype(mx.float32) / float(temp)
-    vocab_size = int(scaled.shape[-1])
 
     if top_k > 0 and top_k < vocab_size:
         kth_vals = mx.topk(scaled, k=top_k)

@@ -1735,6 +1735,34 @@ def _resolve_qwen4_prefill_step_size(prefill_step_size: Optional[int]) -> Tuple[
     return step, low_mem
 
 
+def _prefetch_engram_tokens(model: Any, target_cache: Any, token_ids: Sequence[int]) -> None:
+    """Kick non-blocking Engram prefetch for upcoming verify/decode tokens (no-op on mocks/metal_nocopy)."""
+    if not token_ids:
+        return
+    tbl = getattr(model, "engram_table", None)
+    if tbl is None or not hasattr(tbl, "prefetch_tokens_async"):
+        return
+    if getattr(tbl, "mode", None) == "metal_nocopy":
+        return
+    if hasattr(tbl, "has_ngram_spec") and not tbl.has_ngram_spec() and hasattr(model, "_ple_layer"):
+        ple = model._ple_layer()
+        if ple is not None and hasattr(tbl, "bind_ple_layer"):
+            tbl.bind_ple_layer(ple)
+    ple_c = getattr(target_cache, "ple_cache", None)
+    ng_ctx = (
+        ple_c.get("ngram_ctx")
+        if (isinstance(ple_c, dict) and not ple_c.get("ngram_ctx_gpu_dirty", False))
+        else None
+    )
+    tbl.prefetch_tokens_async(token_ids, ngram_ctx=ng_ctx)
+
+
+def _clear_engram_prefetch(model: Any) -> None:
+    tbl = getattr(model, "engram_table", None)
+    if tbl is not None and hasattr(tbl, "clear_pending_prefetch"):
+        tbl.clear_pending_prefetch()
+
+
 def speculative_stream_generate_qwen4_dflash(
     model: Any,
     drafter: CoastlineQwen4DFlashDrafter,
@@ -1919,6 +1947,8 @@ def speculative_stream_generate_qwen4_dflash(
             top_k=top_k,
             rng=rng,
         )
+        if first_tok not in eos_set and int(max_tokens) > 1:
+            _prefetch_engram_tokens(model, target_cache, [first_tok])
         _materialize_target_cache(target_cache)
         dflash_ring.materialize()
         if cache_state_out is not None and hasattr(target_cache, "layer_caches") and hasattr(target_cache, "ple_cache"):
@@ -1968,6 +1998,10 @@ def speculative_stream_generate_qwen4_dflash(
         )
         context_tokens: List[int] = [int(x) for x in prompt_arr.tolist()] + [int(first_tok)]
         cur_tok = first_tok
+        _pass_ids_np = bool(
+            getattr(model, "_supports_input_ids_np", False)
+            and getattr(getattr(model, "engram_table", None), "mode", None) != "metal_nocopy"
+        )
 
         # 2. Main speculative decode loop (RAD-1 Lookup + `DFlash2 L=8` <-> adaptive `L=1`).
         while gen_count < int(max_tokens):
@@ -2004,13 +2038,18 @@ def speculative_stream_generate_qwen4_dflash(
             if remaining == 1 or (lookup_draft_toks is None and not controller.use_dflash):
                 # Single-token L=1 step (final token or adaptive L=1 fallback).
                 t_step0 = time.perf_counter()
+                l1_kwargs: Dict[str, Any] = {
+                    "cache": target_cache,
+                    "tap_layers": tap_layers,
+                    "tap_mode": drafter.tap_mode,
+                    "capture_snapshots": False,
+                }
+                if _pass_ids_np:
+                    l1_kwargs["input_ids_np"] = np.array([[cur_tok]], dtype=np.int64)
                 h_1, taps_1 = _unpack_forward_hidden(
                     model.forward_hidden(
                         mx.array([[cur_tok]], dtype=mx.int32),
-                        cache=target_cache,
-                        tap_layers=tap_layers,
-                        tap_mode=drafter.tap_mode,
-                        capture_snapshots=False,
+                        **l1_kwargs,
                     )
                 )
                 lg_1 = model.lm_head(h_1)
@@ -2022,6 +2061,8 @@ def speculative_stream_generate_qwen4_dflash(
                     rng=rng,
                     extra_eval=taps_1,
                 )
+                if next_tok not in eos_set and (gen_count + 1) < int(max_tokens):
+                    _prefetch_engram_tokens(model, target_cache, [next_tok])
                 step_elapsed = time.perf_counter() - t_step0
                 stats.verify_ms += step_elapsed * 1000.0
                 if rad1_ctrl is not None:
@@ -2090,16 +2131,22 @@ def speculative_stream_generate_qwen4_dflash(
 
             eff_props = len(draft_toks)
             verify_toks = [cur_tok, *draft_toks]
+            _prefetch_engram_tokens(model, target_cache, verify_toks)
 
             t_v0 = time.perf_counter()
             verify_ids = mx.array([verify_toks], dtype=mx.int32)
+            ver_kwargs: Dict[str, Any] = {
+                "cache": target_cache,
+                "tap_layers": tap_layers,
+                "tap_mode": drafter.tap_mode,
+                "capture_snapshots": True,
+            }
+            if _pass_ids_np:
+                ver_kwargs["input_ids_np"] = np.asarray([verify_toks], dtype=np.int64)
             h_ver, verify_taps = _unpack_forward_hidden(
                 model.forward_hidden(
                     verify_ids,
-                    cache=target_cache,
-                    tap_layers=tap_layers,
-                    tap_mode=drafter.tap_mode,
-                    capture_snapshots=True,
+                    **ver_kwargs,
                 )
             )
             verify_logits = model.lm_head(h_ver)
@@ -2233,10 +2280,12 @@ def speculative_stream_generate_qwen4_dflash(
             cur_tok = bonus_or_fix
             if stop:
                 break
+            _prefetch_engram_tokens(model, target_cache, [cur_tok])
             if stats.dflash_cycles % 32 == 0:
                 mx.clear_cache()
 
     finally:
+        _clear_engram_prefetch(model)
         if pending_verify is not None:
             t_rb0 = time.perf_counter()
             v_toks, v_taps, e_drafts = pending_verify

@@ -171,6 +171,9 @@ class Qwen4CacheSnapshot:
 
 def snapshot_qwen4_cache(cache: Any) -> Qwen4CacheSnapshot:
     """Capture an O(1) zero-COW snapshot of `cache` (Qwen4, Loyal, or Inkling2)."""
+    from coastline_mlx.model import flush_hybrid_cache
+
+    flush_hybrid_cache(cache)
     eval_qwen4_cache(cache)
 
     offset = _get_cache_offset(cache)
@@ -333,6 +336,8 @@ def rewind_qwen4_cache(cache: Any, snap: Qwen4CacheSnapshot) -> None:
     # 1. Restore GDN ArraysCaches (fresh shallow list copy so snapshot remains reusable).
     for layer_idx, saved_gdn in snap.gdn_states.items():
         layer_caches[layer_idx].cache = list(saved_gdn)
+        if hasattr(layer_caches[layer_idx], "_pending_replay"):
+            layer_caches[layer_idx]._pending_replay = None
 
     # 2. Trim attention caches in O(1) (works for both KVCache and TQ4KVCache).
     for layer_idx, snap_off in snap.attn_offsets.items():

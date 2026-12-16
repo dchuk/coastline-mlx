@@ -39,6 +39,7 @@ from coastline_mlx.kernels.fused import (
     fused_qknorm_rope_decode,
     fused_qknorm_rope_multi,
 )
+from coastline_mlx.kernels.gdn_deferred import fused_gated_delta_deferred_step
 from coastline_mlx.loyal.gguf_loader import (
     GGUFReader,
     build_tokenizer_from_gguf,
@@ -442,8 +443,8 @@ class LoyalGatedDeltaNet(nn.Module):
         else:
             conv_state = mx.zeros((B, n_keep, self.conv_dim), dtype=out_dtype)
 
-        state = cache[1] if cache is not None else None
-        if not capture_snapshots and isinstance(cache, CoastlineGDNCache):
+        is_gdn_cache = isinstance(cache, CoastlineGDNCache)
+        if not capture_snapshots and is_gdn_cache:
             cache.clear_snapshots()
 
         if capture_snapshots and cache is not None and L >= 2 and mask is None:
@@ -463,18 +464,105 @@ class LoyalGatedDeltaNet(nn.Module):
                 head_v_dim=self.head_v_dim,
             )
             cache[0] = conv_input[:, -n_keep:, :]
-            # Zero-copy GDN rollback: skip writing (L-1)*144 MB of FP32 state snapshots every verify!
-            # Hold `state` ref + tiny `(q_in, k_in, v, g, beta)` and replay lazily only on rejection.
-            y, state_out = mlx_lm_gated_delta_kernel(
-                q_in, k_in, v, g, beta, state=state, mask=None
-            )
-            cache[1] = state_out
-            if isinstance(cache, CoastlineGDNCache):
-                cache.set_replay_snapshots(
-                    conv_input, state, (q_in, k_in, v, g, beta), step_len=L, n_keep=n_keep
+            # Deferred in-register GDN rollback: fuse any pending partial-accept replay
+            # into this verify step (single DRAM read/write!) and hold `state` ref + tiny inputs.
+            if is_gdn_cache:
+                state, pending = cache.get_ssm_and_pending()
+            else:
+                state, pending = cache[1], None
+            if state is None:
+                state = mx.zeros(
+                    (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
+                    dtype=mx.float32,
                 )
+            if pending is not None:
+                y, state_out = fused_gated_delta_deferred_step(
+                    q_in, k_in, v, g, beta, state, *pending
+                )
+            else:
+                y, state_out = mlx_lm_gated_delta_kernel(
+                    q_in, k_in, v, g, beta, state=state, mask=None
+                )
+            if is_gdn_cache:
+                cache.set_ssm_state(state_out, clear_pending=True)
+                cache.set_replay_snapshots(
+                    conv_input,
+                    state,
+                    (q_in, k_in, v, g, beta),
+                    step_len=L,
+                    n_keep=n_keep,
+                    pending_prefix=pending,
+                )
+            else:
+                cache[1] = state_out
         elif L == 1 and mask is None:
-            q_in, k_in, v, g, beta, new_conv = fused_gdn_pre_delta_decode(
+            if capture_snapshots and is_gdn_cache:
+                q_in, k_in, v, g, beta, conv_input = fused_gdn_pre_delta_multi(
+                    mixed_qkv,
+                    a,
+                    b,
+                    conv_state,
+                    self.conv_weight_2d,
+                    self.A_log,
+                    self.dt_bias,
+                    key_dim=self.key_dim,
+                    value_dim=self.value_dim,
+                    num_k_heads=self.num_k_heads,
+                    head_k_dim=self.head_k_dim,
+                    num_v_heads=self.num_v_heads,
+                    head_v_dim=self.head_v_dim,
+                )
+                cache[0] = conv_input[:, -n_keep:, :]
+                cache.set_snapshots(conv_input, None, step_len=1, n_keep=n_keep)
+            else:
+                q_in, k_in, v, g, beta, new_conv = fused_gdn_pre_delta_decode(
+                    mixed_qkv,
+                    a,
+                    b,
+                    conv_state,
+                    self.conv_weight_2d,
+                    self.A_log,
+                    self.dt_bias,
+                    key_dim=self.key_dim,
+                    value_dim=self.value_dim,
+                    num_k_heads=self.num_k_heads,
+                    head_k_dim=self.head_k_dim,
+                    num_v_heads=self.num_v_heads,
+                    head_v_dim=self.head_v_dim,
+                )
+                if cache is not None:
+                    cache[0] = new_conv
+            if is_gdn_cache:
+                state, pending = cache.get_ssm_and_pending()
+            else:
+                state = cache[1] if cache is not None else None
+                pending = None
+            if state is None:
+                state = mx.zeros(
+                    (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
+                    dtype=mx.float32,
+                )
+            if pending is not None:
+                y, state_out = fused_gated_delta_deferred_step(
+                    q_in, k_in, v, g, beta, state, *pending
+                )
+            else:
+                y, state_out = mlx_lm_gated_delta_kernel(
+                    q_in, k_in, v, g, beta, state=state, mask=None
+                )
+            if cache is not None:
+                if is_gdn_cache:
+                    cache.set_ssm_state(state_out, clear_pending=True)
+                else:
+                    cache[1] = state_out
+        elif (
+            not capture_snapshots
+            and 2 <= L <= 9
+            and mask is None
+            and is_gdn_cache
+            and cache.has_pending_replay
+        ):
+            q_in, k_in, v, g, beta, conv_input = fused_gdn_pre_delta_multi(
                 mixed_qkv,
                 a,
                 b,
@@ -489,14 +577,22 @@ class LoyalGatedDeltaNet(nn.Module):
                 num_v_heads=self.num_v_heads,
                 head_v_dim=self.head_v_dim,
             )
-            if cache is not None:
-                cache[0] = new_conv
-            y, state_out = mlx_lm_gated_delta_kernel(
-                q_in, k_in, v, g, beta, state=state, mask=None
+            cache[0] = conv_input[:, -n_keep:, :]
+            state, pending = cache.get_ssm_and_pending()
+            if state is None:
+                state = mx.zeros(
+                    (B, self.num_v_heads, self.head_v_dim, self.head_k_dim),
+                    dtype=mx.float32,
+                )
+            assert pending is not None
+            y, state_out = fused_gated_delta_deferred_step(
+                q_in, k_in, v, g, beta, state, *pending
             )
-            if cache is not None:
-                cache[1] = state_out
+            cache.set_ssm_state(state_out, clear_pending=True)
         else:
+            if is_gdn_cache:
+                cache.flush_deferred()
+            state = cache.raw_ssm_state if is_gdn_cache else (cache[1] if cache is not None else None)
             conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
             if cache is not None:
                 cache[0] = conv_input[:, -n_keep:, :]
@@ -523,7 +619,10 @@ class LoyalGatedDeltaNet(nn.Module):
                 q_in, k_in, v, a, b, self.A_log, self.dt_bias, state=state, mask=mask, use_kernel=True
             )
             if cache is not None:
-                cache[1] = state_out
+                if is_gdn_cache:
+                    cache.set_ssm_state(state_out, clear_pending=True)
+                else:
+                    cache[1] = state_out
 
         # y: [B, L, 48, 128] -> fused raw Gated RMSNorm + H_1024 + explicit-post signs_6144!
         pack_b = t2b_pack_cols(B * L) if x_is_packed else 0
