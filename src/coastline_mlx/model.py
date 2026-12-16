@@ -1451,7 +1451,7 @@ def load_coastline_from_safetensors_and_config(
     if not path.is_file():
         raise FileNotFoundError(f"Safetensors file not found: {path}")
 
-    arrays, metadata = mx.load(str(path), return_metadata=True)
+    arrays, metadata = mx.load(str(path), format="safetensors", return_metadata=True)
     if not metadata or "manifest_json" not in metadata:
         raise ValueError(f"Missing 'manifest_json' in safetensors metadata of {path}")
     manifest: Dict[str, Any] = json.loads(metadata["manifest_json"])

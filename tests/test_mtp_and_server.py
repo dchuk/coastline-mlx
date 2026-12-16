@@ -357,3 +357,42 @@ def test_openai_server_endpoints_and_sse():
     assert r_cmpl.status_code == 200
     assert r_cmpl.json()["object"] == "text_completion"
     assert r_cmpl.json()["usage"]["completion_tokens"] == 6
+
+
+def test_engine_create_from_loader_pins_load_warmup_and_inference_thread():
+    """Verify `CoastlineEngine.create_from_loader` loads, warms up, and generates on the same worker thread."""
+    import threading
+
+    main_tid = threading.get_ident()
+    seen_tids = {}
+
+    def _loader():
+        seen_tids["load"] = threading.get_ident()
+        model = _build_mini_hybrid_model(seed=5051)
+        drafter = _build_mini_drafter(seed=5052)
+        return model, drafter, _DummyTokenizer(), {2}
+
+    engine = CoastlineEngine.create_from_loader(
+        _loader,
+        warmup=True,
+        model_id="inductiveML/Coastline-Qwen3.8-27B-1.77bit",
+        mtp_steps=3,
+        mtp_shortlist=128,
+        mtp_dynamic="fixed",
+    )
+    assert seen_tids["load"] != main_tid
+
+    orig_gen = engine._generate_sync
+
+    def _wrapped_gen(*args, **kwargs):
+        seen_tids["infer"] = threading.get_ident()
+        return orig_gen(*args, **kwargs)
+
+    engine._generate_sync = _wrapped_gen  # type: ignore[method-assign]
+    client = TestClient(create_app(engine))
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "hello"}], "max_tokens": 6, "temperature": 0.0},
+    )
+    assert resp.status_code == 200
+    assert seen_tids["infer"] == seen_tids["load"]
