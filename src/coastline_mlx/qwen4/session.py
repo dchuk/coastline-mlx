@@ -47,6 +47,15 @@ def _clear_mlx_cache() -> None:
         mx.clear_cache()
 
 
+def _clone_mx_array(arr: mx.array) -> mx.array:
+    """Return an independent MLX array descriptor so subsequent in-place slice updates
+    (`arr[p:end] = ...` -> MLX `overwrite_descriptor`) never alias or corrupt the copy.
+    """
+    if hasattr(mx, "copy"):
+        return mx.copy(arr)
+    return mx.array(arr)
+
+
 def _is_inkling2_cache(cache: Any) -> bool:
     return hasattr(cache, "kv") and hasattr(cache, "k_conv") and hasattr(cache, "mlp_conv")
 
@@ -178,14 +187,22 @@ def snapshot_qwen4_cache(cache: Any) -> Qwen4CacheSnapshot:
 
     offset = _get_cache_offset(cache)
     if _is_inkling2_cache(cache):
-        # Global visits store ONLY integer offset (true zero-COW); local circular rings keep
-        # shallow MLX refs so wrap-around past window=1024 still rewinds bit-identically.
+        # Global visits store ONLY integer offset (true zero-COW); local circular rings store
+        # independent MLX array copies so subsequent in-place ring slice updates
+        # (`kv.k[p:end] = ...` -> MLX overwrite_descriptor) never mutate saved snapshots.
         kv_meta: List[Tuple[int, int, Optional[mx.array], Optional[mx.array]]] = []
+        ring_clones: List[mx.array] = []
         for kv in cache.kv:
             if kv.is_ring:
-                kv_meta.append((int(kv.offset), int(kv.ring_ptr), kv.k, kv.v))
+                sk = _clone_mx_array(kv.k)
+                sv = _clone_mx_array(kv.v)
+                kv_meta.append((int(kv.offset), int(kv.ring_ptr), sk, sv))
+                ring_clones.append(sk)
+                ring_clones.append(sv)
             else:
                 kv_meta.append((int(kv.offset), int(kv.ring_ptr), None, None))
+        if ring_clones:
+            mx.eval(*ring_clones)
         inkling_state = {
             "kv_meta": kv_meta,
             "k_conv": list(cache.k_conv),
@@ -266,15 +283,37 @@ def rewind_qwen4_cache(cache: Any, snap: Qwen4CacheSnapshot) -> None:
         kv_meta = snap.inkling_state["kv_meta"]
         if len(kv_meta) != len(cache.kv):
             raise ValueError(f"Inkling2 visit count mismatch: {len(kv_meta)} vs {len(cache.kv)}")
+        # Pre-validate all visits before mutating cache so failures are atomic and fail-closed.
         for i, (s_off, s_ptr, s_k, s_v) in enumerate(kv_meta):
             kv = cache.kv[i]
             if s_off < 0 or s_off > int(kv.offset):
                 raise ValueError(f"Cannot rewind Inkling2 visit {i} from {kv.offset} to {s_off}")
+            if kv.is_ring:
+                w = int(kv.window)
+                if w <= 0 or not (0 <= int(s_ptr) < w):
+                    raise ValueError(
+                        f"Invalid Inkling2 ring_ptr={s_ptr} for visit {i} (window={w})"
+                    )
+                if s_k is None or s_v is None:
+                    raise ValueError(f"Missing Inkling2 local-ring snapshot tensors for visit {i}")
+            elif int(s_ptr) != 0:
+                raise ValueError(f"Non-zero ring_ptr={s_ptr} for non-ring Inkling2 visit {i}")
+
+        restored_rings: List[mx.array] = []
+        for i, (s_off, s_ptr, s_k, s_v) in enumerate(kv_meta):
+            kv = cache.kv[i]
             kv.offset = int(s_off)
             kv.ring_ptr = int(s_ptr)
             if kv.is_ring and s_k is not None and s_v is not None:
-                kv.k = s_k
-                kv.v = s_v
+                # Clone on restore too so the snapshot stays immutable across multiple rewinds.
+                rk = _clone_mx_array(s_k)
+                rv = _clone_mx_array(s_v)
+                kv.k = rk
+                kv.v = rv
+                restored_rings.append(rk)
+                restored_rings.append(rv)
+        if restored_rings:
+            mx.eval(*restored_rings)
         cache.k_conv = list(snap.inkling_state["k_conv"])
         cache.v_conv = list(snap.inkling_state["v_conv"])
         cache.attn_conv = list(snap.inkling_state["attn_conv"])
@@ -512,11 +551,44 @@ class HotSessionPool:
         """Persist an evaluated prefix state asynchronously to SSD Warm Start cache (if enabled)."""
         if self._disk_cache is None or cache is None:
             return False
-        return bool(self._disk_cache.save_async(tokens, cache))
+        tok_list = [int(t) for t in tokens]
+        if not tok_list or _get_cache_offset(cache) != len(tok_list):
+            return False
+        eval_qwen4_cache(cache)
+        return bool(self._disk_cache.save_async(tok_list, cache))
 
     def flush_disk(self, timeout: float = 10.0) -> None:
         if self._disk_cache is not None and hasattr(self._disk_cache, "flush"):
             self._disk_cache.flush(timeout=timeout)
+
+    def close_disk(self, timeout: float = 5.0) -> None:
+        if self._disk_cache is None:
+            return
+        if hasattr(self._disk_cache, "close"):
+            self._disk_cache.close(timeout=timeout)
+        elif hasattr(self._disk_cache, "flush"):
+            self._disk_cache.flush(timeout=timeout)
+
+    def prune_extra_checkpoints(
+        self,
+        checkpoints: Sequence[Tuple[Qwen4CacheSnapshot, Optional[Any]]],
+    ) -> List[Tuple[Qwen4CacheSnapshot, Optional[Any]]]:
+        """Prune an in-flight `(cache_snap, ring_snap)` list in-place to `self.max_checkpoints`."""
+        if self.max_checkpoints <= 0 or not checkpoints:
+            return []
+        by_off: Dict[int, Tuple[Qwen4CacheSnapshot, Optional[Any]]] = {}
+        for cp_snap, cp_ring in checkpoints:
+            if cp_snap is None:
+                continue
+            off = int(cp_snap.offset)
+            if off > 0:
+                by_off[off] = (cp_snap, cp_ring)
+        ordered = [by_off[off] for off in sorted(by_off)]
+        if len(ordered) <= self.max_checkpoints:
+            return ordered
+        if self.max_checkpoints == 1:
+            return [ordered[-1]]
+        return [ordered[0]] + ordered[-(self.max_checkpoints - 1) :]
 
     def _touch_slot_locked(self, slot: HotSessionSlot) -> None:
         self._use_seq += 1
@@ -713,7 +785,7 @@ class HotSessionPool:
                     # Fail-closed: drop corrupt slot and fall through to cold allocation.
                     self._drop_slot_locked(slot)
                 else:
-                    if make_ring_fn is not None and slot.ring is None:
+                    if make_ring_fn is not None and (slot.ring is None or cp_ring_snap is None):
                         slot.ring = make_ring_fn()
                         if hasattr(slot.ring, "advance_skipped_prefix"):
                             slot.ring.advance_skipped_prefix(cp_len)

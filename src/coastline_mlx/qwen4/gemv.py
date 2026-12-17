@@ -18,11 +18,13 @@ Implements:
 from __future__ import annotations
 
 import functools
+import math
 from typing import Dict, Optional, Tuple
 
 import mlx.core as mx
 
 from coastline_mlx._device import resolve_g13_bool_flag
+from coastline_mlx.qwen4.basis import _FWHT_POW2_HEADER
 from coastline_mlx.qwen4.decode import unpack_cquant_to_dense_mlx, unpack_soa_to_dense_mlx
 from coastline_mlx.qwen4.prefill_mma import (
     cquant_prefill_mma_soa,
@@ -35,6 +37,16 @@ _FP16_SAFE_MAX: float = 65280.0
 def qwen4_fp16_prefill_enabled() -> bool:
     """Return True when native FP16 dense prefill matmuls should be used (`COASTLINE_QWEN4_FP16_PREFILL`; auto: True on Apple G13, False on M2+)."""
     return resolve_g13_bool_flag("COASTLINE_QWEN4_FP16_PREFILL")
+
+
+def qwen4_verify_moe_4row_enabled() -> bool:
+    """Return True when `COASTLINE_QWEN4_VERIFY_MOE_4ROW` is enabled (opt-in 4-row weight reuse in `B=2..8` MoE verify; default False on G13)."""
+    return resolve_g13_bool_flag("COASTLINE_QWEN4_VERIFY_MOE_4ROW", default_on_g13=False)
+
+
+def qwen4_hc_small_b_enabled() -> bool:
+    """Return True when `COASTLINE_QWEN4_HC_SMALL_B` is enabled (fused `B=2..8` HyperConnection kernels; auto -> True on G13)."""
+    return resolve_g13_bool_flag("COASTLINE_QWEN4_HC_SMALL_B", default_on_g13=True)
 
 
 def _safe_fp16_cast(x: mx.array) -> mx.array:
@@ -1319,7 +1331,8 @@ def cquant_gemm_small_b_soa(
     orig_shape = x_rot.shape
     b = x_rot.size // n
     assert 2 <= b <= 8
-    x_h = x_rot.reshape(b, n).astype(mx.float16)
+    x_2d = x_rot.reshape(b, n)
+    x_h = x_2d if x_2d.dtype == mx.float16 else x_2d.astype(mx.float16)
     if b < 8:
         x_h = mx.pad(x_h, [(0, 8 - b), (0, 0)])
     lut_h = lut if lut.dtype == mx.float16 else lut.astype(mx.float16)
@@ -2136,45 +2149,38 @@ def _get_moe_smallb_bucket_kernel():
 
 
 @functools.lru_cache(maxsize=None)
-def _get_moe_smallb_gu_kernel(num_sg: int = 4, mt_per_sg: int = 1):
-    """Lean 8KB-TGEM, low-register zero-sync pure-GPU 2-bit Gate+Up for 2 <= N_tok <= 8.
+def _get_moe_smallb_gu_kernel(num_sg: int = 4, mt_per_sg: int = 1, enable_4row: bool = True):
+    """Lean 8KB-TGEM, canonical-reduction zero-sync pure-GPU 2-bit Gate+Up for 2 <= N_tok <= 8.
 
-    At N_tok<=8, E=256, top_k=8: ~88% of active experts have t_len==1 and ~11% have t_len==2.
-    Using a dedicated upfront-shuffle float2-dual-acc B=1 fast path and a paired B=2 loop for
-    t_len>=2 keeps TGEM strictly at 8 KB (LUT only) and maximizes occupancy on Apple G13/M-series.
+    All occupancy branches (1-row singleton, 2-row paired, and optional 4-row weight reuse)
+    use the EXACT SAME canonical per-token `float2` FP32 FMA reduction tree so earlier tokens
+    are 100% bit-invariant to suffix co-routing. TG SRAM stays strictly 8 KB (LUT only).
     """
     n_threads = num_sg * 32
     tiles_per_tg = num_sg * mt_per_sg
 
-    def _t200_b1(u: str, up: str, k: str) -> str:
-        return f"""{{
-            uint _w = ((({up}) & 0x3FFu) << 16) | ({u});
-            float4 _a = float4(*reinterpret_cast<const device half4*>(x0 + {k}));
-            float4 _b = float4(*reinterpret_cast<const device half4*>(x0 + {k} + 4u));
-            acc0 = metal::fma(float2(float(tg_lut[(_w >> 14) & 0xFFFu]), float(tg_lut[(_w >> 12) & 0xFFFu])), _a.xy, acc0);
-            acc1 = metal::fma(float2(float(tg_lut[(_w >> 10) & 0xFFFu]), float(tg_lut[(_w >>  8) & 0xFFFu])), _a.zw, acc1);
-            acc0 = metal::fma(float2(float(tg_lut[(_w >>  6) & 0xFFFu]), float(tg_lut[(_w >>  4) & 0xFFFu])), _b.xy, acc0);
-            acc1 = metal::fma(float2(float(tg_lut[(_w >>  2) & 0xFFFu]), float(tg_lut[ _w        & 0xFFFu])), _b.zw, acc1);
-        }}"""
+    def _t200_canon(n_rows: int):
+        def _tile(u: str, up: str, k: str) -> str:
+            row_ops = "\n".join(
+                f"""            {{
+                float4 a{r} = float4(*reinterpret_cast<const device half4*>(x{r} + {k}));
+                float4 b{r} = float4(*reinterpret_cast<const device half4*>(x{r} + {k} + 4u));
+                acc{r} = metal::fma(w01, a{r}.xy, acc{r}); acc{r} = metal::fma(w23, a{r}.zw, acc{r});
+                acc{r} = metal::fma(w45, b{r}.xy, acc{r}); acc{r} = metal::fma(w67, b{r}.zw, acc{r});
+            }}"""
+                for r in range(n_rows)
+            )
+            return f"""{{
+                uint _w = ((({up}) & 0x3FFu) << 16) | ({u});
+                float2 w01 = float2(float(tg_lut[(_w >> 14) & 0xFFFu]), float(tg_lut[(_w >> 12) & 0xFFFu]));
+                float2 w23 = float2(float(tg_lut[(_w >> 10) & 0xFFFu]), float(tg_lut[(_w >>  8) & 0xFFFu]));
+                float2 w45 = float2(float(tg_lut[(_w >>  6) & 0xFFFu]), float(tg_lut[(_w >>  4) & 0xFFFu]));
+                float2 w67 = float2(float(tg_lut[(_w >>  2) & 0xFFFu]), float(tg_lut[ _w        & 0xFFFu]));
+{row_ops}
+            }}"""
+        return _tile
 
-    def _t200_b2(u: str, up: str, k: str) -> str:
-        return f"""{{
-            uint _w = ((({up}) & 0x3FFu) << 16) | ({u});
-            float2 w01 = float2(float(tg_lut[(_w >> 14) & 0xFFFu]), float(tg_lut[(_w >> 12) & 0xFFFu]));
-            float2 w23 = float2(float(tg_lut[(_w >> 10) & 0xFFFu]), float(tg_lut[(_w >>  8) & 0xFFFu]));
-            float2 w45 = float2(float(tg_lut[(_w >>  6) & 0xFFFu]), float(tg_lut[(_w >>  4) & 0xFFFu]));
-            float2 w67 = float2(float(tg_lut[(_w >>  2) & 0xFFFu]), float(tg_lut[ _w        & 0xFFFu]));
-            float4 a0 = float4(*reinterpret_cast<const device half4*>(x0 + {k}));
-            float4 b0 = float4(*reinterpret_cast<const device half4*>(x0 + {k} + 4u));
-            acc0 = metal::fma(w01, a0.xy, acc0); acc0 = metal::fma(w23, a0.zw, acc0);
-            acc0 = metal::fma(w45, b0.xy, acc0); acc0 = metal::fma(w67, b0.zw, acc0);
-            float4 a1 = float4(*reinterpret_cast<const device half4*>(x1 + {k}));
-            float4 b1 = float4(*reinterpret_cast<const device half4*>(x1 + {k} + 4u));
-            acc1 = metal::fma(w01, a1.xy, acc1); acc1 = metal::fma(w23, a1.zw, acc1);
-            acc1 = metal::fma(w45, b1.xy, acc1); acc1 = metal::fma(w67, b1.zw, acc1);
-        }}"""
-
-    def _body(fn) -> str:
+    def _body_upfront(fn) -> str:
         return "\n".join([
             fn("c0.x >> 16",     "_p0 >> 16", "k0 +   0u"),
             fn("c0.x & 0xFFFFu", "_p0",       "k0 +  16u"),
@@ -2193,6 +2199,142 @@ def _get_moe_smallb_gu_kernel(num_sg: int = 4, mt_per_sg: int = 1):
             fn("c1.w >> 16",     "_p7 >> 16", "k0 + 224u"),
             fn("c1.w & 0xFFFFu", "_p7",       "k0 + 240u"),
         ])
+
+    def _body_jit(fn) -> str:
+        # Pair-wise shuffle keeps register footprint clean on the 4-row weight-reuse branch.
+        pairs = [
+            ("c0.x", 0, 16), ("c0.y", 32, 48), ("c0.z", 64, 80), ("c0.w", 96, 112),
+            ("c1.x", 128, 144), ("c1.y", 160, 176), ("c1.z", 192, 208), ("c1.w", 224, 240),
+        ]
+        blocks = []
+        for word, k_hi, k_lo in pairs:
+            blocks.append(f"""{{
+                uint _p = metal::simd_shuffle({word}, ushort(prev_lane));
+                {fn(f"{word} >> 16", "_p >> 16", f"k0 + {k_hi}u")}
+                {fn(f"{word} & 0xFFFFu", "_p", f"k0 + {k_lo}u")}
+            }}""")
+        return "\n".join(blocks)
+
+    t200_1 = _t200_canon(1)
+    t200_2 = _t200_canon(2)
+    t200_4 = _t200_canon(4)
+
+    if enable_4row:
+        multi_branch = f"""
+                uint bo = 0u;
+                while (bo < t_len) {{
+                    uint rem = t_len - bo;
+                    if (rem >= 3u) {{
+                        uint b0 = t_off + bo;
+                        uint b1 = t_off + bo + 1u;
+                        uint b2 = t_off + bo + 2u;
+                        uint b3 = (rem >= 4u) ? (t_off + bo + 3u) : b0;
+                        const device half* x0 = x_all + ulong(sorted_tok[b0]) * ulong(n_cols);
+                        const device half* x1 = x_all + ulong(sorted_tok[b1]) * ulong(n_cols);
+                        const device half* x2 = x_all + ulong(sorted_tok[b2]) * ulong(n_cols);
+                        const device half* x3 = x_all + ulong(sorted_tok[b3]) * ulong(n_cols);
+                        float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                        float2 acc2 = float2(0.0f); float2 acc3 = float2(0.0f);
+                        for (uint kb = 0u; kb < kb_total; ++kb) {{
+                            ulong blk = exp_mt_base + ulong(kb);
+                            const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
+                            uint4 c0 = p4[0]; uint4 c1 = p4[32];
+                            uint k0 = kb * 256u + local_c0;
+                            {_body_jit(t200_4)}
+                        }}
+                        float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                        if ((lane & 1u) == 0u) dst[ulong(b0) * ulong(m_rows) + ulong(row)] = s0 * alpha;
+                        float s1 = acc1.x + acc1.y; s1 += metal::simd_shuffle_xor(s1, ushort(1));
+                        if ((lane & 1u) == 0u) dst[ulong(b1) * ulong(m_rows) + ulong(row)] = s1 * alpha;
+                        float s2 = acc2.x + acc2.y; s2 += metal::simd_shuffle_xor(s2, ushort(1));
+                        if ((lane & 1u) == 0u) dst[ulong(b2) * ulong(m_rows) + ulong(row)] = s2 * alpha;
+                        if (rem >= 4u) {{
+                            float s3 = acc3.x + acc3.y; s3 += metal::simd_shuffle_xor(s3, ushort(1));
+                            if ((lane & 1u) == 0u) dst[ulong(b3) * ulong(m_rows) + ulong(row)] = s3 * alpha;
+                        }}
+                        bo += 4u;
+                    }} else if (rem == 2u) {{
+                        uint b0 = t_off + bo;
+                        uint b1 = t_off + bo + 1u;
+                        const device half* x0 = x_all + ulong(sorted_tok[b0]) * ulong(n_cols);
+                        const device half* x1 = x_all + ulong(sorted_tok[b1]) * ulong(n_cols);
+                        float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                        for (uint kb = 0u; kb < kb_total; ++kb) {{
+                            ulong blk = exp_mt_base + ulong(kb);
+                            const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
+                            uint4 c0 = p4[0]; uint4 c1 = p4[32];
+                            uint _p0 = metal::simd_shuffle(c0.x, ushort(prev_lane));
+                            uint _p1 = metal::simd_shuffle(c0.y, ushort(prev_lane));
+                            uint _p2 = metal::simd_shuffle(c0.z, ushort(prev_lane));
+                            uint _p3 = metal::simd_shuffle(c0.w, ushort(prev_lane));
+                            uint _p4 = metal::simd_shuffle(c1.x, ushort(prev_lane));
+                            uint _p5 = metal::simd_shuffle(c1.y, ushort(prev_lane));
+                            uint _p6 = metal::simd_shuffle(c1.z, ushort(prev_lane));
+                            uint _p7 = metal::simd_shuffle(c1.w, ushort(prev_lane));
+                            uint k0 = kb * 256u + local_c0;
+                            {_body_upfront(t200_2)}
+                        }}
+                        float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                        if ((lane & 1u) == 0u) dst[ulong(b0) * ulong(m_rows) + ulong(row)] = s0 * alpha;
+                        float s1 = acc1.x + acc1.y; s1 += metal::simd_shuffle_xor(s1, ushort(1));
+                        if ((lane & 1u) == 0u) dst[ulong(b1) * ulong(m_rows) + ulong(row)] = s1 * alpha;
+                        bo += 2u;
+                    }} else {{
+                        uint b0 = t_off + bo;
+                        const device half* x0 = x_all + ulong(sorted_tok[b0]) * ulong(n_cols);
+                        float2 acc0 = float2(0.0f);
+                        for (uint kb = 0u; kb < kb_total; ++kb) {{
+                            ulong blk = exp_mt_base + ulong(kb);
+                            const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
+                            uint4 c0 = p4[0]; uint4 c1 = p4[32];
+                            uint _p0 = metal::simd_shuffle(c0.x, ushort(prev_lane));
+                            uint _p1 = metal::simd_shuffle(c0.y, ushort(prev_lane));
+                            uint _p2 = metal::simd_shuffle(c0.z, ushort(prev_lane));
+                            uint _p3 = metal::simd_shuffle(c0.w, ushort(prev_lane));
+                            uint _p4 = metal::simd_shuffle(c1.x, ushort(prev_lane));
+                            uint _p5 = metal::simd_shuffle(c1.y, ushort(prev_lane));
+                            uint _p6 = metal::simd_shuffle(c1.z, ushort(prev_lane));
+                            uint _p7 = metal::simd_shuffle(c1.w, ushort(prev_lane));
+                            uint k0 = kb * 256u + local_c0;
+                            {_body_upfront(t200_1)}
+                        }}
+                        float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                        if ((lane & 1u) == 0u) dst[ulong(b0) * ulong(m_rows) + ulong(row)] = s0 * alpha;
+                        bo += 1u;
+                    }}
+                }}
+        """
+    else:
+        multi_branch = f"""
+                for (uint bo = 0u; bo < t_len; bo += 2u) {{
+                    uint b0 = t_off + bo;
+                    uint b1 = (bo + 1u < t_len) ? (t_off + bo + 1u) : b0;
+                    const device half* x0 = x_all + ulong(sorted_tok[b0]) * ulong(n_cols);
+                    const device half* x1 = x_all + ulong(sorted_tok[b1]) * ulong(n_cols);
+                    float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                    for (uint kb = 0u; kb < kb_total; ++kb) {{
+                        ulong blk = exp_mt_base + ulong(kb);
+                        const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
+                        uint4 c0 = p4[0]; uint4 c1 = p4[32];
+                        uint _p0 = metal::simd_shuffle(c0.x, ushort(prev_lane));
+                        uint _p1 = metal::simd_shuffle(c0.y, ushort(prev_lane));
+                        uint _p2 = metal::simd_shuffle(c0.z, ushort(prev_lane));
+                        uint _p3 = metal::simd_shuffle(c0.w, ushort(prev_lane));
+                        uint _p4 = metal::simd_shuffle(c1.x, ushort(prev_lane));
+                        uint _p5 = metal::simd_shuffle(c1.y, ushort(prev_lane));
+                        uint _p6 = metal::simd_shuffle(c1.z, ushort(prev_lane));
+                        uint _p7 = metal::simd_shuffle(c1.w, ushort(prev_lane));
+                        uint k0 = kb * 256u + local_c0;
+                        {_body_upfront(t200_2)}
+                    }}
+                    float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                    if ((lane & 1u) == 0u) dst[ulong(b0) * ulong(m_rows) + ulong(row)] = s0 * alpha;
+                    if (bo + 1u < t_len) {{
+                        float s1 = acc1.x + acc1.y; s1 += metal::simd_shuffle_xor(s1, ushort(1));
+                        if ((lane & 1u) == 0u) dst[ulong(b1) * ulong(m_rows) + ulong(row)] = s1 * alpha;
+                    }}
+                }}
+        """
 
     src = f"""
         uint tid = thread_position_in_threadgroup.x;
@@ -2236,7 +2378,7 @@ def _get_moe_smallb_gu_kernel(num_sg: int = 4, mt_per_sg: int = 1):
             ulong exp_mt_base = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total);
             if (t_len == 1u) {{
                 const device half* x0 = x_all + ulong(sorted_tok[t_off]) * ulong(n_cols);
-                float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                float2 acc0 = float2(0.0f);
                 for (uint kb = 0u; kb < kb_total; ++kb) {{
                     ulong blk = exp_mt_base + ulong(kb);
                     const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
@@ -2250,45 +2392,19 @@ def _get_moe_smallb_gu_kernel(num_sg: int = 4, mt_per_sg: int = 1):
                     uint _p6 = metal::simd_shuffle(c1.z, ushort(prev_lane));
                     uint _p7 = metal::simd_shuffle(c1.w, ushort(prev_lane));
                     uint k0 = kb * 256u + local_c0;
-                    {_body(_t200_b1)}
+                    {_body_upfront(t200_1)}
                 }}
-                float2 as = acc0 + acc1; float s = as.x + as.y;
-                s += metal::simd_shuffle_xor(s, ushort(1));
-                if ((lane & 1u) == 0u) dst[ulong(t_off) * ulong(m_rows) + ulong(row)] = s * alpha;
+                float s0 = acc0.x + acc0.y;
+                s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                if ((lane & 1u) == 0u) dst[ulong(t_off) * ulong(m_rows) + ulong(row)] = s0 * alpha;
             }} else {{
-                for (uint bo = 0u; bo < t_len; bo += 2u) {{
-                    uint b0 = t_off + bo;
-                    uint b1 = (bo + 1u < t_len) ? (t_off + bo + 1u) : b0;
-                    const device half* x0 = x_all + ulong(sorted_tok[b0]) * ulong(n_cols);
-                    const device half* x1 = x_all + ulong(sorted_tok[b1]) * ulong(n_cols);
-                    float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
-                    for (uint kb = 0u; kb < kb_total; ++kb) {{
-                        ulong blk = exp_mt_base + ulong(kb);
-                        const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
-                        uint4 c0 = p4[0]; uint4 c1 = p4[32];
-                        uint _p0 = metal::simd_shuffle(c0.x, ushort(prev_lane));
-                        uint _p1 = metal::simd_shuffle(c0.y, ushort(prev_lane));
-                        uint _p2 = metal::simd_shuffle(c0.z, ushort(prev_lane));
-                        uint _p3 = metal::simd_shuffle(c0.w, ushort(prev_lane));
-                        uint _p4 = metal::simd_shuffle(c1.x, ushort(prev_lane));
-                        uint _p5 = metal::simd_shuffle(c1.y, ushort(prev_lane));
-                        uint _p6 = metal::simd_shuffle(c1.z, ushort(prev_lane));
-                        uint _p7 = metal::simd_shuffle(c1.w, ushort(prev_lane));
-                        uint k0 = kb * 256u + local_c0;
-                        {_body(_t200_b2)}
-                    }}
-                    float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
-                    if ((lane & 1u) == 0u) dst[ulong(b0) * ulong(m_rows) + ulong(row)] = s0 * alpha;
-                    if (bo + 1u < t_len) {{
-                        float s1 = acc1.x + acc1.y; s1 += metal::simd_shuffle_xor(s1, ushort(1));
-                        if ((lane & 1u) == 0u) dst[ulong(b1) * ulong(m_rows) + ulong(row)] = s1 * alpha;
-                    }}
-                }}
+                {multi_branch}
             }}
         }}
     """
+    tag = "4r" if enable_4row else "2r"
     return mx.fast.metal_kernel(
-        name=f"qwen4_moe_smallb_gpu_gu_lean_sg{num_sg}_mt{mt_per_sg}",
+        name=f"qwen4_moe_smallb_gpu_gu_canon_{tag}_sg{num_sg}_mt{mt_per_sg}",
         input_names=[
             "x_all", "n_active_buf", "slot_e", "slot_off", "slot_cnt", "sorted_tok",
             "gate_soa", "gate_luts", "gate_alpha", "gate_cid",
@@ -2301,40 +2417,36 @@ def _get_moe_smallb_gu_kernel(num_sg: int = 4, mt_per_sg: int = 1):
 
 
 @functools.lru_cache(maxsize=None)
-def _get_moe_smallb_dn_kernel(num_sg: int = 2, mt_per_sg: int = 1):
-    """Lean 8KB-TGEM, low-register zero-sync pure-GPU 3-bit Down for 2 <= N_tok <= 8."""
+def _get_moe_smallb_dn_kernel(num_sg: int = 2, mt_per_sg: int = 1, enable_4row: bool = True):
+    """Lean 8KB-TGEM, canonical-reduction zero-sync pure-GPU 3-bit Down for 2 <= N_tok <= 8.
+
+    Uses the exact same per-token `float2` FP32 FMA reduction tree across 1-row, 2-row,
+    and optional 4-row weight-reuse branches so prefix tokens are 100% suffix-invariant.
+    """
     n_threads = num_sg * 32
     tiles_per_tg = num_sg * mt_per_sg
 
-    def _t300_b1(u: str, k: str) -> str:
-        return f"""{{
-            uint _u = ({u});
-            uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
-            float4 _a = float4(*reinterpret_cast<const device half4*>(x0 + {k}));
-            float4 _b = float4(*reinterpret_cast<const device half4*>(x0 + {k} + 4u));
-            acc0 = metal::fma(float2(float(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]), float(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)])), _a.xy, acc0);
-            acc1 = metal::fma(float2(float(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]), float(tg_lut[(_u >> 12) & 0xFFFu])), _a.zw, acc1);
-            acc0 = metal::fma(float2(float(tg_lut[(_u >>  9) & 0xFFFu]), float(tg_lut[(_u >>  6) & 0xFFFu])), _b.xy, acc0);
-            acc1 = metal::fma(float2(float(tg_lut[(_u >>  3) & 0xFFFu]), float(tg_lut[ _u        & 0xFFFu])), _b.zw, acc1);
-        }}"""
-
-    def _t300_b2(u: str, k: str) -> str:
-        return f"""{{
-            uint _u = ({u});
-            uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
-            float2 w01 = float2(float(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]), float(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)]));
-            float2 w23 = float2(float(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]), float(tg_lut[(_u >> 12) & 0xFFFu]));
-            float2 w45 = float2(float(tg_lut[(_u >>  9) & 0xFFFu]), float(tg_lut[(_u >>  6) & 0xFFFu]));
-            float2 w67 = float2(float(tg_lut[(_u >>  3) & 0xFFFu]), float(tg_lut[ _u        & 0xFFFu]));
-            float4 a0 = float4(*reinterpret_cast<const device half4*>(x0 + {k}));
-            float4 b0 = float4(*reinterpret_cast<const device half4*>(x0 + {k} + 4u));
-            acc0 = metal::fma(w01, a0.xy, acc0); acc0 = metal::fma(w23, a0.zw, acc0);
-            acc0 = metal::fma(w45, b0.xy, acc0); acc0 = metal::fma(w67, b0.zw, acc0);
-            float4 a1 = float4(*reinterpret_cast<const device half4*>(x1 + {k}));
-            float4 b1 = float4(*reinterpret_cast<const device half4*>(x1 + {k} + 4u));
-            acc1 = metal::fma(w01, a1.xy, acc1); acc1 = metal::fma(w23, a1.zw, acc1);
-            acc1 = metal::fma(w45, b1.xy, acc1); acc1 = metal::fma(w67, b1.zw, acc1);
-        }}"""
+    def _t300_canon(n_rows: int):
+        def _tile(u: str, k: str) -> str:
+            row_ops = "\n".join(
+                f"""            {{
+                float4 a{r} = float4(*reinterpret_cast<const device half4*>(x{r} + {k}));
+                float4 b{r} = float4(*reinterpret_cast<const device half4*>(x{r} + {k} + 4u));
+                acc{r} = metal::fma(w01, a{r}.xy, acc{r}); acc{r} = metal::fma(w23, a{r}.zw, acc{r});
+                acc{r} = metal::fma(w45, b{r}.xy, acc{r}); acc{r} = metal::fma(w67, b{r}.zw, acc{r});
+            }}"""
+                for r in range(n_rows)
+            )
+            return f"""{{
+                uint _u = ({u});
+                uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+                float2 w01 = float2(float(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]), float(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)]));
+                float2 w23 = float2(float(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]), float(tg_lut[(_u >> 12) & 0xFFFu]));
+                float2 w45 = float2(float(tg_lut[(_u >>  9) & 0xFFFu]), float(tg_lut[(_u >>  6) & 0xFFFu]));
+                float2 w67 = float2(float(tg_lut[(_u >>  3) & 0xFFFu]), float(tg_lut[ _u        & 0xFFFu]));
+{row_ops}
+            }}"""
+        return _tile
 
     def _body(fn) -> str:
         return "\n".join([
@@ -2355,6 +2467,94 @@ def _get_moe_smallb_dn_kernel(num_sg: int = 2, mt_per_sg: int = 1):
             fn("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", "k0 + 224u"),
             fn("c2.w & 0xFFFFFFu",                       "k0 + 240u"),
         ])
+
+    t300_1 = _t300_canon(1)
+    t300_2 = _t300_canon(2)
+    t300_4 = _t300_canon(4)
+
+    if enable_4row:
+        multi_branch = f"""
+                uint bo = 0u;
+                while (bo < t_len) {{
+                    uint rem = t_len - bo;
+                    if (rem >= 3u) {{
+                        const device half* x0 = x_base + ulong(bo) * ulong(n_cols);
+                        const device half* x1 = x0 + ulong(n_cols);
+                        const device half* x2 = x1 + ulong(n_cols);
+                        const device half* x3 = (rem >= 4u) ? (x2 + ulong(n_cols)) : x0;
+                        float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                        float2 acc2 = float2(0.0f); float2 acc3 = float2(0.0f);
+                        for (uint kb = 0u; kb < kb_total; ++kb) {{
+                            ulong blk = exp_mt_base + ulong(kb);
+                            const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
+                            uint4 c0 = p4[0]; uint4 c1 = p4[32]; uint4 c2 = p4[64];
+                            uint k0 = kb * 256u + local_c0;
+                            {_body(t300_4)}
+                        }}
+                        float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                        if ((lane & 1u) == 0u) d_out[ulong(t_off + bo) * ulong(m_rows) + ulong(row)] = s0 * alpha;
+                        float s1 = acc1.x + acc1.y; s1 += metal::simd_shuffle_xor(s1, ushort(1));
+                        if ((lane & 1u) == 0u) d_out[ulong(t_off + bo + 1u) * ulong(m_rows) + ulong(row)] = s1 * alpha;
+                        float s2 = acc2.x + acc2.y; s2 += metal::simd_shuffle_xor(s2, ushort(1));
+                        if ((lane & 1u) == 0u) d_out[ulong(t_off + bo + 2u) * ulong(m_rows) + ulong(row)] = s2 * alpha;
+                        if (rem >= 4u) {{
+                            float s3 = acc3.x + acc3.y; s3 += metal::simd_shuffle_xor(s3, ushort(1));
+                            if ((lane & 1u) == 0u) d_out[ulong(t_off + bo + 3u) * ulong(m_rows) + ulong(row)] = s3 * alpha;
+                        }}
+                        bo += 4u;
+                    }} else if (rem == 2u) {{
+                        const device half* x0 = x_base + ulong(bo) * ulong(n_cols);
+                        const device half* x1 = x0 + ulong(n_cols);
+                        float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                        for (uint kb = 0u; kb < kb_total; ++kb) {{
+                            ulong blk = exp_mt_base + ulong(kb);
+                            const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
+                            uint4 c0 = p4[0]; uint4 c1 = p4[32]; uint4 c2 = p4[64];
+                            uint k0 = kb * 256u + local_c0;
+                            {_body(t300_2)}
+                        }}
+                        float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                        if ((lane & 1u) == 0u) d_out[ulong(t_off + bo) * ulong(m_rows) + ulong(row)] = s0 * alpha;
+                        float s1 = acc1.x + acc1.y; s1 += metal::simd_shuffle_xor(s1, ushort(1));
+                        if ((lane & 1u) == 0u) d_out[ulong(t_off + bo + 1u) * ulong(m_rows) + ulong(row)] = s1 * alpha;
+                        bo += 2u;
+                    }} else {{
+                        const device half* x0 = x_base + ulong(bo) * ulong(n_cols);
+                        float2 acc0 = float2(0.0f);
+                        for (uint kb = 0u; kb < kb_total; ++kb) {{
+                            ulong blk = exp_mt_base + ulong(kb);
+                            const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
+                            uint4 c0 = p4[0]; uint4 c1 = p4[32]; uint4 c2 = p4[64];
+                            uint k0 = kb * 256u + local_c0;
+                            {_body(t300_1)}
+                        }}
+                        float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                        if ((lane & 1u) == 0u) d_out[ulong(t_off + bo) * ulong(m_rows) + ulong(row)] = s0 * alpha;
+                        bo += 1u;
+                    }}
+                }}
+        """
+    else:
+        multi_branch = f"""
+                for (uint bo = 0u; bo < t_len; bo += 2u) {{
+                    const device half* x0 = x_base + ulong(bo) * ulong(n_cols);
+                    const device half* x1 = x_base + ulong((bo + 1u < t_len) ? (bo + 1u) : bo) * ulong(n_cols);
+                    float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                    for (uint kb = 0u; kb < kb_total; ++kb) {{
+                        ulong blk = exp_mt_base + ulong(kb);
+                        const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
+                        uint4 c0 = p4[0]; uint4 c1 = p4[32]; uint4 c2 = p4[64];
+                        uint k0 = kb * 256u + local_c0;
+                        {_body(t300_2)}
+                    }}
+                    float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                    if ((lane & 1u) == 0u) d_out[ulong(t_off + bo) * ulong(m_rows) + ulong(row)] = s0 * alpha;
+                    if (bo + 1u < t_len) {{
+                        float s1 = acc1.x + acc1.y; s1 += metal::simd_shuffle_xor(s1, ushort(1));
+                        if ((lane & 1u) == 0u) d_out[ulong(t_off + bo + 1u) * ulong(m_rows) + ulong(row)] = s1 * alpha;
+                    }}
+                }}
+        """
 
     src = f"""
         uint tid = thread_position_in_threadgroup.x;
@@ -2394,41 +2594,25 @@ def _get_moe_smallb_dn_kernel(num_sg: int = 2, mt_per_sg: int = 1):
             ulong exp_mt_base = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total);
             if (t_len == 1u) {{
                 const device half* x0 = x_base;
-                float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
+                float2 acc0 = float2(0.0f);
                 for (uint kb = 0u; kb < kb_total; ++kb) {{
                     ulong blk = exp_mt_base + ulong(kb);
                     const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
                     uint4 c0 = p4[0]; uint4 c1 = p4[32]; uint4 c2 = p4[64];
                     uint k0 = kb * 256u + local_c0;
-                    {_body(_t300_b1)}
+                    {_body(t300_1)}
                 }}
-                float2 as = acc0 + acc1; float s = as.x + as.y;
-                s += metal::simd_shuffle_xor(s, ushort(1));
-                if ((lane & 1u) == 0u) d_out[ulong(t_off) * ulong(m_rows) + ulong(row)] = s * alpha;
+                float s0 = acc0.x + acc0.y;
+                s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                if ((lane & 1u) == 0u) d_out[ulong(t_off) * ulong(m_rows) + ulong(row)] = s0 * alpha;
             }} else {{
-                for (uint bo = 0u; bo < t_len; bo += 2u) {{
-                    const device half* x0 = x_base + ulong(bo) * ulong(n_cols);
-                    const device half* x1 = x_base + ulong((bo + 1u < t_len) ? (bo + 1u) : bo) * ulong(n_cols);
-                    float2 acc0 = float2(0.0f); float2 acc1 = float2(0.0f);
-                    for (uint kb = 0u; kb < kb_total; ++kb) {{
-                        ulong blk = exp_mt_base + ulong(kb);
-                        const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
-                        uint4 c0 = p4[0]; uint4 c1 = p4[32]; uint4 c2 = p4[64];
-                        uint k0 = kb * 256u + local_c0;
-                        {_body(_t300_b2)}
-                    }}
-                    float s0 = acc0.x + acc0.y; s0 += metal::simd_shuffle_xor(s0, ushort(1));
-                    if ((lane & 1u) == 0u) d_out[ulong(t_off + bo) * ulong(m_rows) + ulong(row)] = s0 * alpha;
-                    if (bo + 1u < t_len) {{
-                        float s1 = acc1.x + acc1.y; s1 += metal::simd_shuffle_xor(s1, ushort(1));
-                        if ((lane & 1u) == 0u) d_out[ulong(t_off + bo + 1u) * ulong(m_rows) + ulong(row)] = s1 * alpha;
-                    }}
-                }}
+                {multi_branch}
             }}
         }}
     """
+    tag = "4r" if enable_4row else "2r"
     return mx.fast.metal_kernel(
-        name=f"qwen4_moe_smallb_gpu_dn_lean_sg{num_sg}_mt{mt_per_sg}",
+        name=f"qwen4_moe_smallb_gpu_dn_canon_{tag}_sg{num_sg}_mt{mt_per_sg}",
         input_names=[
             "mid_sorted", "n_active_buf", "slot_e", "slot_off", "slot_cnt",
             "down_soa", "down_luts", "down_alpha", "down_cid",
@@ -2507,10 +2691,12 @@ def cquant_moe_small_b_gpu_soa(
         output_dtypes=[mx.uint32, mx.uint16, mx.uint16, mx.uint16, mx.uint8, mx.uint8],
     )
 
-    # 2. Lean 8KB-TGEM Gate + Up (`B=1` fast path + `B=2` paired loop)
+    use_4row = qwen4_verify_moe_4row_enabled()
+
+    # 2. Lean 8KB-TGEM Gate + Up (canonical reduction + optional 4-row weight reuse)
     gu_sg, gu_mt = 4, 1
     gx_gu = (mt_gu + gu_sg * gu_mt - 1) // (gu_sg * gu_mt)
-    k_gu = _get_moe_smallb_gu_kernel(gu_sg, gu_mt)
+    k_gu = _get_moe_smallb_gu_kernel(gu_sg, gu_mt, enable_4row=use_4row)
     g_rot, u_rot = k_gu(
         inputs=[
             x_rot_h, n_active_buf, slot_e, slot_off, slot_cnt, sorted_tok,
@@ -2526,10 +2712,10 @@ def cquant_moe_small_b_gpu_soa(
     # 3. Fused RHT-512 + SwiGLU + RHT-512 over exact `p_rows` (<= 64 rows, zero padding!)
     mid_rot = fused_moe_rht512_swiglu_rht512(g_rot, u_rot, signs_i_left, signs_i_right, out_dtype=mx.float16)
 
-    # 4. Lean 8KB-TGEM 3-bit Down (`B=1` fast path + `B=2` paired loop)
+    # 4. Lean 8KB-TGEM 3-bit Down (canonical reduction + optional 4-row weight reuse)
     dn_sg, dn_mt = 2, 1
     gx_dn = (mt_dn + dn_sg * dn_mt - 1) // (dn_sg * dn_mt)
-    k_dn = _get_moe_smallb_dn_kernel(dn_sg, dn_mt)
+    k_dn = _get_moe_smallb_dn_kernel(dn_sg, dn_mt, enable_4row=use_4row)
     d_out = k_dn(
         inputs=[
             mid_rot, n_active_buf, slot_e, slot_off, slot_cnt,
@@ -2550,3 +2736,388 @@ def cquant_moe_small_b_gpu_soa(
         output_shapes=[(n_tok, m_dn)],
         output_dtypes=[mx.float32],
     )[0]
+
+
+# ==============================================================================
+# 8. Fused Small-Batch (2 <= N_tok <= 8) HyperConnection Kernels (for DFlash2 Verify)
+# ==============================================================================
+
+_HC_SMALL_B_EPS_CACHE: Dict[float, mx.array] = {}
+
+
+def _get_hc_small_b_eps(eps: float) -> mx.array:
+    arr = _HC_SMALL_B_EPS_CACHE.get(eps)
+    if arr is None:
+        arr = mx.array([eps], dtype=mx.float32)
+        _HC_SMALL_B_EPS_CACHE[eps] = arr
+    return arr
+
+
+@functools.lru_cache(maxsize=None)
+def _get_fused_hc_prologue_8192_small_b_kernel(with_inject: bool, out_fp16: bool):
+    """Multi-row (`grid.y = N_tok`, 512 threads/TG, 32 KB TG SRAM) fused HC prologue for 2 <= N_tok <= 8:
+      1. 4-group (group_size=2048) zero-centered FP32 RMSNorm -> `normed_out[row, 8192]` BF16
+      2. Optional: `inj_w[row, s] = 2 * sigmoid((normed_out[row] @ block_inject_w[s]) / 4)` -> BF16
+      3. `fwd_Basis_8192(normed_out[row])` -> `normed_rot[row, 8192]` FP16 (or FP32)
+    Preserves exact BF16 rounding points matching the `B=1` fused HC prologue.
+    """
+    scale_8192 = 1.0 / math.sqrt(8192.0)
+    if with_inject:
+        inject_body = """
+        device bfloat16_t* iw_row = inj_w + ulong(row) * 4ul;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint j = 0u; j < 4u; ++j) {
+            float d_acc = 0.0f;
+            const device bfloat16_t* wj = block_inject_w + ulong(j) * 8192ul + ulong(block_off);
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint i = 0u; i < 16u; ++i) {
+                uint c = i * 32u + lane;
+                d_acc = metal::fma(norm_v[i], float(wj[c]), d_acc);
+            }
+            float s_dot = metal::simd_sum(d_acc);
+            if (lane == 0u) smem[0][j * 16u + sg] = s_dot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 4u) {
+            float tot = 0.0f;
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint s = 0u; s < 16u; ++s) tot += smem[0][tid * 16u + s];
+            float val = 2.0f / (1.0f + metal::exp(-(tot * 0.25f)));
+            iw_row[tid] = bfloat16_t(val);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+    else:
+        inject_body = ""
+
+    if out_fp16:
+        store_rot = f"nr_out[b * 512u + tid] = half(metal::clamp(u[b] * {scale_8192:.9g}f, -65280.0f, 65280.0f));"
+    else:
+        store_rot = f"nr_out[b * 512u + tid] = u[b] * {scale_8192:.9g}f;"
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x; // 0..511
+        uint row = threadgroup_position_in_grid.y;   // 0..N_tok-1
+        uint sg = tid >> 5;                          // 0..15 (4 SGs per 2048-stream)
+        uint lane = tid & 31u;
+        uint stream = sg >> 2;                       // 0..3
+        uint sub_sg = sg & 3u;                       // 0..3 within stream
+        uint block_off = sg * 512u;
+
+        ulong base_8192 = ulong(row) * 8192ul;
+        const device bfloat16_t* h_in = hyper_in + base_8192;
+        device bfloat16_t* n_out = normed_out + base_8192;
+        auto nr_out = normed_rot + base_8192;
+
+        threadgroup float smem[16][512]; // 32 KB (reused for reductions before FWHT)
+
+        float raw_v[16];
+        float sq_sum = 0.0f;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 16u; ++i) {{
+            uint c = i * 32u + lane;
+            float xv = float(h_in[block_off + c]);
+            raw_v[i] = xv;
+            sq_sum = metal::fma(xv, xv, sq_sum);
+        }}
+        float s_sq = metal::simd_sum(sq_sum);
+        if (lane == 0u) smem[0][stream * 4u + sub_sg] = s_sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float stream_sq = smem[0][stream * 4u + 0u] + smem[0][stream * 4u + 1u] + smem[0][stream * 4u + 2u] + smem[0][stream * 4u + 3u];
+        float rrms = metal::rsqrt(stream_sq * (1.0f / 2048.0f) + eps[0]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float norm_v[16];
+        float v[16];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 16u; ++i) {{
+            uint c = i * 32u + lane;
+            uint col = block_off + c;
+            float nv = float(bfloat16_t(raw_v[i] * rrms * hc_norm_w1[col]));
+            norm_v[i] = nv;
+            n_out[col] = bfloat16_t(nv);
+            v[i] = nv * signs_8192[col];
+        }}
+        {inject_body}
+
+        fwht_512_unscaled(v, lane);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 16u; ++i) {{
+            uint c = i * 32u + lane;
+            smem[sg][c] = v[i];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float u[16];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint b = 0u; b < 16u; ++b) u[b] = smem[b][tid];
+        fwht_16_in_reg(u);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint b = 0u; b < 16u; ++b) {{
+            {store_rot}
+        }}
+    """
+    in_names = ["hyper_in", "hc_norm_w1", "signs_8192", "eps"]
+    out_names = ["normed_out", "normed_rot"]
+    if with_inject:
+        in_names.append("block_inject_w")
+        out_names.append("inj_w")
+    return mx.fast.metal_kernel(
+        name=f"qwen4_fused_hc_prologue_8192_smallb_{'inj' if with_inject else 'noinj'}_{'f16' if out_fp16 else 'f32'}",
+        input_names=in_names,
+        output_names=out_names,
+        source=source,
+        header=_FWHT_POW2_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_hc_prologue_8192_small_b(
+    hyper_in: mx.array,
+    hc_norm_w1: mx.array,
+    signs_8192: mx.array,
+    eps: float,
+    block_inject_w: Optional[mx.array] = None,
+    *,
+    rot_dtype: mx.Dtype = mx.float16,
+) -> Tuple[mx.array, mx.array, Optional[mx.array]]:
+    """Multi-row fused HC norm + optional inject weights + `fwd_Basis_8192` for `2 <= N_tok <= 8`."""
+    orig_shape = hyper_in.shape
+    n_tok = hyper_in.size // 8192
+    assert 1 <= n_tok <= 8 and int(orig_shape[-1]) == 8192
+    out_fp16 = rot_dtype == mx.float16
+    eps_arr = _get_hc_small_b_eps(eps)
+    x2 = hyper_in.reshape(n_tok, 8192)
+    if x2.dtype != mx.bfloat16:
+        x2 = x2.astype(mx.bfloat16)
+    rot_dt = mx.float16 if out_fp16 else mx.float32
+    if block_inject_w is not None:
+        bw = block_inject_w if block_inject_w.dtype == mx.bfloat16 else block_inject_w.astype(mx.bfloat16)
+        k = _get_fused_hc_prologue_8192_small_b_kernel(True, out_fp16)
+        normed_out, normed_rot, inj_w = k(
+            inputs=[x2, hc_norm_w1, signs_8192, eps_arr, bw],
+            grid=(512, n_tok, 1),
+            threadgroup=(512, 1, 1),
+            output_shapes=[(n_tok, 8192), (n_tok, 8192), (n_tok, 4)],
+            output_dtypes=[mx.bfloat16, rot_dt, mx.bfloat16],
+        )
+        return normed_out, normed_rot, inj_w.reshape(*orig_shape[:-1], 4)
+    k = _get_fused_hc_prologue_8192_small_b_kernel(False, out_fp16)
+    normed_out, normed_rot = k(
+        inputs=[x2, hc_norm_w1, signs_8192, eps_arr],
+        grid=(512, n_tok, 1),
+        threadgroup=(512, 1, 1),
+        output_shapes=[(n_tok, 8192), (n_tok, 8192)],
+        output_dtypes=[mx.bfloat16, rot_dt],
+    )
+    return normed_out, normed_rot, None
+
+
+@functools.lru_cache(maxsize=None)
+def _get_fused_hc_mid_rht256_silu_rht256_small_b_kernel(out_fp16: bool):
+    """Multi-row (`grid.y = N_tok`, 1-SG/row, 0 B TG SRAM) `inv_Basis_256 -> silu(x/4) -> fwd_Basis_256`."""
+    store_expr = (
+        "out[base_256 + col] = half(metal::clamp(v[i] * 0.0625f, -65280.0f, 65280.0f));"
+        if out_fp16
+        else "out[base_256 + col] = v[i] * 0.0625f;"
+    )
+    source = f"""
+        uint lane = thread_position_in_threadgroup.x; // 0..31 (8 floats/lane)
+        uint row = threadgroup_position_in_grid.y;    // 0..N_tok-1
+        ulong base_256 = ulong(row) * 256ul;
+        float v[8];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint col = i * 32u + lane;
+            v[i] = float(down_rot[base_256 + col]);
+        }}
+        fwht_256_unscaled(v, lane);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint col = i * 32u + lane;
+            float x = (v[i] * 0.0625f * signs_left[col]) * 0.25f;
+            float act = float(bfloat16_t(x / (1.0f + metal::exp(-x))));
+            v[i] = act * signs_right[col];
+        }}
+        fwht_256_unscaled(v, lane);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint col = i * 32u + lane;
+            {store_expr}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_fused_hc_mid_256_smallb_{'f16' if out_fp16 else 'f32'}",
+        input_names=["down_rot", "signs_left", "signs_right"],
+        output_names=["out"],
+        source=source,
+        header=_FWHT_POW2_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_hc_mid_rht256_silu_rht256_small_b(
+    down_rot: mx.array,
+    signs_left: mx.array,
+    signs_right: mx.array,
+    *,
+    out_dtype: mx.Dtype = mx.float16,
+) -> mx.array:
+    """Multi-row fused `inv_Basis_256 -> silu(x / 4) -> BF16 -> fwd_Basis_256` for `2 <= N_tok <= 8`."""
+    n_tok = down_rot.size // 256
+    assert 1 <= n_tok <= 8
+    out_fp16 = out_dtype == mx.float16
+    k = _get_fused_hc_mid_rht256_silu_rht256_small_b_kernel(out_fp16)
+    d2 = down_rot.reshape(n_tok, 256)
+    d_in = d2 if d2.dtype == mx.float32 else d2.astype(mx.float32)
+    return k(
+        inputs=[d_in, signs_left, signs_right],
+        grid=(32, n_tok, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(n_tok, 256)],
+        output_dtypes=[mx.float16 if out_fp16 else mx.float32],
+    )[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _get_fused_hc_epilogue_rht8192_mix_small_b_kernel():
+    """Multi-row (`grid.y = N_tok`, 512 threads/TG, 32 KB TG SRAM): `inv_Basis_8192 -> sigmoid * normed -> 4-stream mean`."""
+    scale_8192 = 1.0 / math.sqrt(8192.0)
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x; // 0..511
+        uint row = threadgroup_position_in_grid.y;   // 0..N_tok-1
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint block_off = sg * 512u;
+
+        ulong base_8192 = ulong(row) * 8192ul;
+        ulong base_2048 = ulong(row) * 2048ul;
+        const device float* u_row = up_rot + base_8192;
+        const device bfloat16_t* n_row = normed + base_8192;
+        device bfloat16_t* m_row = mixed_out + base_2048;
+
+        threadgroup float smem[16][512];
+
+        float v[16];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 16u; ++i) {{
+            uint c = i * 32u + lane;
+            v[i] = float(u_row[block_off + c]);
+        }}
+        fwht_512_unscaled(v, lane);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 16u; ++i) {{
+            uint c = i * 32u + lane;
+            smem[sg][c] = v[i];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float u[16];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint b = 0u; b < 16u; ++b) u[b] = smem[b][tid];
+        fwht_16_in_reg(u);
+
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint sub = 0u; sub < 4u; ++sub) {{
+            float acc = 0.0f;
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint s = 0u; s < 4u; ++s) {{
+                uint b = s * 4u + sub;
+                uint col = b * 512u + tid;
+                float up_val = u[b] * {scale_8192:.9g}f * signs_left_8192[col];
+                float sig_w = float(bfloat16_t(1.0f / (1.0f + metal::exp(-up_val))));
+                acc += float(bfloat16_t(sig_w * float(n_row[col])));
+            }}
+            m_row[sub * 512u + tid] = bfloat16_t(acc * 0.25f);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_fused_hc_epilogue_8192_mix_smallb",
+        input_names=["up_rot", "normed", "signs_left_8192"],
+        output_names=["mixed_out"],
+        source=source,
+        header=_FWHT_POW2_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_hc_epilogue_rht8192_mix_small_b(
+    up_rot: mx.array,
+    normed: mx.array,
+    signs_left_8192: mx.array,
+    out_batch_shape: Tuple[int, ...],
+) -> mx.array:
+    """Multi-row fused `inv_Basis_8192 -> sigmoid(up) * normed -> 4-stream mean` returning `(*out_batch_shape, 2048)` BF16."""
+    n_tok = up_rot.size // 8192
+    assert 1 <= n_tok <= 8
+    k = _get_fused_hc_epilogue_rht8192_mix_small_b_kernel()
+    u2 = up_rot.reshape(n_tok, 8192)
+    u_in = u2 if u2.dtype == mx.float32 else u2.astype(mx.float32)
+    n2 = normed.reshape(n_tok, 8192)
+    n_in = n2 if n2.dtype == mx.bfloat16 else n2.astype(mx.bfloat16)
+    out = k(
+        inputs=[u_in, n_in, signs_left_8192],
+        grid=(512, n_tok, 1),
+        threadgroup=(512, 1, 1),
+        output_shapes=[(n_tok, 2048)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out.reshape(*out_batch_shape, 2048)
+
+
+@functools.lru_cache(maxsize=None)
+def _get_fused_hc_residual_inject_8192_small_b_kernel():
+    """Multi-row (`grid.y = N_tok`) 4-stream BF16 residual update `hyper_in + sub_out * inj_w`."""
+    source = r"""
+        uint idx = thread_position_in_grid.x; // 0..2047
+        uint row = thread_position_in_grid.y; // 0..N_tok-1
+        ulong h_base = ulong(row) * 8192ul;
+        ulong s_base = ulong(row) * 2048ul;
+        ulong w_base = ulong(row) * 4ul;
+        float sub = float(sub_out[s_base + idx]);
+        float w0 = float(inj_w[w_base + 0u]);
+        float w1 = float(inj_w[w_base + 1u]);
+        float w2 = float(inj_w[w_base + 2u]);
+        float w3 = float(inj_w[w_base + 3u]);
+        hyper_out[h_base + 0u * 2048u + idx] = bfloat16_t(float(hyper_in[h_base + 0u * 2048u + idx]) + float(bfloat16_t(sub * w0)));
+        hyper_out[h_base + 1u * 2048u + idx] = bfloat16_t(float(hyper_in[h_base + 1u * 2048u + idx]) + float(bfloat16_t(sub * w1)));
+        hyper_out[h_base + 2u * 2048u + idx] = bfloat16_t(float(hyper_in[h_base + 2u * 2048u + idx]) + float(bfloat16_t(sub * w2)));
+        hyper_out[h_base + 3u * 2048u + idx] = bfloat16_t(float(hyper_in[h_base + 3u * 2048u + idx]) + float(bfloat16_t(sub * w3)));
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_fused_hc_residual_8192_smallb",
+        input_names=["hyper_in", "sub_out", "inj_w"],
+        output_names=["hyper_out"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_hc_residual_inject_8192_small_b(
+    hyper_in: mx.array,
+    sub_out: mx.array,
+    inj_w: mx.array,
+) -> mx.array:
+    """Multi-row fused 4-stream residual injection `(*batch, 8192)` BF16 for `2 <= N_tok <= 8`."""
+    orig_shape = hyper_in.shape
+    n_tok = hyper_in.size // 8192
+    assert 1 <= n_tok <= 8
+    k = _get_fused_hc_residual_inject_8192_small_b_kernel()
+    h_in = hyper_in.reshape(n_tok, 8192)
+    s_in = sub_out.reshape(n_tok, 2048)
+    w_in = inj_w.reshape(n_tok, 4)
+    if h_in.dtype != mx.bfloat16:
+        h_in = h_in.astype(mx.bfloat16)
+    if s_in.dtype != mx.bfloat16:
+        s_in = s_in.astype(mx.bfloat16)
+    if w_in.dtype != mx.bfloat16:
+        w_in = w_in.astype(mx.bfloat16)
+    out = k(
+        inputs=[h_in, s_in, w_in],
+        grid=(2048, n_tok, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(n_tok, 8192)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out.reshape(orig_shape)

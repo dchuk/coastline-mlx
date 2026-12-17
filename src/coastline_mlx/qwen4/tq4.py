@@ -21,12 +21,44 @@ from typing import Any, Dict, Optional, Tuple
 import mlx.core as mx
 from mlx_lm.models.base import create_causal_mask
 
+from coastline_mlx._device import resolve_g13_bool_flag
+
 __all__ = [
     "TQ4KVCache",
+    "qwen4_qsa_force_fused_enabled",
+    "_sdpa_prefill_maybe_fused",
     "tq4_pack",
     "tq4_unpack",
     "tq4_qsa_attention",
 ]
+
+
+def qwen4_qsa_force_fused_enabled() -> bool:
+    """Return True when `COASTLINE_QWEN4_QSA_FORCE_FUSED=1` (opt-in; default False until A/B benchmarked)."""
+    return resolve_g13_bool_flag("COASTLINE_QWEN4_QSA_FORCE_FUSED", default_on_g13=False)
+
+
+def _sdpa_prefill_maybe_fused(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    *,
+    scale: float,
+    mask: Optional[Any] = None,
+) -> mx.array:
+    """Run MLX SDPA, passing `force_fused=True` on prefill (`L_q > 8`) when `COASTLINE_QWEN4_QSA_FORCE_FUSED=1`.
+
+    Avoids MLX's `[1, 16, 1024, N]` dense score materialization for `head_dim=256` when supported,
+    with safe fallback to standard SDPA if the installed MLX rejects `force_fused` or the mask shape.
+    """
+    if int(q.shape[2]) > 8 and qwen4_qsa_force_fused_enabled():
+        try:
+            return mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=scale, mask=mask, force_fused=True
+            )
+        except (TypeError, ValueError, RuntimeError):
+            pass
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
 
 
 # ==============================================================================
@@ -696,10 +728,18 @@ class TQ4KVCache:
 
     @property
     def state(self) -> Tuple[mx.array, ...]:
-        if self.k_codes is None:
+        if self.k_codes is None or self.offset == 0:
             return ()
         assert self.k_scales is not None and self.v_codes is not None and self.v_scales is not None
-        return (self.k_codes, self.k_scales, self.v_codes, self.v_scales)
+        end = self.offset
+        if end == int(self.k_codes.shape[2]):
+            return (self.k_codes, self.k_scales, self.v_codes, self.v_scales)
+        return (
+            self.k_codes[:, :, :end, :],
+            self.k_scales[:, :, :end, :],
+            self.v_codes[:, :, :end, :],
+            self.v_scales[:, :, :end, :],
+        )
 
     @state.setter
     def state(self, v: Any) -> None:
@@ -720,11 +760,15 @@ class TQ4KVCache:
             return
         if len(v) == 5:
             k_codes, k_scales, v_codes, v_scales, offset = v
+            off_i = int(offset)
+            if off_i < 0 or (k_codes is not None and off_i > int(k_codes.shape[2])):
+                cap = 0 if k_codes is None else int(k_codes.shape[2])
+                raise ValueError(f"TQ4KVCache.state offset {off_i} out of range [0, {cap}]")
             self.k_codes = k_codes
             self.k_scales = k_scales
             self.v_codes = v_codes
             self.v_scales = v_scales
-            self.offset = int(offset)
+            self.offset = off_i
             return
         raise ValueError(f"TQ4KVCache.state expects empty, 4-tuple, or 5-tuple, got len={len(v)}")
 
@@ -887,7 +931,7 @@ class TQ4KVCache:
 
         # Fast-path 1: Cold prefill directly over unquantized raw_kv (zero unpack overhead)
         if raw_kv is not None and eff_past_len == 0 and l_q > 8:
-            return mx.fast.scaled_dot_product_attention(
+            return _sdpa_prefill_maybe_fused(
                 queries, raw_kv[0], raw_kv[1], scale=scale, mask=mask
             )
 
@@ -925,7 +969,7 @@ class TQ4KVCache:
 
         # Fallback: unpack active KV and run MLX SDPA
         keys, values = self.fetch_unpacked(out_dtype=queries.dtype)
-        return mx.fast.scaled_dot_product_attention(
+        return _sdpa_prefill_maybe_fused(
             queries, keys, values, scale=scale, mask=mask
         )
 

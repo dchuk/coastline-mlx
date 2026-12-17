@@ -42,6 +42,8 @@ from coastline_mlx.inkling2.aosoa import (
     repack_dense_300_u4,
     repack_moe_arena_aosoa32,
     resolve_inkling_opt_flag,
+    var_moe_unpack_gate_up_panel_f16,
+    var_moe_unpack_panel_f16,
 )
 from coastline_mlx.inkling2.basis import (
     EMBED_BASIS_SEED,
@@ -72,7 +74,9 @@ from coastline_mlx.inkling2.fused import (
     fused_sigmoid_topk8_router,
     fused_top8_inv2304,
     fused_top8_inv2304_sconv_res,
+    fused_topk_inv2304,
     gqa_online_decode_rel,
+    gqa_online_verify_ring_virtual_rel,
     resolve_inkling_sparse_global_prefill_budget,
     sparse_global_prefill_gqa_rel_sink,
     static_short_conv,
@@ -158,20 +162,62 @@ def _resolve_bool_env(env_name: str, *, default: bool = True) -> bool:
 
 
 def resolve_inkling_loop_cache_mode() -> str:
-    """Resolve `COASTLINE_INKLING_LOOP_CACHE` (`'core'` default on headroom Macs, `'0'`/`'off'`, or `'all'`)."""
+    """Resolve `COASTLINE_INKLING_LOOP_CACHE` (`'off'` default to protect the 7.2 GB RAM cap; opt-in `'core'`/`'all'`)."""
     raw = os.environ.get("COASTLINE_INKLING_LOOP_CACHE")
     if raw is None:
-        return "core"
-    norm = raw.strip().lower()
-    if norm in ("", "auto", "1", "true", "yes", "on", "core"):
-        return "core"
-    if norm in ("0", "false", "no", "off"):
         return "off"
+    norm = raw.strip().lower()
+    if norm in ("", "auto", "0", "false", "no", "off"):
+        return "off"
+    if norm in ("1", "true", "yes", "on", "core"):
+        return "core"
     if norm == "all":
         return "all"
     raise ValueError(
         f"Invalid COASTLINE_INKLING_LOOP_CACHE={raw!r}; expected auto, 0/off, 1/core, or all."
     )
+
+
+def resolve_inkling_moe_panels() -> Tuple[int, int, bool]:
+    """Resolve `COASTLINE_INKLING_MOE_PANELS` -> `(gu_panel_rows, down_panel_rows, combined_gu)`.
+
+    Defaults to `(192, 768, True)`: combined Gate+Up `[128, 384, 2304]` FP16 (226.5 MB) and
+    Down `[128, 768, 1152]` FP16 (226.5 MB — exact same buffer byte size for Metal buffer reuse!).
+    Set to `'0'`/`'off'` to disable paneling for A/B benchmarking, `'384'` for 384+384 combined
+    Gate+Up (453 MB) + 768 Down, or `'sep192'`/`'sep384'` for separate Gate/Up panels.
+    """
+    raw = os.environ.get("COASTLINE_INKLING_MOE_PANELS")
+    if raw is None:
+        return (192, 768, True)
+    norm = raw.strip().lower()
+    if norm in ("", "auto", "1", "true", "yes", "on"):
+        return (192, 768, True)
+    if norm in ("0", "false", "no", "off"):
+        return (0, 0, False)
+    combined = True
+    num_str = norm
+    if norm.startswith("sep"):
+        combined = False
+        num_str = norm[3:]
+    elif norm.startswith("comb"):
+        combined = True
+        num_str = norm[4:]
+    try:
+        rows = int(num_str)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid COASTLINE_INKLING_MOE_PANELS={raw!r}; "
+            "expected auto, 0/off, 1/on, 192, 384, sep192, sep384, or multiple of 64 in 64..1152."
+        ) from exc
+    if rows < 64 or rows > 1152 or (rows % 64) != 0:
+        raise ValueError(
+            f"Invalid COASTLINE_INKLING_MOE_PANELS={raw!r}; panel rows must be a multiple of 64 in 64..1152."
+        )
+    if combined:
+        down_rows = min(2304, rows * 4) if rows <= 192 else min(2304, rows * 2)
+    else:
+        down_rows = min(2304, rows * 2)
+    return (rows, down_rows, combined)
 
 
 def resolve_prefill_moe_topk() -> int:
@@ -416,6 +462,16 @@ class CoastlineInkling2Config:
 # ---------------------------------------------------------------------------
 
 
+def _functional_slice_set(buf: mx.array, start: int, end: int, val: mx.array) -> mx.array:
+    """Return a NEW `mx.array` descriptor with `buf[start:end] = val` without mutating `buf`.
+
+    Prevents MLX indexed-assignment descriptor aliasing against saved cache snapshots.
+    """
+    out = mx.array(buf)
+    out[start:end] = val
+    return out
+
+
 class VisitKVCache:
     """Per-visit KV cache: fixed `[1024, 8, 128]` FP16 ring (local) or dynamic `[cap, 8, 128]` FP16 (global)."""
 
@@ -428,6 +484,9 @@ class VisitKVCache:
         self.head_dim = int(head_dim)
         self.offset: int = 0  # total tokens written so far
         self.ring_ptr: int = 0
+        self._verify_active: bool = False
+        self._pending_k: Optional[mx.array] = None
+        self._pending_v: Optional[mx.array] = None
         if self.is_ring:
             self.k = mx.zeros((self.window, self.n_kv, self.head_dim), dtype=mx.float16)
             self.v = mx.zeros((self.window, self.n_kv, self.head_dim), dtype=mx.float16)
@@ -435,32 +494,55 @@ class VisitKVCache:
             self.k = mx.zeros((self.STEP, self.n_kv, self.head_dim), dtype=mx.float16)
             self.v = mx.zeros((self.STEP, self.n_kv, self.head_dim), dtype=mx.float16)
 
+    def stash_verify(self, k_new: mx.array, v_new: mx.array) -> None:
+        """Stash provisional `[B, 8, 128]` K/V during virtual-append verify without mutating `self.k`/`self.v`."""
+        self._pending_k = k_new if k_new.dtype == mx.float16 else k_new.astype(mx.float16)
+        self._pending_v = v_new if v_new.dtype == mx.float16 else v_new.astype(mx.float16)
+
+    def commit_verify_pending(self, n_keep: int) -> None:
+        """Commit only the accepted `[:n_keep]` stashed K/V rows to the ring and clear pending verify state."""
+        pk, pv = self._pending_k, self._pending_v
+        self._pending_k = None
+        self._pending_v = None
+        self._verify_active = False
+        if pk is not None and pv is not None and n_keep > 0:
+            self.append(pk[:n_keep], pv[:n_keep])
+
     def append(self, k_new: mx.array, v_new: mx.array) -> Tuple[int, int, int, int]:
-        """Append `[T, 8, 128]` K/V and return `(n_valid, oldest, q_start_abs, k_start_abs)`."""
+        """Append `[T, 8, 128]` K/V functionally (alias-safe) and return `(n_valid, oldest, q_start_abs, k_start_abs)`."""
+        self._verify_active = False
+        self._pending_k = None
+        self._pending_v = None
         t = int(k_new.shape[0])
+        q_start_abs = self.offset
+        if t == 0:
+            if self.is_ring:
+                n_valid = min(self.offset, self.window)
+                oldest = self.ring_ptr if self.offset >= self.window else 0
+                return n_valid, oldest, q_start_abs, self.offset - n_valid
+            return self.offset, 0, q_start_abs, 0
         k16 = k_new if k_new.dtype == mx.float16 else k_new.astype(mx.float16)
         v16 = v_new if v_new.dtype == mx.float16 else v_new.astype(mx.float16)
-        q_start_abs = self.offset
 
         if self.is_ring:
             w = self.window
             if t >= w:
-                self.k = k16[t - w :]
-                self.v = v16[t - w :]
+                self.k = mx.array(k16[t - w :])
+                self.v = mx.array(v16[t - w :])
                 self.ring_ptr = 0
                 self.offset += t
             else:
                 p = self.ring_ptr
                 end = p + t
                 if end <= w:
-                    self.k[p:end] = k16
-                    self.v[p:end] = v16
+                    self.k = _functional_slice_set(self.k, p, end, k16)
+                    self.v = _functional_slice_set(self.v, p, end, v16)
                 else:
                     first = w - p
-                    self.k[p:w] = k16[:first]
-                    self.v[p:w] = v16[:first]
-                    self.k[: t - first] = k16[first:]
-                    self.v[: t - first] = v16[first:]
+                    k_upd = _functional_slice_set(self.k, p, w, k16[:first])
+                    self.k = _functional_slice_set(k_upd, 0, t - first, k16[first:])
+                    v_upd = _functional_slice_set(self.v, p, w, v16[:first])
+                    self.v = _functional_slice_set(v_upd, 0, t - first, v16[first:])
                 self.ring_ptr = end & (w - 1)
                 self.offset += t
             n_valid = min(self.offset, w)
@@ -474,14 +556,17 @@ class VisitKVCache:
         if need > cap:
             new_cap = ((need + self.STEP - 1) // self.STEP) * self.STEP
             if self.offset == 0:
-                self.k = mx.zeros((new_cap, self.n_kv, self.head_dim), dtype=mx.float16)
-                self.v = mx.zeros((new_cap, self.n_kv, self.head_dim), dtype=mx.float16)
+                k_base = mx.zeros((new_cap, self.n_kv, self.head_dim), dtype=mx.float16)
+                v_base = mx.zeros((new_cap, self.n_kv, self.head_dim), dtype=mx.float16)
             else:
                 pad = new_cap - cap
-                self.k = mx.concatenate([self.k, mx.zeros((pad, self.n_kv, self.head_dim), dtype=mx.float16)], axis=0)
-                self.v = mx.concatenate([self.v, mx.zeros((pad, self.n_kv, self.head_dim), dtype=mx.float16)], axis=0)
-        self.k[self.offset : need] = k16
-        self.v[self.offset : need] = v16
+                k_base = mx.concatenate([self.k, mx.zeros((pad, self.n_kv, self.head_dim), dtype=mx.float16)], axis=0)
+                v_base = mx.concatenate([self.v, mx.zeros((pad, self.n_kv, self.head_dim), dtype=mx.float16)], axis=0)
+        else:
+            k_base = self.k
+            v_base = self.v
+        self.k = _functional_slice_set(k_base, self.offset, need, k16)
+        self.v = _functional_slice_set(v_base, self.offset, need, v16)
         self.offset = need
         return self.offset, 0, q_start_abs, 0
 
@@ -570,23 +655,34 @@ class CoastlineInkling2Cache:
                 f"Speculative verify batch_size must be in 1..7 (got {batch_size}); "
                 "T > 7 enters the prefill path without convolution rollback history."
             )
+        use_virtual_ring = resolve_inkling_opt_flag("COASTLINE_INKLING_VIRTUAL_RING_ATTN", default_on_g13=True)
         ring_backups: Dict[int, Tuple[int, mx.array, mx.array]] = {}
-        for vi, kv in enumerate(self.kv):
-            if kv.is_ring and (kv.offset + batch_size > kv.window):
-                # Save only the B overwritten slots (tiny: <= 7 slots!)
-                w = kv.window
-                p = kv.ring_ptr
-                end = p + batch_size
-                if end <= w:
-                    bk = mx.array(kv.k[p:end])
-                    bv = mx.array(kv.v[p:end])
-                else:
-                    first = w - p
-                    bk = mx.concatenate([kv.k[p:w], kv.k[: batch_size - first]], axis=0)
-                    bv = mx.concatenate([kv.v[p:w], kv.v[: batch_size - first]], axis=0)
-                ring_backups[vi] = (p, bk, bv)
+        if use_virtual_ring:
+            # Virtual-append verify: local rings stay completely unmodified during forward;
+            # only accepted `k_new[:n_keep], v_new[:n_keep]` are appended in `commit_verify`.
+            for kv in self.kv:
+                if kv.is_ring:
+                    kv._verify_active = True
+                    kv._pending_k = None
+                    kv._pending_v = None
+        else:
+            for vi, kv in enumerate(self.kv):
+                if kv.is_ring and (kv.offset + batch_size > kv.window):
+                    # Save only the B overwritten slots (tiny: <= 7 slots!)
+                    w = kv.window
+                    p = kv.ring_ptr
+                    end = p + batch_size
+                    if end <= w:
+                        bk = mx.array(kv.k[p:end])
+                        bv = mx.array(kv.v[p:end])
+                    else:
+                        first = w - p
+                        bk = mx.concatenate([kv.k[p:w], kv.k[: batch_size - first]], axis=0)
+                        bv = mx.concatenate([kv.v[p:w], kv.v[: batch_size - first]], axis=0)
+                    ring_backups[vi] = (p, bk, bv)
         self._rollback_snap = {
             "batch_size": int(batch_size),
+            "virtual_ring": bool(use_virtual_ring),
             "prev_offsets": [kv.offset for kv in self.kv],
             "prev_ptrs": [kv.ring_ptr for kv in self.kv],
             "ring_backups": ring_backups,
@@ -598,42 +694,55 @@ class CoastlineInkling2Cache:
         }
 
     def commit_verify(self, n_keep: int) -> None:
-        """Commit the first `n_keep` (1 <= n_keep <= B) verified tokens and roll back the rest in O(1)."""
+        """Commit the first `n_keep` (0 <= n_keep <= B) verified tokens and roll back the rest in O(1)."""
         snap = self._rollback_snap
         self._rollback_snap = None
         if snap is None:
             return
         b = snap["batch_size"]
-        if n_keep == b:
+        keep = int(n_keep)
+        if not (0 <= keep <= b):
+            raise ValueError(f"commit_verify requires 0 <= n_keep <= {b}, got {n_keep}")
+        virtual_ring = bool(snap.get("virtual_ring", False))
+        if (not virtual_ring) and keep == b:
             return
         w = self.cfg.sliding_window_size
         ring_backups = snap["ring_backups"]
         for vi, kv in enumerate(self.kv):
             prev_off = snap["prev_offsets"][vi]
             prev_ptr = snap["prev_ptrs"][vi]
-            kv.offset = prev_off + n_keep
-            if kv.is_ring:
-                kv.ring_ptr = (prev_ptr + n_keep) & (w - 1)
-                if vi in ring_backups:
-                    p0, bk, bv = ring_backups[vi]
-                    # Restore slots [n_keep .. b-1] that were overwritten by rejected draft tokens
-                    for r in range(n_keep, b):
-                        slot = (p0 + r) & (w - 1)
-                        kv.k[slot] = bk[r]
-                        kv.v[slot] = bv[r]
-            # Exact short-conv rollback: slice [n_keep : n_keep + 3] from `[3 + B, C]` history!
-            kh = snap["k_hist"][vi]
-            vh = snap["v_hist"][vi]
-            ah = snap["attn_hist"][vi]
-            mh = snap["mlp_hist"][vi]
-            if kh is not None:
-                self.k_conv[vi] = kh[n_keep : n_keep + 3]
-            if vh is not None:
-                self.v_conv[vi] = vh[n_keep : n_keep + 3]
-            if ah is not None:
-                self.attn_conv[vi] = ah[n_keep : n_keep + 3]
-            if mh is not None:
-                self.mlp_conv[vi] = mh[n_keep : n_keep + 3]
+            if virtual_ring and kv.is_ring:
+                kv.offset = prev_off
+                kv.ring_ptr = prev_ptr
+                kv.commit_verify_pending(keep)
+            elif keep != b:
+                kv.offset = prev_off + keep
+                if kv.is_ring:
+                    kv.ring_ptr = (prev_ptr + keep) & (w - 1)
+                    if vi in ring_backups:
+                        p0, bk, bv = ring_backups[vi]
+                        # Restore slots [keep .. b-1] functionally without aliasing saved snapshots
+                        k_cur, v_cur = kv.k, kv.v
+                        for r in range(keep, b):
+                            slot = (p0 + r) & (w - 1)
+                            k_cur = _functional_slice_set(k_cur, slot, slot + 1, bk[r : r + 1])
+                            v_cur = _functional_slice_set(v_cur, slot, slot + 1, bv[r : r + 1])
+                        kv.k = k_cur
+                        kv.v = v_cur
+            if keep != b:
+                # Exact short-conv rollback: slice [keep : keep + 3] from `[3 + B, C]` history!
+                kh = snap["k_hist"][vi]
+                vh = snap["v_hist"][vi]
+                ah = snap["attn_hist"][vi]
+                mh = snap["mlp_hist"][vi]
+                if kh is not None:
+                    self.k_conv[vi] = kh[keep : keep + 3]
+                if vh is not None:
+                    self.v_conv[vi] = vh[keep : keep + 3]
+                if ah is not None:
+                    self.attn_conv[vi] = ah[keep : keep + 3]
+                if mh is not None:
+                    self.mlp_conv[vi] = mh[keep : keep + 3]
 
 
 # ---------------------------------------------------------------------------
@@ -752,6 +861,13 @@ class CoastlineVariableMoEProj:
         return aosoa_unpack_moe_selected(
             self.arena, self.offsets, self.rates, self.cids, self.luts,
             self.row_alpha, exp_ids, self.out_dim, self.in_dim, pass_alpha=self._pa(pass_id),
+        )
+
+    def unpack_panel(self, exp_ids: mx.array, pass_id: int, row_start: int, row_count: int) -> mx.array:
+        return var_moe_unpack_panel_f16(
+            self.arena, self.offsets, self.rates, self.cids, self.luts,
+            self.row_alpha, exp_ids, self.out_dim, self.in_dim,
+            row_start, row_count, pass_alpha=self._pa(pass_id),
         )
 
     def arrays(self) -> List[mx.array]:
@@ -957,6 +1073,8 @@ class CoastlineInkling2Layer:
         # Router
         self.router_w = tensors[p + "mlp.gate.weight"].astype(mx.bfloat16)
         self.router_b = tensors[p + "mlp.gate.e_score_correction_bias"].astype(mx.float32)
+        self._router_w_t: Optional[mx.array] = None
+        self._router_w_src: Optional[mx.array] = None
         self._all_experts = mx.arange(cfg.n_routed_experts, dtype=mx.uint32)
         self._low_mem_prefill = _phys_mem_gib() < 20.0
         self._prefill_dense_cache: Optional[Dict[str, mx.array]] = None
@@ -1001,6 +1119,331 @@ class CoastlineInkling2Layer:
             arrs.extend([self.attn_mg_down_3, self.attn_mg_fg_3, self.mlp_mg_down, self.mlp_mg_fg])
         return arrs
 
+    def _get_router_w_t(self) -> Optional[mx.array]:
+        """Lazily cache transposed `[2304, 128]` BF16 router weight when `COASTLINE_INKLING_ROUTER_T=1` (opt-in; regresses -8% on G13)."""
+        if not _resolve_bool_env("COASTLINE_INKLING_ROUTER_T", default=False):
+            return None
+        rw_t = getattr(self, "_router_w_t", None)
+        if rw_t is None or getattr(self, "_router_w_src", None) is not self.router_w:
+            rw_t = mx.contiguous(self.router_w.T)
+            self._router_w_t = rw_t
+            self._router_w_src = self.router_w
+        return rw_t
+
+    def _run_moe_prefill_impl(
+        self,
+        m_raw: mx.array,     # [T, 2304] bf16
+        m_mix: mx.array,     # [T, 2304] fp32
+        pass_id: int,
+        *,
+        low_mem: Optional[bool] = None,
+        force_exact_topk: bool = False,
+        return_fused_bf16: bool = False,
+    ) -> Tuple[mx.array, mx.array]:
+        """Shared `T > 7` MoE prefill engine supporting panelized FP16 unpack & FP16-input fused epilogues."""
+        t = int(m_raw.shape[0])
+        use_low_mem = self._low_mem_prefill if low_mem is None else bool(low_mem)
+
+        idx, rw = fused_sigmoid_topk8_router(
+            m_raw, self.router_w, self.router_b, gate_w_t=self._get_router_w_t(),
+        )
+
+        # Opt-in prefill-only MoE top-K reduction (preserves exact top-8 total routing weight mass).
+        prefill_topk = 0 if force_exact_topk else resolve_prefill_moe_topk()
+        k_route = prefill_topk if (1 <= prefill_topk < 8) else 8
+        if k_route < 8:
+            sum_8 = mx.sum(rw, axis=-1, keepdims=True)
+            idx = idx[:, :k_route]
+            rw_k = rw[:, :k_route]
+            sum_k = mx.sum(rw_k, axis=-1, keepdims=True)
+            rw = rw_k * (sum_8 / mx.maximum(sum_k, mx.array(1e-20, dtype=mx.float32)))
+
+        # Opt-in fused grouped variable-rate AoSoA-32 MoE MMA (zero [128, M, N] FP16 unpack, zero CPU sync!)
+        if resolve_inkling_opt_flag("COASTLINE_INKLING_FUSED_MOE_MMA", default_on_g13=False):
+            flat_e = idx.reshape(-1)
+            n_slots = int(flat_e.shape[0])
+            if (
+                _resolve_bool_env("COASTLINE_INKLING_COUNT_SORT", default=False)
+                and n_slots <= 16384
+                and self.cfg.n_routed_experts <= 256
+            ):
+                sorted_e, tok_idx, inv_order = inkling_moe_count_sort(
+                    flat_e, n_experts=self.cfg.n_routed_experts, top_k=k_route
+                )
+            else:
+                order = mx.argsort(flat_e)
+                sorted_e = flat_e[order].astype(mx.uint32)
+                inv_order = mx.argsort(order).astype(mx.uint32)
+                tok_idx = order // k_route
+            expert_offsets = build_moe_csr_offsets_gpu(sorted_e, n_experts=self.cfg.n_routed_experts)
+            all_e = self._all_experts
+            xs_h = m_mix.astype(mx.float16)[tok_idx]
+            gc = var_moe_prefill_mma(
+                xs_h, expert_offsets, all_e,
+                self.moe_gate.arena, self.moe_gate.offsets, self.moe_gate.rates,
+                self.moe_gate.cids, self.moe_gate.luts, self.moe_gate.row_alpha,
+                m=self.moe_gate.out_dim, n=self.moe_gate.in_dim,
+                pass_alpha=self.moe_gate._pa(pass_id),
+            )
+            uc = var_moe_prefill_mma(
+                xs_h, expert_offsets, all_e,
+                self.moe_up.arena, self.moe_up.offsets, self.moe_up.rates,
+                self.moe_up.cids, self.moe_up.luts, self.moe_up.row_alpha,
+                m=self.moe_up.out_dim, n=self.moe_up.in_dim,
+                pass_alpha=self.moe_up._pa(pass_id),
+            )
+            del xs_h
+            mid = fused_inv1152_swiglu_fwd1152(gc, uc, self.moe_mid_signs, out_dtype=mx.float16)
+            del gc, uc
+            dc = var_moe_prefill_mma(
+                mid, expert_offsets, all_e,
+                self.moe_down.arena, self.moe_down.offsets, self.moe_down.rates,
+                self.moe_down.cids, self.moe_down.luts, self.moe_down.row_alpha,
+                m=self.moe_down.out_dim, n=self.moe_down.in_dim,
+                pass_alpha=self.moe_down._pa(pass_id),
+            )
+            del mid
+            if return_fused_bf16:
+                moe_out = fused_topk_inv2304(dc, rw, self.moe_out_signs, inv_order=inv_order)
+                del dc
+                return moe_out, rw
+            return dc[inv_order].reshape(t, k_route, self.cfg.hidden_size), rw
+
+        g13_prefill = resolve_inkling_opt_flag("COASTLINE_INKLING_G13_PREFILL")
+        # Long Prefill (T >= 384): 100% GPU-side zero-sync 128-expert MoE!
+        # With `COASTLINE_INKLING_MOE_PANELS` (default 192 combined Gate+Up / 768 Down = 226.5 MB),
+        # each panel is evaluated before unpacking the next so MLX reuses ONE 226.5 MB Metal buffer
+        # across all Gate+Up and Down panels instead of holding 2,038 MB of expanded experts!
+        if g13_prefill and t >= 384:
+            flat_e = idx.reshape(-1)
+            n_slots = int(flat_e.shape[0])
+            if (
+                _resolve_bool_env("COASTLINE_INKLING_COUNT_SORT", default=False)
+                and n_slots <= 16384
+                and self.cfg.n_routed_experts <= 256
+            ):
+                sorted_e, tok_idx, inv_order = inkling_moe_count_sort(
+                    flat_e, n_experts=self.cfg.n_routed_experts, top_k=k_route
+                )
+            else:
+                order = mx.argsort(flat_e)
+                sorted_e = flat_e[order].astype(mx.uint32)
+                inv_order = mx.argsort(order).astype(mx.uint32)
+                tok_idx = order // k_route
+            xs = m_mix.astype(mx.float16)[tok_idx][:, None, :]
+            all_e = self._all_experts
+            gu_panel_rows, down_panel_rows, combined_gu = resolve_inkling_moe_panels()
+
+            if gu_panel_rows > 0:
+                g_dim = self.moe_gate.out_dim
+                g_in_dim = self.moe_gate.in_dim
+                d_dim = self.moe_down.out_dim
+                g_pa = self.moe_gate._pa(pass_id)
+                u_pa = self.moe_up._pa(pass_id)
+                gc_parts: List[mx.array] = []
+                uc_parts: List[mx.array] = []
+                if combined_gu:
+                    for p_idx, r0 in enumerate(range(0, g_dim, gu_panel_rows)):
+                        rc = min(gu_panel_rows, g_dim - r0)
+                        w_gu = var_moe_unpack_gate_up_panel_f16(
+                            self.moe_gate.arena, self.moe_gate.offsets, self.moe_gate.rates,
+                            self.moe_gate.cids, self.moe_gate.luts, self.moe_gate.row_alpha,
+                            self.moe_up.arena, self.moe_up.offsets, self.moe_up.rates,
+                            self.moe_up.cids, self.moe_up.luts, self.moe_up.row_alpha,
+                            all_e, g_dim, g_in_dim, r0, rc,
+                            g_pa=g_pa, u_pa=u_pa,
+                        )
+                        gu_p = mx.gather_mm(
+                            xs, w_gu.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
+                        )[:, 0, :]
+                        del w_gu
+                        if p_idx == 0:
+                            mx.eval(gu_p, xs, sorted_e, inv_order, rw)
+                        else:
+                            mx.eval(gu_p)
+                        gc_parts.append(gu_p[:, :rc])
+                        uc_parts.append(gu_p[:, rc:])
+                        del gu_p
+                else:
+                    for p_idx, r0 in enumerate(range(0, g_dim, gu_panel_rows)):
+                        rc = min(gu_panel_rows, g_dim - r0)
+                        wg_p = self.moe_gate.unpack_panel(all_e, pass_id, r0, rc)
+                        gc_p = mx.gather_mm(
+                            xs, wg_p.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
+                        )[:, 0, :]
+                        del wg_p
+                        if p_idx == 0:
+                            mx.eval(gc_p, xs, sorted_e, inv_order, rw)
+                        else:
+                            mx.eval(gc_p)
+                        gc_parts.append(gc_p)
+                        wu_p = self.moe_up.unpack_panel(all_e, pass_id, r0, rc)
+                        uc_p = mx.gather_mm(
+                            xs, wu_p.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
+                        )[:, 0, :]
+                        del wu_p
+                        mx.eval(uc_p)
+                        uc_parts.append(uc_p)
+                del xs
+                gc_f16 = mx.concatenate(gc_parts, axis=-1) if len(gc_parts) > 1 else gc_parts[0]
+                uc_f16 = mx.concatenate(uc_parts, axis=-1) if len(uc_parts) > 1 else uc_parts[0]
+                del gc_parts, uc_parts
+                mid = fused_inv1152_swiglu_fwd1152(
+                    gc_f16, uc_f16, self.moe_mid_signs, out_dtype=mx.float16
+                )[:, None, :]
+                del gc_f16, uc_f16
+                mx.eval(mid)
+
+                dc_parts: List[mx.array] = []
+                for r0 in range(0, d_dim, down_panel_rows):
+                    rc = min(down_panel_rows, d_dim - r0)
+                    wd_p = self.moe_down.unpack_panel(all_e, pass_id, r0, rc)
+                    dc_p = mx.gather_mm(
+                        mid, wd_p.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
+                    )[:, 0, :]
+                    del wd_p
+                    mx.eval(dc_p)
+                    dc_parts.append(dc_p)
+                del mid
+                dc_f16 = mx.concatenate(dc_parts, axis=-1) if len(dc_parts) > 1 else dc_parts[0]
+                del dc_parts
+            else:
+                wg = self.moe_gate.unpack_selected(all_e, pass_id)
+                gc_f16 = mx.gather_mm(
+                    xs, wg.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
+                )[:, 0, :]
+                del wg
+                if use_low_mem:
+                    mx.eval(gc_f16)
+                wu = self.moe_up.unpack_selected(all_e, pass_id)
+                uc_f16 = mx.gather_mm(
+                    xs, wu.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
+                )[:, 0, :]
+                del wu, xs
+                mid = fused_inv1152_swiglu_fwd1152(
+                    gc_f16, uc_f16, self.moe_mid_signs, out_dtype=mx.float16
+                )[:, None, :]
+                del gc_f16, uc_f16
+                if use_low_mem:
+                    mx.eval(mid)
+                wd = self.moe_down.unpack_selected(all_e, pass_id)
+                dc_f16 = mx.gather_mm(
+                    mid, wd.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
+                )[:, 0, :]
+                del wd, mid
+
+            if return_fused_bf16:
+                moe_out = fused_topk_inv2304(dc_f16, rw, self.moe_out_signs, inv_order=inv_order)
+                del dc_f16
+                return moe_out, rw
+            return dc_f16[inv_order].astype(mx.float32).reshape(t, k_route, self.cfg.hidden_size), rw
+
+        # Short/Medium Prefill (8 <= T < 384): direct AoSoA-32 simdgroup_half8x8 MoE (T <= 44)
+        # or chunked unpack + gather_mm (45 <= T < 384).
+        flat_e = np.array(idx.reshape(-1), dtype=np.int32)
+        order = np.argsort(flat_e, kind="stable")
+        sorted_e = flat_e[order]
+        uniq_e_np, inv_u = np.unique(sorted_e, return_inverse=True)
+        n_u = int(uniq_e_np.shape[0])
+
+        counts_u = np.bincount(inv_u, minlength=n_u)
+        offs_u = np.zeros(n_u + 1, dtype=np.int64)
+        np.cumsum(counts_u, out=offs_u[1:])
+
+        if g13_prefill and t <= 44:
+            order_u32 = order.astype(np.uint32)
+            sorted_tok_mx = mx.array(order_u32 // np.uint32(k_route), dtype=mx.uint32)
+            sorted_rt_mx = mx.array(order_u32, dtype=mx.uint32)
+            exp_ids_mx = mx.array(uniq_e_np.astype(np.uint32), dtype=mx.uint32)
+            exp_offs_mx = mx.array(offs_u.astype(np.uint32), dtype=mx.uint32)
+            max_tok = int(counts_u.max())
+            x_h = m_mix.astype(mx.float16)
+            g_s, u_s = aosoa_moe_gate_up_prefill_sgmm(
+                x_h,
+                self.moe_gate.arena, self.moe_gate.offsets, self.moe_gate.rates,
+                self.moe_gate.cids, self.moe_gate.luts, self.moe_gate.row_alpha,
+                self.moe_up.arena, self.moe_up.offsets, self.moe_up.rates,
+                self.moe_up.cids, self.moe_up.luts, self.moe_up.row_alpha,
+                exp_ids_mx, exp_offs_mx, sorted_tok_mx, max_tok,
+                g_pa=self.moe_gate._pa(pass_id), u_pa=self.moe_up._pa(pass_id),
+            )
+            mid_s = fused_inv1152_swiglu_fwd1152(g_s, u_s, self.moe_mid_signs, out_dtype=mx.float16)
+            del g_s, u_s
+            dn_rot = aosoa_moe_down_prefill_sgmm(
+                mid_s,
+                self.moe_down.arena, self.moe_down.offsets, self.moe_down.rates,
+                self.moe_down.cids, self.moe_down.luts, self.moe_down.row_alpha,
+                exp_ids_mx, exp_offs_mx, sorted_rt_mx, t, max_tok,
+                pass_alpha=self.moe_down._pa(pass_id),
+                top_k=k_route,
+            )
+            if return_fused_bf16:
+                return fused_topk_inv2304(dn_rot, rw, self.moe_out_signs), rw
+            return dn_rot, rw
+
+        order_mx = mx.array(order.astype(np.uint32))
+        inv_order_mx = mx.array(np.argsort(order).astype(np.uint32))
+        tok_mx = order_mx // k_route
+        xs = m_mix.astype(mx.float16)[tok_mx][:, None, :]  # [T*K, 1, 2304]
+
+        # Chunk active experts: <=12 (~64 MB) on G13 / low-mem avoids >170 MB Metal heap stalls on T=512
+        # and keeps unpacked tiles closer to SLC; stock uses 32.
+        chunk_u = 12 if (g13_prefill or use_low_mem) else 32
+        dn_parts: List[mx.array] = []
+
+        for u0 in range(0, n_u, chunk_u):
+            u1 = min(n_u, u0 + chunk_u)
+            r0, r1 = int(offs_u[u0]), int(offs_u[u1])
+            e_chunk = mx.array(uniq_e_np[u0:u1].astype(np.uint32))
+            local_rhs = mx.array((inv_u[r0:r1] - u0).astype(np.uint32))
+            x_c = xs[r0:r1]
+
+            wg = self.moe_gate.unpack_selected(e_chunk, pass_id)
+            gc_f16 = mx.gather_mm(x_c, wg.swapaxes(-1, -2), rhs_indices=local_rhs, sorted_indices=True)[:, 0, :]
+            del wg
+            wu = self.moe_up.unpack_selected(e_chunk, pass_id)
+            uc_f16 = mx.gather_mm(x_c, wu.swapaxes(-1, -2), rhs_indices=local_rhs, sorted_indices=True)[:, 0, :]
+            del wu
+            mid_c = fused_inv1152_swiglu_fwd1152(
+                gc_f16, uc_f16, self.moe_mid_signs, out_dtype=mx.float16
+            )[:, None, :]
+            del gc_f16, uc_f16
+            wd = self.moe_down.unpack_selected(e_chunk, pass_id)
+            dc_f16 = mx.gather_mm(mid_c, wd.swapaxes(-1, -2), rhs_indices=local_rhs, sorted_indices=True)[:, 0, :]
+            del wd, mid_c
+            if use_low_mem:
+                mx.eval(dc_f16)
+            dn_parts.append(dc_f16)
+
+        dn_sorted_f16 = mx.concatenate(dn_parts, axis=0) if len(dn_parts) > 1 else dn_parts[0]
+        del dn_parts
+        if return_fused_bf16:
+            moe_out = fused_topk_inv2304(dn_sorted_f16, rw, self.moe_out_signs, inv_order=inv_order_mx)
+            del dn_sorted_f16
+            return moe_out, rw
+        dn_rot = dn_sorted_f16[inv_order_mx].astype(mx.float32).reshape(t, k_route, self.cfg.hidden_size)
+        return dn_rot, rw
+
+    def _run_moe_prefill_to_bf16(
+        self,
+        m_raw: mx.array,     # [T, 2304] bf16
+        m_mix: mx.array,     # [T, 2304] fp32
+        pass_id: int,
+        *,
+        low_mem: Optional[bool] = None,
+        force_exact_topk: bool = False,
+    ) -> mx.array:
+        """Run `T > 7` MoE directly to `[T, 2304] bf16` using FP16 sorted `dc` + in-kernel `inv_order` gather."""
+        moe_out, _ = self._run_moe_prefill_impl(
+            m_raw,
+            m_mix,
+            pass_id,
+            low_mem=low_mem,
+            force_exact_topk=force_exact_topk,
+            return_fused_bf16=True,
+        )
+        return moe_out
+
     def _run_moe_down_rot(
         self,
         m_raw: mx.array,     # [T, 2304] bf16
@@ -1013,7 +1456,6 @@ class CoastlineInkling2Layer:
     ) -> Tuple[mx.array, mx.array]:
         """Run MoE up to `(dn_rot [T, K, 2304], rw [T, K])` (`K = 8` exact, or `1..7` when prefill top-K opt-in)."""
         t = int(m_raw.shape[0])
-        use_low_mem = self._low_mem_prefill if low_mem is None else bool(low_mem)
 
         if t == 1:
             idx, rw = fused_router_32tg_topk8_dedup(m_raw, self.router_w, self.router_b, build_dedup=False)
@@ -1047,187 +1489,14 @@ class CoastlineInkling2Layer:
             dn_rot = self.moe_down.forward_down_smallb(mid_rot, uniq_e, r_offs, s_rt, t, pass_id)
             return dn_rot, rw
 
-        idx, rw = fused_sigmoid_topk8_router(m_raw, self.router_w, self.router_b)
-
-        # Opt-in prefill-only MoE top-K reduction (preserves exact top-8 total routing weight mass).
-        prefill_topk = 0 if force_exact_topk else resolve_prefill_moe_topk()
-        k_route = prefill_topk if (1 <= prefill_topk < 8) else 8
-        if k_route < 8:
-            sum_8 = mx.sum(rw, axis=-1, keepdims=True)
-            idx = idx[:, :k_route]
-            rw_k = rw[:, :k_route]
-            sum_k = mx.sum(rw_k, axis=-1, keepdims=True)
-            rw = rw_k * (sum_8 / mx.maximum(sum_k, mx.array(1e-20, dtype=mx.float32)))
-
-        # Opt-in fused grouped variable-rate AoSoA-32 MoE MMA (zero [128, M, N] FP16 unpack, zero CPU sync!)
-        if resolve_inkling_opt_flag("COASTLINE_INKLING_FUSED_MOE_MMA", default_on_g13=False):
-            flat_e = idx.reshape(-1)
-            n_slots = int(flat_e.shape[0])
-            if (
-                _resolve_bool_env("COASTLINE_INKLING_COUNT_SORT", default=False)
-                and n_slots <= 16384
-                and self.cfg.n_routed_experts <= 256
-            ):
-                sorted_e, tok_idx, inv_order = inkling_moe_count_sort(
-                    flat_e, n_experts=self.cfg.n_routed_experts, top_k=k_route
-                )
-            else:
-                order = mx.argsort(flat_e)
-                sorted_e = flat_e[order].astype(mx.uint32)
-                inv_order = mx.argsort(order)
-                tok_idx = order // k_route
-            expert_offsets = build_moe_csr_offsets_gpu(sorted_e, n_experts=self.cfg.n_routed_experts)
-            all_e = self._all_experts
-            xs_h = m_mix.astype(mx.float16)[tok_idx]
-            gc = var_moe_prefill_mma(
-                xs_h, expert_offsets, all_e,
-                self.moe_gate.arena, self.moe_gate.offsets, self.moe_gate.rates,
-                self.moe_gate.cids, self.moe_gate.luts, self.moe_gate.row_alpha,
-                m=self.moe_gate.out_dim, n=self.moe_gate.in_dim,
-                pass_alpha=self.moe_gate._pa(pass_id),
-            )
-            uc = var_moe_prefill_mma(
-                xs_h, expert_offsets, all_e,
-                self.moe_up.arena, self.moe_up.offsets, self.moe_up.rates,
-                self.moe_up.cids, self.moe_up.luts, self.moe_up.row_alpha,
-                m=self.moe_up.out_dim, n=self.moe_up.in_dim,
-                pass_alpha=self.moe_up._pa(pass_id),
-            )
-            del xs_h
-            mid = fused_inv1152_swiglu_fwd1152(gc, uc, self.moe_mid_signs).astype(mx.float16)
-            del gc, uc
-            dc = var_moe_prefill_mma(
-                mid, expert_offsets, all_e,
-                self.moe_down.arena, self.moe_down.offsets, self.moe_down.rates,
-                self.moe_down.cids, self.moe_down.luts, self.moe_down.row_alpha,
-                m=self.moe_down.out_dim, n=self.moe_down.in_dim,
-                pass_alpha=self.moe_down._pa(pass_id),
-            )
-            del mid
-            return dc[inv_order].reshape(t, k_route, self.cfg.hidden_size), rw
-
-        g13_prefill = resolve_inkling_opt_flag("COASTLINE_INKLING_G13_PREFILL")
-        # Long Prefill (T >= 384): 100% GPU-side zero-sync 128-expert MoE!
-        # At T >= 384 (>= 3,072 router slots over 128 experts), virtually all 128 experts are
-        # active (>99.9999%), so sorting on GPU eliminates 48 GPU->CPU `np.array(idx)` stalls
-        # and cuts 4K prefill latency by ~1.7x (0.00e+00 bit-exact vs chunked gather_mm!).
-        if g13_prefill and t >= 384:
-            flat_e = idx.reshape(-1)
-            n_slots = int(flat_e.shape[0])
-            if (
-                _resolve_bool_env("COASTLINE_INKLING_COUNT_SORT", default=False)
-                and n_slots <= 16384
-                and self.cfg.n_routed_experts <= 256
-            ):
-                sorted_e, tok_idx, inv_order = inkling_moe_count_sort(
-                    flat_e, n_experts=self.cfg.n_routed_experts, top_k=k_route
-                )
-            else:
-                order = mx.argsort(flat_e)
-                sorted_e = flat_e[order].astype(mx.uint32)
-                inv_order = mx.argsort(order)
-                tok_idx = order // k_route
-            xs = m_mix.astype(mx.float16)[tok_idx][:, None, :]
-            all_e = self._all_experts
-            wg = self.moe_gate.unpack_selected(all_e, pass_id)
-            gc = mx.gather_mm(
-                xs, wg.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
-            )[:, 0, :].astype(mx.float32)
-            del wg
-            if use_low_mem:
-                mx.eval(gc)
-            wu = self.moe_up.unpack_selected(all_e, pass_id)
-            uc = mx.gather_mm(
-                xs, wu.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
-            )[:, 0, :].astype(mx.float32)
-            del wu
-            mid = fused_inv1152_swiglu_fwd1152(gc, uc, self.moe_mid_signs).astype(mx.float16)[:, None, :]
-            del gc, uc
-            if use_low_mem:
-                mx.eval(mid)
-            wd = self.moe_down.unpack_selected(all_e, pass_id)
-            dc = mx.gather_mm(
-                mid, wd.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
-            )[:, 0, :].astype(mx.float32)
-            del wd, mid
-            return dc[inv_order].reshape(t, k_route, self.cfg.hidden_size), rw
-
-        # Short/Medium Prefill (8 <= T < 384): direct AoSoA-32 simdgroup_half8x8 MoE (T <= 44)
-        # or chunked unpack + gather_mm (45 <= T < 384).
-        flat_e = np.array(idx.reshape(-1), dtype=np.int32)
-        order = np.argsort(flat_e, kind="stable")
-        sorted_e = flat_e[order]
-        uniq_e_np, inv_u = np.unique(sorted_e, return_inverse=True)
-        n_u = int(uniq_e_np.shape[0])
-
-        counts_u = np.bincount(inv_u, minlength=n_u)
-        offs_u = np.zeros(n_u + 1, dtype=np.int64)
-        np.cumsum(counts_u, out=offs_u[1:])
-
-        if g13_prefill and t <= 44:
-            order_u32 = order.astype(np.uint32)
-            sorted_tok_mx = mx.array(order_u32 // np.uint32(k_route), dtype=mx.uint32)
-            sorted_rt_mx = mx.array(order_u32, dtype=mx.uint32)
-            exp_ids_mx = mx.array(uniq_e_np.astype(np.uint32), dtype=mx.uint32)
-            exp_offs_mx = mx.array(offs_u.astype(np.uint32), dtype=mx.uint32)
-            max_tok = int(counts_u.max())
-            x_h = m_mix.astype(mx.float16)
-            g_s, u_s = aosoa_moe_gate_up_prefill_sgmm(
-                x_h,
-                self.moe_gate.arena, self.moe_gate.offsets, self.moe_gate.rates,
-                self.moe_gate.cids, self.moe_gate.luts, self.moe_gate.row_alpha,
-                self.moe_up.arena, self.moe_up.offsets, self.moe_up.rates,
-                self.moe_up.cids, self.moe_up.luts, self.moe_up.row_alpha,
-                exp_ids_mx, exp_offs_mx, sorted_tok_mx, max_tok,
-                g_pa=self.moe_gate._pa(pass_id), u_pa=self.moe_up._pa(pass_id),
-            )
-            mid_s = fused_inv1152_swiglu_fwd1152(g_s, u_s, self.moe_mid_signs).astype(mx.float16)
-            del g_s, u_s
-            dn_rot = aosoa_moe_down_prefill_sgmm(
-                mid_s,
-                self.moe_down.arena, self.moe_down.offsets, self.moe_down.rates,
-                self.moe_down.cids, self.moe_down.luts, self.moe_down.row_alpha,
-                exp_ids_mx, exp_offs_mx, sorted_rt_mx, t, max_tok,
-                pass_alpha=self.moe_down._pa(pass_id),
-                top_k=k_route,
-            )
-            return dn_rot, rw
-
-        order_mx = mx.array(order.astype(np.uint32))
-        inv_order_mx = mx.array(np.argsort(order).astype(np.uint32))
-        tok_mx = order_mx // k_route
-        xs = m_mix.astype(mx.float16)[tok_mx][:, None, :]  # [T*K, 1, 2304]
-
-        # Chunk active experts: <=12 (~64 MB) on G13 / low-mem avoids >170 MB Metal heap stalls on T=512
-        # and keeps unpacked tiles closer to SLC; stock uses 32.
-        chunk_u = 12 if (g13_prefill or use_low_mem) else 32
-        dn_parts: List[mx.array] = []
-
-        for u0 in range(0, n_u, chunk_u):
-            u1 = min(n_u, u0 + chunk_u)
-            r0, r1 = int(offs_u[u0]), int(offs_u[u1])
-            e_chunk = mx.array(uniq_e_np[u0:u1].astype(np.uint32))
-            local_rhs = mx.array((inv_u[r0:r1] - u0).astype(np.uint32))
-            x_c = xs[r0:r1]
-
-            wg = self.moe_gate.unpack_selected(e_chunk, pass_id)
-            gc = mx.gather_mm(x_c, wg.swapaxes(-1, -2), rhs_indices=local_rhs, sorted_indices=True)[:, 0, :].astype(mx.float32)
-            del wg
-            wu = self.moe_up.unpack_selected(e_chunk, pass_id)
-            uc = mx.gather_mm(x_c, wu.swapaxes(-1, -2), rhs_indices=local_rhs, sorted_indices=True)[:, 0, :].astype(mx.float32)
-            del wu
-            mid_c = fused_inv1152_swiglu_fwd1152(gc, uc, self.moe_mid_signs).astype(mx.float16)[:, None, :]
-            del gc, uc
-            wd = self.moe_down.unpack_selected(e_chunk, pass_id)
-            dc = mx.gather_mm(mid_c, wd.swapaxes(-1, -2), rhs_indices=local_rhs, sorted_indices=True)[:, 0, :].astype(mx.float32)
-            del wd, mid_c
-            if use_low_mem:
-                mx.eval(dc)
-            dn_parts.append(dc)
-
-        dn_sorted = mx.concatenate(dn_parts, axis=0) if len(dn_parts) > 1 else dn_parts[0]
-        dn_rot = dn_sorted[inv_order_mx].reshape(t, k_route, self.cfg.hidden_size)
-        return dn_rot, rw
+        return self._run_moe_prefill_impl(
+            m_raw,
+            m_mix,
+            pass_id,
+            low_mem=low_mem,
+            force_exact_topk=force_exact_topk,
+            return_fused_bf16=False,
+        )
 
     def __call__(
         self,
@@ -1241,6 +1510,7 @@ class CoastlineInkling2Layer:
         persistent_80tg: bool = False,
         meta_local: Optional[mx.array] = None,
         meta_global: Optional[mx.array] = None,
+        meta_ring_virtual: Optional[mx.array] = None,
         u12_t: Optional[mx.array] = None,
         u36_t: Optional[mx.array] = None,
         low_mem: Optional[bool] = None,
@@ -1390,9 +1660,34 @@ class CoastlineInkling2Layer:
             if save_hist:
                 snap["k_hist"][visit_idx] = kh
                 snap["v_hist"][visit_idx] = vh
-            if kv_cache.is_ring and t > 1 and (kv_cache.offset + t > kv_cache.window):
-                # Preserve exact sliding-window keys for early rows before later rows overwrite
-                # those ring slots (projections remain batched; rollback snapshot still covers all t slots).
+            snap_virtual_ring = (snap is not None) and bool(snap.get("virtual_ring", False))
+            use_virtual_ring = kv_cache.is_ring and (
+                snap_virtual_ring
+                or (
+                    t > 1
+                    and (kv_cache.offset + t > kv_cache.window)
+                    and resolve_inkling_opt_flag("COASTLINE_INKLING_VIRTUAL_RING_ATTN", default_on_g13=True)
+                )
+            )
+            if use_virtual_ring:
+                # Virtual-append multi-query local ring attention: 1 parallel Split-K dispatch
+                # over the UNMODIFIED original ring + new KV rows (eliminates 480 serial dispatches,
+                # speculative ring backups, and rejected-slot restore loops!).
+                attn_gated = gqa_online_verify_ring_virtual_rel(
+                    q_h, kv_cache.k, kv_cache.v, k_h, v_h, r_raw,
+                    self.rel_scale, self.rel_proj_t, sinks, g_lin,
+                    old_offset=kv_cache.offset,
+                    old_ring_ptr=kv_cache.ring_ptr,
+                    window=kv_cache.window,
+                    rel_extent=cfg.rel_extent,
+                    meta_mx=meta_ring_virtual,
+                )
+                if snap_virtual_ring:
+                    kv_cache.stash_verify(k_h, v_h)
+                else:
+                    kv_cache.append(k_h, v_h)
+            elif kv_cache.is_ring and t > 1 and (kv_cache.offset + t > kv_cache.window):
+                # Legacy sequential loop (`COASTLINE_INKLING_VIRTUAL_RING_ATTN=0` for A/B benchmarking).
                 attn_rows: List[mx.array] = []
                 for j in range(t):
                     nv_j, old_j, qa_j, ka_j = kv_cache.append(k_h[j : j + 1], v_h[j : j + 1])
@@ -1607,15 +1902,15 @@ class CoastlineInkling2Layer:
                     )
 
         # 4) MoE + post-MLP 4-tap short-conv + residual
-        dn_rot, rw = self._run_moe_down_rot(
-            m_raw,
-            m_mix,
-            pass_id,
-            persistent_80tg=persistent_80tg,
-            low_mem=low_mem,
-            force_exact_topk=(tail_n > 0),
-        )
         if t_mlp <= 7:
+            dn_rot, rw = self._run_moe_down_rot(
+                m_raw,
+                m_mix,
+                pass_id,
+                persistent_80tg=persistent_80tg,
+                low_mem=low_mem,
+                force_exact_topk=(tail_n > 0),
+            )
             out_x, cache.mlp_conv[visit_idx], mh = fused_top8_inv2304_sconv_res(
                 dn_rot, rw, self.moe_out_signs, cache.mlp_conv[visit_idx],
                 self.post_mlp_conv_w, mlp_res, save_hist=save_hist,
@@ -1624,7 +1919,27 @@ class CoastlineInkling2Layer:
                 snap["mlp_hist"][visit_idx] = mh
             return out_x
 
-        moe_out = fused_top8_inv2304(dn_rot, rw, self.moe_out_signs)
+        if (
+            "_run_moe_down_rot" not in self.__dict__
+            and type(self)._run_moe_down_rot is CoastlineInkling2Layer._run_moe_down_rot
+        ):
+            moe_out = self._run_moe_prefill_to_bf16(
+                m_raw,
+                m_mix,
+                pass_id,
+                low_mem=low_mem,
+                force_exact_topk=(tail_n > 0),
+            )
+        else:
+            dn_rot, rw = self._run_moe_down_rot(
+                m_raw,
+                m_mix,
+                pass_id,
+                persistent_80tg=persistent_80tg,
+                low_mem=low_mem,
+                force_exact_topk=(tail_n > 0),
+            )
+            moe_out = fused_top8_inv2304(dn_rot, rw, self.moe_out_signs)
         conv_m, cache.mlp_conv[visit_idx] = static_short_conv(
             moe_out, cache.mlp_conv[visit_idx], self.post_mlp_conv_w, out_bf16=True,
         )
@@ -1722,17 +2037,29 @@ class CoastlineInkling2Model:
             unpadded_vocab=self.config.unpadded_vocab_size,
         )
 
+    def _compute_pass_messages_factored(
+        self, prev_blocks: List[mx.array], prev_h: mx.array
+    ) -> Tuple[mx.array, mx.array]:
+        """Compact 2-state message AttentionResidual factors `(normed [T, n_s, H], weights [T, 12, 4, n_s])`.
+
+        Saves ~396 MB at T=1024 vs materializing all 12 core layers' `[T, 12, 4, 2304]` FP32 messages
+        at once, while preserving exact FP32 per-layer materialization `weights[:, j] @ normed`.
+        """
+        t = int(prev_h.shape[0])
+        stacked = mx.stack([*prev_blocks, prev_h], axis=-2).astype(mx.float32)  # [T, n_s, 2304]
+        normed = mx.fast.rms_norm(stacked, None, self.config.rms_norm_eps)
+        q_all = self.message_query_flat  # [48, 2304]
+        scores = (q_all[None, :, :] @ normed.swapaxes(-1, -2)) * (self.config.hidden_size ** -0.5)
+        w = mx.softmax(scores, axis=-1).reshape(t, 12, 4, -1)
+        return normed, w
+
     def _compute_pass_messages(self, prev_blocks: List[mx.array], prev_h: mx.array) -> mx.array:
         """Vectorized 48-query message AttentionResidual across all 12 core layers -> `[T, 12, 4, 2304]`."""
         t = int(prev_h.shape[0])
         if t <= 7:
             return fused_pass_messages_nblk([*prev_blocks, prev_h], self.message_query_flat)
-        stacked = mx.stack([*prev_blocks, prev_h], axis=-2).astype(mx.float32)  # [T, n_s, 2304]
-        normed = mx.fast.rms_norm(stacked, None, self.config.rms_norm_eps)
-        q_all = self.message_query_flat  # [48, 2304]
-        scores = (q_all[None, :, :] @ normed.swapaxes(-1, -2)) * (self.config.hidden_size ** -0.5)
-        w = mx.softmax(scores, axis=-1)
-        out = w @ normed  # [T, 48, 2304]
+        normed, w = self._compute_pass_messages_factored(prev_blocks, prev_h)
+        out = w.reshape(t, 48, -1) @ normed  # [T, 48, 2304]
         return out.reshape(t, 12, 4, self.config.hidden_size)
 
     def forward_hidden(
@@ -1910,19 +2237,22 @@ class CoastlineInkling2Model:
         cfg = self.config
         start, end = cfg.core_start, cfg.core_end
 
-        # Pre-compute the ONLY 2 unique KV metadata arrays ONCE for all 48 visits (40 local + 8 global)!
-        meta_local = meta_global = None
+        # Pre-compute shared KV metadata arrays ONCE for all 48 visits (40 local + 8 global)!
+        meta_local = meta_global = meta_ring_virtual = None
         if t_cur <= 7:
             kv0 = cache.kv[0]
             q_abs0 = kv0.offset
+            ptr0 = kv0.ring_ptr
             w = cfg.sliding_window_size
             new_off = q_abs0 + t_cur
             n_val_l = min(new_off, w)
-            new_ptr = (kv0.ring_ptr + t_cur) & (w - 1)
+            new_ptr = (ptr0 + t_cur) & (w - 1)
             oldest_l = new_ptr if new_off >= w else 0
             k_abs_l = new_off - n_val_l
             meta_local = mx.array([n_val_l, oldest_l, q_abs0, k_abs_l], dtype=mx.int32)
             meta_global = mx.array([new_off, 0, q_abs0, 0], dtype=mx.int32)
+            if all(kv.offset == q_abs0 and kv.ring_ptr == ptr0 for kv in cache.kv if kv.is_ring):
+                meta_ring_virtual = mx.array([q_abs0, ptr0], dtype=mx.int32)
 
         blocks: List[mx.array] = []
         taps_dict: Dict[int, mx.array] = {}
@@ -1949,14 +2279,25 @@ class CoastlineInkling2Model:
             visit += 1
             lyr = self.layers[lid]
             mlp_tail = 4 if (tail_narrow and v_idx == last_visit_idx) else 0
-            out_x = lyr(
-                cur_x, cur_blocks, cache, v_idx, pass_id,
-                messages=msgs, persistent_80tg=self.persistent_80tg,
-                meta_local=meta_local, meta_global=meta_global,
-                u12_t=u12_t, u36_t=u36_t,
-                low_mem=pressure_low_mem if t_cur > 7 else None,
-                mlp_tail_only=mlp_tail,
-            )
+            if isinstance(lyr, CoastlineInkling2Layer):
+                out_x = lyr(
+                    cur_x, cur_blocks, cache, v_idx, pass_id,
+                    messages=msgs, persistent_80tg=self.persistent_80tg,
+                    meta_local=meta_local, meta_global=meta_global,
+                    meta_ring_virtual=meta_ring_virtual,
+                    u12_t=u12_t, u36_t=u36_t,
+                    low_mem=pressure_low_mem if t_cur > 7 else None,
+                    mlp_tail_only=mlp_tail,
+                )
+            else:
+                out_x = lyr(
+                    cur_x, cur_blocks, cache, v_idx, pass_id,
+                    messages=msgs, persistent_80tg=self.persistent_80tg,
+                    meta_local=meta_local, meta_global=meta_global,
+                    u12_t=u12_t, u36_t=u36_t,
+                    low_mem=pressure_low_mem if t_cur > 7 else None,
+                    mlp_tail_only=mlp_tail,
+                )
             if lyr.is_block_boundary:
                 cur_blocks.append(cur_x)
             if eval_per_visit:
@@ -1979,14 +2320,29 @@ class CoastlineInkling2Model:
             x = _run_visit(lid, 0, x, blocks)
 
         # Core Pass 2 & Pass 3: L6..17 (visits 18..29, 30..41)
+        stream_msgs = (t_cur > 7) and _resolve_bool_env("COASTLINE_INKLING_STREAM_MSGS", default=True)
         for pass_id in range(1, cfg.num_passes):
             prev_bs = blocks[n_pre + 1 :]
             prev_h = x
             x = pre_x
             blocks = list(pre_blocks)
-            all_msgs = self._compute_pass_messages(prev_bs, prev_h)  # [T, 12, 4, 2304]
-            for j, lid in enumerate(range(start, end)):
-                x = _run_visit(lid, pass_id, x, blocks, msgs=all_msgs[:, j, :, :])
+            if stream_msgs:
+                # Stream 2-state pass messages per core layer (~57 MB peak vs 453 MB materialized!).
+                msg_normed, msg_weights = self._compute_pass_messages_factored(prev_bs, prev_h)
+                del prev_bs, prev_h
+                if eval_per_visit:
+                    mx.eval(msg_normed, msg_weights)
+                for j, lid in enumerate(range(start, end)):
+                    layer_msgs = msg_weights[:, j, :, :] @ msg_normed  # [T, 4, 2304] fp32
+                    x = _run_visit(lid, pass_id, x, blocks, msgs=layer_msgs)
+                    del layer_msgs
+                del msg_normed, msg_weights
+            else:
+                all_msgs = self._compute_pass_messages(prev_bs, prev_h)  # [T, 12, 4, 2304]
+                del prev_bs, prev_h
+                for j, lid in enumerate(range(start, end)):
+                    x = _run_visit(lid, pass_id, x, blocks, msgs=all_msgs[:, j, :, :])
+                del all_msgs
 
         # Coda: L18..23 (visits 42..47)
         for lid in range(end, cfg.num_hidden_layers):
@@ -2135,5 +2491,6 @@ __all__ = [
     "resolve_inkling2_weight_path",
     "resolve_inkling_kv_quant",
     "resolve_inkling_loop_cache_mode",
+    "resolve_inkling_moe_panels",
     "resolve_prefill_moe_topk",
 ]

@@ -36,7 +36,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from coastline_mlx.kernels.parallel_argmax import parallel_argmax
+from coastline_mlx.kernels.parallel_argmax import parallel_argmax, parallel_topk
 from coastline_mlx.mtp import (
     StreamStep,
     _compute_filtered_probs,
@@ -72,6 +72,29 @@ def dflash_shortlist_enabled() -> bool:
     """Return True unless disabled via `COASTLINE_DFLASH_SHORTLIST=0`."""
     raw = os.environ.get("COASTLINE_DFLASH_SHORTLIST", "1").strip().lower()
     return raw not in ("0", "false", "no", "off")
+
+
+def dflash_parallel_topk_enabled() -> bool:
+    """Return True unless disabled via `COASTLINE_DFLASH_PARALLEL_TOPK=0`."""
+    raw = os.environ.get("COASTLINE_DFLASH_PARALLEL_TOPK", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def resolve_dflash_quant(quant_mode: Optional[str] = None) -> str:
+    """Resolve `COASTLINE_DFLASH_QUANT` (`'q8'` default, `'q4'` = Q4-G64 decoder + Q8-G64 codebooks, or `'bf16'`)."""
+    raw = os.environ.get("COASTLINE_DFLASH_QUANT") if quant_mode is None else quant_mode
+    if raw is None:
+        return "q8"
+    norm = str(raw).strip().lower()
+    if norm in ("", "auto", "q8"):
+        return "q8"
+    if norm == "q4":
+        return "q4"
+    if norm in ("bf16", "none", "off", "0"):
+        return "bf16"
+    raise ValueError(
+        f"Invalid COASTLINE_DFLASH_QUANT={raw!r}; expected 'q8', 'q4', 'bf16', or 'auto'."
+    )
 
 
 def _get_peak_gb() -> float:
@@ -556,6 +579,7 @@ class DFlashDecoderLayer:
         cfg: DFlashConfig,
         *,
         quantize_q8: bool = True,
+        bits: int = 8,
     ) -> "DFlashDecoderLayer":
         lp = f"layers.{idx}"
         input_layernorm = weights.pop(f"{lp}.input_layernorm.weight")
@@ -590,13 +614,13 @@ class DFlashDecoderLayer:
             post_attention_layernorm=post_attention_layernorm,
             attention_conv=attention_conv,
             mlp_conv=mlp_conv,
-            q_proj=_LinearProj(q_raw, quantize_q8=quantize_q8),
-            kv_proj=_LinearProj(kv_raw, quantize_q8=quantize_q8),
-            o_proj=_LinearProj(o_raw, quantize_q8=quantize_q8),
+            q_proj=_LinearProj(q_raw, quantize_q8=quantize_q8, bits=bits),
+            kv_proj=_LinearProj(kv_raw, quantize_q8=quantize_q8, bits=bits),
+            o_proj=_LinearProj(o_raw, quantize_q8=quantize_q8, bits=bits),
             q_norm=q_norm,
             k_norm=k_norm,
-            gate_up_proj=_LinearProj(gu_raw, quantize_q8=quantize_q8),
-            down_proj=_LinearProj(down_raw, quantize_q8=quantize_q8),
+            gate_up_proj=_LinearProj(gu_raw, quantize_q8=quantize_q8, bits=bits),
+            down_proj=_LinearProj(down_raw, quantize_q8=quantize_q8, bits=bits),
         )
 
     def arrays(self) -> List[mx.array]:
@@ -791,15 +815,22 @@ def walk_lattice(
                 u = float(uniforms[s])
             else:
                 u = _draw_uniform(rng)
-            u = min(max(u, 0.0), 0.999999)
+            if u < 0.0:
+                u = 0.0
+            elif u >= 1.0:
+                u = math.nextafter(1.0, 0.0)
 
             cdf = 0.0
-            chosen = k - 1
+            chosen = -1
             for c, p in enumerate(probs):
+                if p > 0.0:
+                    chosen = c
                 cdf += p
                 if u < cdf:
                     chosen = c
                     break
+            if chosen < 0:
+                chosen = k - 1
             q_row = probs
 
         tokens.append(int(cand_ids[s][chosen]))
@@ -826,20 +857,55 @@ class CandidateSelector:
         top_k: int = 16,
         output_multiplier: float = 1.0,
         softcap: Optional[float] = None,
+        quantize_codebooks_q8: bool = False,
+        codebook_group_size: int = 64,
     ) -> None:
         self.rank = int(rank)
         self.top_k = int(top_k)
         self.output_multiplier = float(output_multiplier)
         self.softcap = float(softcap) if softcap is not None else None
         self.hidden_projection = _LinearProj(hidden_projection_weight, quantize_q8=False)
-        self.predecessor_codebook = predecessor_codebook
-        self.successor_codebook = successor_codebook
+        self.codebook_group_size = int(codebook_group_size)
+        if quantize_codebooks_q8 and (self.rank % self.codebook_group_size == 0):
+            pq, ps, pb = mx.quantize(
+                predecessor_codebook,
+                group_size=self.codebook_group_size,
+                bits=8,
+                mode="affine",
+            )
+            sq, ss, sb = mx.quantize(
+                successor_codebook,
+                group_size=self.codebook_group_size,
+                bits=8,
+                mode="affine",
+            )
+            self.codebooks_quantized_q8 = True
+            self.predecessor_codebook: Optional[mx.array] = None
+            self.successor_codebook: Optional[mx.array] = None
+            self.pred_q: Optional[mx.array] = pq
+            self.pred_s: Optional[mx.array] = ps
+            self.pred_b: Optional[mx.array] = pb
+            self.succ_q: Optional[mx.array] = sq
+            self.succ_s: Optional[mx.array] = ss
+            self.succ_b: Optional[mx.array] = sb
+        else:
+            self.codebooks_quantized_q8 = False
+            self.predecessor_codebook = predecessor_codebook
+            self.successor_codebook = successor_codebook
+            self.pred_q = None
+            self.pred_s = None
+            self.pred_b = None
+            self.succ_q = None
+            self.succ_s = None
+            self.succ_b = None
 
     @classmethod
     def from_weights(
         cls,
         weights: Dict[str, mx.array],
         cfg: DFlashConfig,
+        *,
+        quantize_codebooks_q8: bool = False,
     ) -> "CandidateSelector":
         hp_w = weights.pop("candidate_selector.hidden_projection.weight")
         pred = weights.pop("candidate_selector.predecessor_codebook")
@@ -853,9 +919,29 @@ class CandidateSelector:
             top_k=cfg.selector_top_k,
             output_multiplier=cfg.output_multiplier,
             softcap=cfg.final_logit_softcapping,
+            quantize_codebooks_q8=quantize_codebooks_q8,
         )
 
     def arrays(self) -> List[mx.array]:
+        if self.codebooks_quantized_q8:
+            assert (
+                self.pred_q is not None
+                and self.pred_s is not None
+                and self.pred_b is not None
+                and self.succ_q is not None
+                and self.succ_s is not None
+                and self.succ_b is not None
+            )
+            return [
+                *self.hidden_projection.arrays(),
+                self.pred_q,
+                self.pred_s,
+                self.pred_b,
+                self.succ_q,
+                self.succ_s,
+                self.succ_b,
+            ]
+        assert self.predecessor_codebook is not None and self.successor_codebook is not None
         return [
             *self.hidden_projection.arrays(),
             self.predecessor_codebook,
@@ -882,19 +968,24 @@ class CandidateSelector:
             raise ValueError(f"CandidateSelector requires slots > 0 and vocab > 0, got {slots}, {vocab}")
 
         k = min(self.top_k, vocab)
-        logits_f32 = logits[0].astype(mx.float32)
-        logits_f32 = mx.where(
-            mx.isfinite(logits_f32),
-            logits_f32,
-            mx.array(-float("inf"), dtype=mx.float32),
-        )
-
-        if k < vocab:
-            raw_idx = mx.argpartition(-logits_f32, kth=k - 1, axis=-1)[:, :k].astype(mx.int32)
-            raw_vals = mx.take_along_axis(logits_f32, raw_idx, axis=-1)
+        if k < vocab and dflash_parallel_topk_enabled() and k <= 32:
+            raw_vals, raw_idx_u32 = parallel_topk(
+                logits[0], k=k, axis=-1, sanitize_nonfinite=True
+            )
+            raw_idx = raw_idx_u32.astype(mx.int32)
         else:
-            raw_idx = mx.broadcast_to(mx.arange(vocab, dtype=mx.int32)[None, :], (slots, vocab))
-            raw_vals = logits_f32
+            logits_f32 = logits[0].astype(mx.float32)
+            logits_f32 = mx.where(
+                mx.isfinite(logits_f32),
+                logits_f32,
+                mx.array(-float("inf"), dtype=mx.float32),
+            )
+            if k < vocab:
+                raw_idx = mx.argpartition(-logits_f32, kth=k - 1, axis=-1)[:, :k].astype(mx.int32)
+                raw_vals = mx.take_along_axis(logits_f32, raw_idx, axis=-1)
+            else:
+                raw_idx = mx.broadcast_to(mx.arange(vocab, dtype=mx.int32)[None, :], (slots, vocab))
+                raw_vals = logits_f32
 
         if self.output_multiplier != 1.0:
             raw_vals = raw_vals * float(self.output_multiplier)
@@ -916,8 +1007,35 @@ class CandidateSelector:
         pred_t = mx.concatenate([anchor_row, token_idx[:-1]], axis=0) if slots > 1 else anchor_row
         succ_t = token_idx
 
-        preds = self.predecessor_codebook[pred_t]  # [S, K, R]
-        succs = self.successor_codebook[succ_t]  # [S, K, R]
+        if self.codebooks_quantized_q8:
+            assert (
+                self.pred_q is not None
+                and self.pred_s is not None
+                and self.pred_b is not None
+                and self.succ_q is not None
+                and self.succ_s is not None
+                and self.succ_b is not None
+            )
+            preds = mx.dequantize(
+                self.pred_q[pred_t],
+                self.pred_s[pred_t],
+                self.pred_b[pred_t],
+                group_size=self.codebook_group_size,
+                bits=8,
+                mode="affine",
+            )
+            succs = mx.dequantize(
+                self.succ_q[succ_t],
+                self.succ_s[succ_t],
+                self.succ_b[succ_t],
+                group_size=self.codebook_group_size,
+                bits=8,
+                mode="affine",
+            )
+        else:
+            assert self.predecessor_codebook is not None and self.successor_codebook is not None
+            preds = self.predecessor_codebook[pred_t]  # [S, K, R]
+            succs = self.successor_codebook[succ_t]  # [S, K, R]
         h_proj = self.hidden_projection(hs).reshape(slots, 1, self.rank).astype(preds.dtype)
         scaled = preds * h_proj  # [S, K, R]
         pair_raw = mx.matmul(scaled, succs.transpose(0, 2, 1)).astype(mx.float32)  # [S, K, K]
@@ -978,13 +1096,15 @@ class CoastlineQwen4DFlashDrafter:
         norm: mx.array,
         selector: CandidateSelector,
         quantized_q8: bool = True,
+        quant_mode: Optional[str] = None,
         tap_mode: str = "post_next_hc_mix",
     ) -> None:
         if tap_mode not in VALID_TAP_MODES:
             raise ValueError(f"Unsupported tap_mode={tap_mode!r}; expected one of {VALID_TAP_MODES}")
         self.config = config
         self.tap_mode = str(tap_mode)
-        self.quantized_q8 = bool(quantized_q8)
+        self.quant_mode = str(quant_mode) if quant_mode is not None else ("q8" if quantized_q8 else "bf16")
+        self.quantized_q8 = bool(self.quant_mode == "q8")
         self.fc = fc
         self.hidden_norm = hidden_norm
         self.layers = layers
@@ -999,19 +1119,32 @@ class CoastlineQwen4DFlashDrafter:
         weights: Dict[str, mx.array],
         *,
         quantize_q8: bool = True,
+        quant_mode: Optional[str] = None,
         tap_mode: str = "post_next_hc_mix",
         eval_per_layer: bool = False,
     ) -> "CoastlineQwen4DFlashDrafter":
         """Construct `CoastlineQwen4DFlashDrafter` from an in-memory weight dict (mutates `weights`)."""
-        fc = _LinearProj(weights.pop("fc.weight"), quantize_q8=quantize_q8)
+        if quant_mode is not None:
+            eff_quant = resolve_dflash_quant(quant_mode)
+        elif not quantize_q8:
+            eff_quant = "bf16"
+        else:
+            eff_quant = resolve_dflash_quant()
+        use_quant = eff_quant in ("q8", "q4")
+        linear_bits = 4 if eff_quant == "q4" else 8
+        quant_cb_q8 = eff_quant == "q4"
+
+        fc = _LinearProj(weights.pop("fc.weight"), quantize_q8=use_quant, bits=linear_bits)
         hidden_norm = weights.pop("hidden_norm.weight")
         norm = weights.pop("norm.weight")
-        selector = CandidateSelector.from_weights(weights, config)
+        selector = CandidateSelector.from_weights(
+            weights, config, quantize_codebooks_q8=quant_cb_q8
+        )
 
         layers: List[DFlashDecoderLayer] = []
         for idx in range(config.num_hidden_layers):
             layer = DFlashDecoderLayer.from_weights(
-                weights, idx, config, quantize_q8=quantize_q8
+                weights, idx, config, quantize_q8=use_quant, bits=linear_bits
             )
             if eval_per_layer:
                 mx.eval(layer.arrays())
@@ -1025,7 +1158,8 @@ class CoastlineQwen4DFlashDrafter:
             layers=layers,
             norm=norm,
             selector=selector,
-            quantized_q8=quantize_q8,
+            quantized_q8=(eff_quant == "q8"),
+            quant_mode=eff_quant,
             tap_mode=tap_mode,
         )
         return drafter
@@ -1196,17 +1330,26 @@ def load_qwen4_dflash(
     dflash_dir: str | Path,
     *,
     quantize_q8: bool = True,
+    quant_mode: Optional[str] = None,
     tap_mode: str = "post_next_hc_mix",
     verbose: bool = True,
 ) -> CoastlineQwen4DFlashDrafter:
     """Load `CoastlineQwen4DFlashDrafter` from a local directory or Hugging Face repo ID.
 
     Uses `Path.absolute()` (never `Path.resolve()`) so HF cache symlinks stay intact.
-    When `quantize_q8=True`, 2D draft projections are affine-quantized (`bits=8, group_size=64`)
-    on the fly at load time (~500 MB -> ~250 MB).
+    Respects `COASTLINE_DFLASH_QUANT` (`"q8"` default, `"q4"` = Q4-G64 decoder/fc +
+    Q8-G64 selector codebooks saving ~247 MB RAM, or `"bf16"`). Explicit `quantize_q8=False`
+    keeps `"bf16"` unless `quant_mode` is explicitly specified.
     """
     if tap_mode not in VALID_TAP_MODES:
         raise ValueError(f"Unsupported tap_mode={tap_mode!r}; expected one of {VALID_TAP_MODES}")
+
+    if quant_mode is not None:
+        eff_quant = resolve_dflash_quant(quant_mode)
+    elif not quantize_q8:
+        eff_quant = "bf16"
+    else:
+        eff_quant = resolve_dflash_quant()
 
     t0 = time.perf_counter()
     p = Path(dflash_dir).expanduser().absolute()
@@ -1225,7 +1368,8 @@ def load_qwen4_dflash(
     drafter = CoastlineQwen4DFlashDrafter.from_weights(
         config,
         weights,
-        quantize_q8=quantize_q8,
+        quantize_q8=(eff_quant == "q8"),
+        quant_mode=eff_quant,
         tap_mode=tap_mode,
         eval_per_layer=True,
     )
@@ -1237,7 +1381,11 @@ def load_qwen4_dflash(
 
     if verbose:
         wall = time.perf_counter() - t0
-        q_label = "q8-g64" if quantize_q8 else "bf16"
+        q_label = (
+            "q4-g64+cb-q8"
+            if eff_quant == "q4"
+            else ("q8-g64" if eff_quant == "q8" else "bf16")
+        )
         print(
             f"[Coastline DFlash2] Loaded {p.name} "
             f"({config.num_hidden_layers}L, L={config.block_size}, {q_label}, tap={tap_mode}) "
@@ -1436,6 +1584,7 @@ class DFlashSpecStats:
     """Telemetry for `speculative_stream_generate_qwen4_dflash`."""
 
     prompt_tokens: int = 0
+    uncached_prompt_tokens: int = 0
     generation_tokens: int = 0
     prompt_sec: float = 0.0
     generation_sec: float = 0.0
@@ -1448,6 +1597,7 @@ class DFlashSpecStats:
     lookup_accepted: int = 0
     draft_ms: float = 0.0
     verify_ms: float = 0.0
+    l1_ms: float = 0.0
     rollback_ms: float = 0.0
     active_memory_gb: float = 0.0
     peak_memory_gb: float = 0.0
@@ -1458,8 +1608,18 @@ class DFlashSpecStats:
         return self.dflash_cycles + self.l1_fallback_steps
 
     @property
+    def neural_cycles(self) -> int:
+        return max(0, self.dflash_cycles - self.lookup_cycles)
+
+    @property
+    def mean_neural_draft_ms(self) -> float:
+        nc = self.neural_cycles
+        return self.draft_ms / float(nc) if nc > 0 else 0.0
+
+    @property
     def prompt_tps(self) -> float:
-        return self.prompt_tokens / max(self.prompt_sec, 1e-9)
+        eff_toks = self.uncached_prompt_tokens if self.uncached_prompt_tokens > 0 else self.prompt_tokens
+        return eff_toks / max(self.prompt_sec, 1e-9)
 
     @property
     def generation_tps(self) -> float:
@@ -1486,15 +1646,19 @@ class DFlashSpecStats:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "prompt_tokens": self.prompt_tokens,
+            "uncached_prompt_tokens": self.uncached_prompt_tokens,
             "generation_tokens": self.generation_tokens,
             "prompt_tps": round(self.prompt_tps, 2),
             "generation_tps": round(self.generation_tps, 2),
             "mean_emitted_per_cycle": round(self.mean_emitted_per_cycle, 3),
             "acceptance_rate_pct": round(self.acceptance_rate_pct, 2),
             "draft_ms": round(self.draft_ms, 2),
+            "mean_neural_draft_ms": round(self.mean_neural_draft_ms, 2),
             "verify_ms": round(self.verify_ms, 2),
+            "l1_ms": round(self.l1_ms, 2),
             "rollback_ms": round(self.rollback_ms, 3),
             "dflash_cycles": self.dflash_cycles,
+            "neural_cycles": self.neural_cycles,
             "lookup_cycles": self.lookup_cycles,
             "l1_fallback_steps": self.l1_fallback_steps,
             "total_cycles": self.total_cycles,
@@ -1838,16 +2002,32 @@ def speculative_stream_generate_qwen4_dflash(
     if total_prompt == 0:
         raise ValueError("Prompt must contain at least one token.")
 
-    eff_prefix = max(0, int(prefix_len))
+    eff_prefix = int(prefix_len)
+    if eff_prefix < 0:
+        raise ValueError(f"prefix_len ({eff_prefix}) must be >= 0")
     if eff_prefix >= total_prompt:
         raise ValueError(
             f"prefix_len ({eff_prefix}) must be strictly less than len(prompt_tokens) ({total_prompt})"
+        )
+    if eff_prefix > 0 and cache is None:
+        raise ValueError(
+            f"prefix_len ({eff_prefix}) > 0 requires a pre-populated target cache matching that prefix."
         )
 
     eos_set = set(eos_token_ids) if eos_token_ids is not None else set()
     target_cache = cache if cache is not None else model.make_cache()
     dflash_ring = ring if ring is not None else drafter.make_ring()
 
+    if eff_prefix > 0 and hasattr(target_cache, "offset"):
+        cache_off = int(target_cache.offset)
+        if cache_off != eff_prefix:
+            raise ValueError(
+                f"Target cache offset ({cache_off}) does not match prefix_len ({eff_prefix})."
+            )
+    if dflash_ring.seq_pos > eff_prefix:
+        raise ValueError(
+            f"DFlashKvRing seq_pos ({dflash_ring.seq_pos}) is ahead of prefix_len ({eff_prefix})."
+        )
     # Align ring cursor if a warm target cache was reused without a matching warm ring.
     if eff_prefix > dflash_ring.seq_pos:
         dflash_ring.advance_skipped_prefix(eff_prefix - dflash_ring.seq_pos)
@@ -1857,6 +2037,7 @@ def speculative_stream_generate_qwen4_dflash(
 
     stats = stats_out if stats_out is not None else DFlashSpecStats()
     stats.prompt_tokens = total_prompt
+    stats.uncached_prompt_tokens = total_prompt - eff_prefix
     stats.accepted_hist = [0] * (num_props + 1)
 
     ingested_gen_tokens: List[int] = []
@@ -2152,7 +2333,7 @@ def speculative_stream_generate_qwen4_dflash(
                 if next_tok not in eos_set and (gen_count + 1) < int(max_tokens):
                     _prefetch_engram_tokens(model, target_cache, [next_tok])
                 step_elapsed = time.perf_counter() - t_step0
-                stats.verify_ms += step_elapsed * 1000.0
+                stats.l1_ms += step_elapsed * 1000.0
                 if rad1_ctrl is not None:
                     rad1_ctrl.record_plain_step(step_elapsed)
 
@@ -2409,6 +2590,8 @@ __all__ = [
     "MAX_DEFERRED_DFLASH_TOKENS",
     "DFLASH_SHORTLIST_BASE_SIZE",
     "dflash_shortlist_enabled",
+    "dflash_parallel_topk_enabled",
+    "resolve_dflash_quant",
     "DFlashConfig",
     "DFlashRingSnapshot",
     "DFlashKvRing",

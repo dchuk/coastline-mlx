@@ -29,26 +29,150 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import mlx.core as mx
 import numpy as np
 
+from coastline_mlx._device import is_apple_g13_gpu, resolve_g13_bool_flag
 
-def compute_model_fingerprint(
+# Schema v2 invalidates pre-fix v1 caches (notably Inkling local-ring aliasing snapshots).
+WARM_CACHE_SCHEMA_VERSION: int = 2
+
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV = frozenset({"0", "false", "no", "off"})
+
+
+def _clone_mx_array(arr: mx.array) -> mx.array:
+    """Return an independent MLX array descriptor to prevent cross-object in-place aliasing."""
+    if hasattr(mx, "copy"):
+        return mx.copy(arr)
+    return mx.array(arr)
+
+
+def _resolve_bool_env_safe(env_name: str, *, default: bool) -> bool:
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return bool(default)
+    norm = raw.strip().lower()
+    if norm in ("", "auto"):
+        return bool(default)
+    if norm in _TRUTHY_ENV:
+        return True
+    if norm in _FALSY_ENV:
+        return False
+    return bool(default)
+
+
+def _resolve_g13_flag_safe(env_name: str, *, default_on_g13: bool) -> bool:
+    try:
+        return bool(resolve_g13_bool_flag(env_name, default_on_g13=default_on_g13))
+    except ValueError:
+        return bool(default_on_g13 and is_apple_g13_gpu())
+
+
+def _resolve_prefill_moe_topk_fp(default_top_k: int = 8) -> Union[int, str]:
+    raw = os.environ.get("COASTLINE_PREFILL_MOE_TOPK")
+    if raw is None:
+        return 0
+    norm = raw.strip().lower()
+    if norm in ("", "0", "off", "false", "no", "auto", "none"):
+        return 0
+    try:
+        val = int(norm)
+    except ValueError:
+        return norm
+    if val == 0 or val == int(default_top_k):
+        return 0
+    return val
+
+
+def _resolve_qsa_prefill_budget_fp(default_budget: int = 2048) -> Union[int, str]:
+    raw = os.environ.get("COASTLINE_QSA_PREFILL_BUDGET")
+    if raw is None:
+        return int(default_budget)
+    norm = raw.strip().lower()
+    if norm in ("", "0", "auto", "none"):
+        return int(default_budget)
+    try:
+        val = int(norm)
+    except ValueError:
+        return norm
+    return int(default_budget) if val == 0 else val
+
+
+def _resolve_inkling_sparse_global_prefill_fp() -> Union[int, str]:
+    raw = os.environ.get("COASTLINE_INKLING_SPARSE_GLOBAL_PREFILL")
+    if raw is None:
+        return 0
+    norm = raw.strip().lower()
+    if norm in ("", "auto", "0", "false", "no", "off"):
+        return 0
+    if norm in ("1", "true", "yes", "on"):
+        return 2048
+    try:
+        val = int(norm)
+    except ValueError:
+        return norm
+    if val == 0:
+        return 0
+    if val == 1:
+        return 2048
+    return val
+
+
+def _resolve_qwen4_fused_moe_mma_fp() -> bool:
+    raw = os.environ.get("COASTLINE_QWEN4_FUSED_MOE_MMA")
+    if raw is None or raw.strip().lower() in ("", "auto"):
+        gpu_moe_raw = os.environ.get("COASTLINE_QWEN4_GPU_MOE_PREFILL")
+        if gpu_moe_raw is not None and gpu_moe_raw.strip().lower() in _FALSY_ENV:
+            return False
+    return _resolve_g13_flag_safe("COASTLINE_QWEN4_FUSED_MOE_MMA", default_on_g13=True)
+
+
+def _build_model_fingerprint_parts(
     model: Any,
     *,
     model_id: str = "",
-) -> str:
-    """Compute a deterministic 16-hex fingerprint uniquely identifying model + quant + KV format."""
+    checkpoint_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Assemble the canonical semantic dictionary hashed by `compute_model_fingerprint`."""
     cfg = getattr(model, "config", None)
+    cls_name = type(model).__name__
+    model_id_str = str(model_id)
+    cls_low = cls_name.lower()
+    mid_low = model_id_str.lower()
+
+    is_inkling = (
+        "inkling" in cls_low
+        or "inkling" in mid_low
+        or (cfg is not None and hasattr(cfg, "num_visits"))
+    )
+    is_qwen4 = (
+        "qwen4" in cls_low
+        or "qwen4" in mid_low
+        or (
+            cfg is not None
+            and (
+                hasattr(cfg, "qsa_topk")
+                or hasattr(cfg, "ple_dim")
+                or hasattr(cfg, "engram_vocab_size")
+            )
+        )
+    )
+
+    default_top_k = int(getattr(cfg, "num_experts_per_tok", 8)) if cfg is not None else 8
     parts: Dict[str, Any] = {
-        "cls": type(model).__name__,
-        "model_id": str(model_id),
+        "schema": WARM_CACHE_SCHEMA_VERSION,
+        "cls": cls_name,
+        "model_id": model_id_str,
         "kv_quant": str(getattr(model, "kv_quant", "bf16")),
         "weight_mode": str(getattr(model, "weight_mode", "")),
         "exact_fp16": bool(getattr(model, "exact_fp16", False)),
+        "prefill_moe_topk": _resolve_prefill_moe_topk_fp(default_top_k),
+        "tail_narrow": _resolve_bool_env_safe("COASTLINE_TAIL_NARROW", default=is_inkling),
     }
+
     if cfg is not None:
         for attr in (
             "hidden_size",
@@ -64,6 +188,77 @@ def compute_model_fingerprint(
             val = getattr(cfg, attr, None)
             if val is not None:
                 parts[attr] = val
+
+    # Incorporate checkpoint path / revision identity when available on `model` or explicit kwarg.
+    if checkpoint_id:
+        parts["checkpoint_id"] = str(checkpoint_id)
+    for attr in (
+        "checkpoint_revision",
+        "revision",
+        "checkpoint_path",
+        "weights_path",
+        "model_dir",
+        "_checkpoint_id",
+        "manifest_digest",
+        "checkpoint_weights_bytes",
+    ):
+        val = getattr(model, attr, None)
+        if val is not None:
+            parts[attr] = str(val) if isinstance(val, Path) else val
+
+    engram_table = getattr(model, "engram_table", None)
+    if engram_table is not None:
+        eng_path = getattr(engram_table, "path", None)
+        if eng_path is not None:
+            parts["engram_path"] = str(eng_path)
+        eng_rev = getattr(engram_table, "revision", None)
+        if eng_rev is not None:
+            parts["engram_revision"] = str(eng_rev)
+
+    # Model-family execution semantics that alter computed hidden/KV states.
+    if is_qwen4:
+        parts["qwen4_fp16_prefill"] = _resolve_g13_flag_safe(
+            "COASTLINE_QWEN4_FP16_PREFILL", default_on_g13=True
+        )
+        qsa_sparse = _resolve_g13_flag_safe("COASTLINE_QSA_SPARSE_PREFILL", default_on_g13=False)
+        parts["qsa_sparse_prefill"] = qsa_sparse
+        default_qsa_budget = int(getattr(cfg, "qsa_topk", 2048)) if cfg is not None else 2048
+        parts["qsa_prefill_budget"] = (
+            _resolve_qsa_prefill_budget_fp(default_qsa_budget) if qsa_sparse else 0
+        )
+        q4_moe_mma = _resolve_qwen4_fused_moe_mma_fp()
+        q4_moe_mma_default = bool(is_apple_g13_gpu())
+        if q4_moe_mma != q4_moe_mma_default:
+            parts["qwen4_fused_moe_mma"] = q4_moe_mma
+
+    if is_inkling:
+        parts["inkling_sparse_global_prefill"] = _resolve_inkling_sparse_global_prefill_fp()
+        ink_prefill_mma = _resolve_g13_flag_safe(
+            "COASTLINE_INKLING_FUSED_PREFILL_MMA", default_on_g13=False
+        )
+        if ink_prefill_mma:
+            parts["inkling_fused_prefill_mma"] = True
+        ink_moe_mma = _resolve_g13_flag_safe(
+            "COASTLINE_INKLING_FUSED_MOE_MMA", default_on_g13=False
+        )
+        if ink_moe_mma:
+            parts["inkling_fused_moe_mma"] = True
+
+    return parts
+
+
+def compute_model_fingerprint(
+    model: Any,
+    *,
+    model_id: str = "",
+    checkpoint_id: Optional[str] = None,
+) -> str:
+    """Compute a deterministic 16-hex semantic fingerprint identifying model, checkpoint, KV, and execution flags."""
+    parts = _build_model_fingerprint_parts(
+        model,
+        model_id=model_id,
+        checkpoint_id=checkpoint_id,
+    )
     raw = json.dumps(parts, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -102,8 +297,64 @@ def _get_offset(cache: Any) -> int:
     return 0
 
 
+def _extract_ple_ngram_ctx(
+    ple_dict: Mapping[str, Any],
+    *,
+    tokens: Optional[Sequence[int]] = None,
+    expected_offset: Optional[int] = None,
+) -> Optional[List[List[int]]]:
+    """Extract authoritative Qwen4 Layer-2 PLE trailing n-gram context for serialization.
+
+    When committed `tokens` are available (and batch size == 1), reconstructs the trailing
+    n-gram history directly from `tokens` so GPU-only `ngram_ctx_mx` updates on `metal_nocopy`
+    can never be serialized stale. Otherwise falls back to `ngram_ctx_mx` when `ngram_ctx_gpu_dirty`
+    is set, then CPU `ngram_ctx`.
+    """
+    ng = ple_dict.get("ngram_ctx")
+    ng_mx = ple_dict.get("ngram_ctx_mx")
+    gpu_dirty = bool(ple_dict.get("ngram_ctx_gpu_dirty", False))
+    if ng is None and ng_mx is None:
+        return None
+
+    context_len = 2
+    batch_size = 1
+    if isinstance(ng_mx, mx.array) and len(ng_mx.shape) >= 1:
+        context_len = max(1, int(ng_mx.shape[-1]))
+        batch_size = int(ng_mx.shape[0]) if len(ng_mx.shape) >= 2 else 1
+    elif ng is not None:
+        arr = np.asarray(ng, dtype=np.int64)
+        if arr.ndim >= 1:
+            context_len = max(1, int(arr.shape[-1]))
+        if arr.ndim >= 2:
+            batch_size = int(arr.shape[0])
+
+    if tokens is not None and batch_size == 1:
+        tok_seq = (
+            tokens[: int(expected_offset)]
+            if (expected_offset is not None and len(tokens) >= int(expected_offset))
+            else tokens
+        )
+        if len(tok_seq) >= context_len:
+            return [[int(t) for t in tok_seq[-context_len:]]]
+
+    if gpu_dirty and isinstance(ng_mx, mx.array):
+        mx.eval(ng_mx)
+        return np.asarray(ng_mx, dtype=np.int64).reshape(batch_size, context_len).tolist()
+    if ng is not None:
+        arr = np.asarray(ng, dtype=np.int64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        return arr.tolist()
+    if isinstance(ng_mx, mx.array):
+        mx.eval(ng_mx)
+        return np.asarray(ng_mx, dtype=np.int64).reshape(batch_size, context_len).tolist()
+    return None
+
+
 def serialize_cache_to_tensors(
     cache: Any,
+    *,
+    tokens: Optional[Sequence[int]] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, mx.array]]:
     """Extract compact, exact `(cache_kind, meta_dict, tensor_dict)` from any supported cache.
 
@@ -215,9 +466,13 @@ def serialize_cache_to_tensors(
         ple_meta: Dict[str, Any] = {}
         ple_cache = getattr(cache, "ple_cache", None)
         if isinstance(ple_cache, dict):
-            ng = ple_cache.get("ngram_ctx")
-            if ng is not None:
-                ple_meta["ngram_ctx"] = np.asarray(ng, dtype=np.int64).tolist()
+            ng_list = _extract_ple_ngram_ctx(
+                ple_cache,
+                tokens=tokens,
+                expected_offset=meta["offset"],
+            )
+            if ng_list is not None:
+                ple_meta["ngram_ctx"] = ng_list
             conv_s = ple_cache.get("conv_state")
             if isinstance(conv_s, mx.array):
                 tensors["ple.conv_state"] = mx.contiguous(conv_s)
@@ -231,6 +486,8 @@ def serialize_cache_to_tensors(
 def serialize_snapshot_to_tensors(
     cache: Any,
     snap: Any,
+    *,
+    tokens: Optional[Sequence[int]] = None,
 ) -> Tuple[str, Dict[str, Any], Dict[str, mx.array]]:
     """Serialize an earlier `Qwen4CacheSnapshot` using KV slices from `cache` (zero TTFT cost!).
 
@@ -269,12 +526,12 @@ def serialize_snapshot_to_tensors(
                     for k_name, arr in kv.to_disk_arrays(offset=int(s_off)).items():
                         tensors[f"kv.{i}.{k_name}"] = mx.contiguous(arr)
             elif is_ring:
-                k_src = s_k if s_k is not None else kv.k
-                v_src = s_v if s_v is not None else kv.v
                 keep = w if s_off >= w else int(s_off)
                 if keep > 0:
-                    tensors[f"kv.{i}.k"] = mx.contiguous(k_src[:keep])
-                    tensors[f"kv.{i}.v"] = mx.contiguous(v_src[:keep])
+                    if s_k is None or s_v is None:
+                        raise ValueError(f"Missing local-ring snapshot tensors for Inkling visit {i}")
+                    tensors[f"kv.{i}.k"] = mx.contiguous(s_k[:keep])
+                    tensors[f"kv.{i}.v"] = mx.contiguous(s_v[:keep])
             else:
                 if s_off > 0:
                     tensors[f"kv.{i}.k"] = mx.contiguous(kv.k[: int(s_off)])
@@ -337,9 +594,13 @@ def serialize_snapshot_to_tensors(
         meta["idx"] = idx_meta
 
         ple_meta: Dict[str, Any] = {}
-        ng = snap.ple_state.get("ngram_ctx")
-        if ng is not None:
-            ple_meta["ngram_ctx"] = np.asarray(ng, dtype=np.int64).tolist()
+        ng_list = _extract_ple_ngram_ctx(
+            snap.ple_state,
+            tokens=tokens,
+            expected_offset=off,
+        )
+        if ng_list is not None:
+            ple_meta["ngram_ctx"] = ng_list
         conv_s = snap.ple_state.get("conv_state")
         if isinstance(conv_s, mx.array):
             tensors["ple.conv_state"] = mx.contiguous(conv_s)
@@ -362,10 +623,30 @@ def deserialize_tensors_into_cache(
     if cache_kind == "inkling2":
         if not _is_inkling2_cache(cache):
             raise ValueError("Target cache is not a CoastlineInkling2Cache")
-        visits_meta = meta["visits"]
-        if len(visits_meta) != len(cache.kv):
-            raise ValueError(f"Visit count mismatch: {len(visits_meta)} vs {len(cache.kv)}")
+        if expected_off < 0:
+            raise ValueError(f"Invalid Inkling restored offset: {expected_off}")
+        visits_meta = meta.get("visits")
+        if not isinstance(visits_meta, list) or len(visits_meta) != len(cache.kv):
+            raise ValueError(
+                f"Visit count mismatch: {len(visits_meta) if isinstance(visits_meta, list) else 'invalid'} "
+                f"vs {len(cache.kv)}"
+            )
+        n_visits = len(cache.kv)
+        if (
+            len(cache.k_conv) != n_visits
+            or len(cache.v_conv) != n_visits
+            or len(cache.attn_conv) != n_visits
+            or len(cache.mlp_conv) != n_visits
+        ):
+            raise ValueError("Target Inkling2 cache conv list lengths do not match visit count")
+
+        valid_conv_dtypes = (mx.float32, mx.bfloat16, mx.float16)
+        validated: List[Tuple[int, int, int, bool, bool, Optional[mx.array], Optional[mx.array], Dict[str, mx.array], mx.array, mx.array, mx.array, mx.array]] = []
+
+        # Phase 1: Fail-closed validation across ALL visits before mutating cache.
         for i, vm in enumerate(visits_meta):
+            if not isinstance(vm, dict):
+                raise ValueError(f"Visit {i} metadata is not a dict")
             kv = cache.kv[i]
             off = int(vm["offset"])
             w = int(vm["window"])
@@ -373,45 +654,128 @@ def deserialize_tensors_into_cache(
             ptr = int(vm["ring_ptr"])
             kv_fmt = str(vm.get("kv_fmt", "fp16"))
             is_tq4 = hasattr(kv, "from_disk_arrays")
+
+            if off < 0:
+                raise ValueError(f"Visit {i} has negative offset={off}")
+            if off != expected_off:
+                raise ValueError(
+                    f"Inconsistent Inkling visit {i} offset: {off} != expected {expected_off}"
+                )
             if (kv_fmt == "tq4") != is_tq4:
-                raise ValueError(f"Visit {i} KV format mismatch: disk={kv_fmt}, cache={'tq4' if is_tq4 else 'fp16'}")
-            if bool(kv.is_ring) != is_ring or (is_ring and int(kv.window) != w):
-                raise ValueError(f"Visit {i} ring/window mismatch")
-            kv.offset = off
-            kv.ring_ptr = ptr
+                raise ValueError(
+                    f"Visit {i} KV format mismatch: disk={kv_fmt}, cache={'tq4' if is_tq4 else 'fp16'}"
+                )
+            if bool(kv.is_ring) != is_ring:
+                raise ValueError(f"Visit {i} ring/window mismatch: is_ring={is_ring} vs {kv.is_ring}")
+            if is_ring:
+                if int(kv.window) != w or w <= 0:
+                    raise ValueError(
+                        f"Visit {i} ring/window mismatch: window={w} vs {kv.window}"
+                    )
+                if not (0 <= ptr < w):
+                    raise ValueError(
+                        f"Visit {i} ring_ptr out of bounds: {ptr} not in [0, {w})"
+                    )
+            else:
+                if ptr != 0:
+                    raise ValueError(f"Visit {i} non-ring visit has non-zero ring_ptr={ptr}")
+
+            k_t: Optional[mx.array] = None
+            v_t: Optional[mx.array] = None
+            tq4_sub: Dict[str, mx.array] = {}
             if is_tq4:
+                if "use_qjl" in vm and bool(vm["use_qjl"]) != bool(getattr(kv, "use_qjl", False)):
+                    raise ValueError(
+                        f"Visit {i} TQ4 use_qjl mismatch: disk={vm['use_qjl']} vs cache={getattr(kv, 'use_qjl', False)}"
+                    )
                 if off > 0:
                     prefix = f"kv.{i}."
-                    sub = {k[len(prefix) :]: v for k, v in tensors.items() if k.startswith(prefix)}
-                    kv.from_disk_arrays(sub, off)
-                else:
-                    kv.offset = 0
-            elif is_ring:
-                keep = w if off >= w else off
+                    tq4_sub = {k[len(prefix) :]: v for k, v in tensors.items() if k.startswith(prefix)}
+                    for req_k in ("k_codes", "k_scales", "v_codes", "v_scales"):
+                        if req_k not in tq4_sub:
+                            raise ValueError(f"Visit {i} missing required TQ4 tensor 'kv.{i}.{req_k}'")
+            else:
+                keep = (w if off >= w else off) if is_ring else off
                 if keep > 0:
-                    k_t = tensors[f"kv.{i}.k"]
-                    v_t = tensors[f"kv.{i}.v"]
-                    if keep == w:
-                        kv.k = k_t
-                        kv.v = v_t
-                    else:
-                        kv.k = mx.zeros((w, kv.n_kv, kv.head_dim), dtype=k_t.dtype)
-                        kv.v = mx.zeros((w, kv.n_kv, kv.head_dim), dtype=v_t.dtype)
+                    k_key = f"kv.{i}.k"
+                    v_key = f"kv.{i}.v"
+                    if k_key not in tensors or v_key not in tensors:
+                        raise ValueError(f"Visit {i} missing FP16 KV tensors '{k_key}'/'{v_key}'")
+                    k_t = tensors[k_key]
+                    v_t = tensors[v_key]
+                    exp_shape = (keep, int(kv.n_kv), int(kv.head_dim))
+                    if tuple(int(s) for s in k_t.shape) != exp_shape or k_t.dtype != mx.float16:
+                        raise ValueError(
+                            f"Visit {i} invalid k tensor shape/dtype: got {k_t.shape}/{k_t.dtype}, "
+                            f"expected {exp_shape}/float16"
+                        )
+                    if tuple(int(s) for s in v_t.shape) != exp_shape or v_t.dtype != mx.float16:
+                        raise ValueError(
+                            f"Visit {i} invalid v tensor shape/dtype: got {v_t.shape}/{v_t.dtype}, "
+                            f"expected {exp_shape}/float16"
+                        )
+
+            conv_arrs: List[mx.array] = []
+            for cname, expected_conv in (
+                ("k_conv", cache.k_conv[i]),
+                ("v_conv", cache.v_conv[i]),
+                ("attn_conv", cache.attn_conv[i]),
+                ("mlp_conv", cache.mlp_conv[i]),
+            ):
+                ckey = f"{cname}.{i}"
+                if ckey not in tensors:
+                    raise ValueError(f"Visit {i} missing convolution tensor '{ckey}'")
+                carr = tensors[ckey]
+                exp_cshape = tuple(int(s) for s in expected_conv.shape)
+                if tuple(int(s) for s in carr.shape) != exp_cshape:
+                    raise ValueError(
+                        f"Visit {i} invalid '{ckey}' shape: got {carr.shape}, expected {exp_cshape}"
+                    )
+                if carr.dtype not in valid_conv_dtypes:
+                    raise ValueError(
+                        f"Visit {i} invalid '{ckey}' dtype: got {carr.dtype}, expected floating point"
+                    )
+                conv_arrs.append(carr)
+
+            validated.append(
+                (i, off, ptr, is_ring, is_tq4, k_t, v_t, tq4_sub, conv_arrs[0], conv_arrs[1], conv_arrs[2], conv_arrs[3])
+            )
+
+        # Phase 2: Hydrate cache cleanly (cloning full-window ring buffers to avoid aliasing `tensors`).
+        for i, off, ptr, is_ring, is_tq4, k_t, v_t, tq4_sub, kc, vc, ac, mc in validated:
+            kv = cache.kv[i]
+            if is_tq4:
+                if off > 0:
+                    kv.from_disk_arrays(tq4_sub, off)
+                else:
+                    kv.from_disk_arrays({}, 0)
+            elif is_ring:
+                w = int(kv.window)
+                keep = w if off >= w else off
+                if keep == w and k_t is not None and v_t is not None:
+                    kv.k = _clone_mx_array(mx.contiguous(k_t))
+                    kv.v = _clone_mx_array(mx.contiguous(v_t))
+                else:
+                    kv.k = mx.zeros((w, kv.n_kv, kv.head_dim), dtype=mx.float16)
+                    kv.v = mx.zeros((w, kv.n_kv, kv.head_dim), dtype=mx.float16)
+                    if keep > 0 and k_t is not None and v_t is not None:
                         kv.k[:keep] = k_t
                         kv.v[:keep] = v_t
+                kv.offset = off
+                kv.ring_ptr = ptr
             else:
-                if off > 0:
-                    k_t = tensors[f"kv.{i}.k"]
-                    v_t = tensors[f"kv.{i}.v"]
-                    cap = max(kv.STEP, ((off + kv.STEP - 1) // kv.STEP) * kv.STEP)
-                    kv.k = mx.zeros((cap, kv.n_kv, kv.head_dim), dtype=k_t.dtype)
-                    kv.v = mx.zeros((cap, kv.n_kv, kv.head_dim), dtype=v_t.dtype)
+                cap = max(kv.STEP, ((max(off, 1) + kv.STEP - 1) // kv.STEP) * kv.STEP)
+                kv.k = mx.zeros((cap, kv.n_kv, kv.head_dim), dtype=mx.float16)
+                kv.v = mx.zeros((cap, kv.n_kv, kv.head_dim), dtype=mx.float16)
+                if off > 0 and k_t is not None and v_t is not None:
                     kv.k[:off] = k_t
                     kv.v[:off] = v_t
-            cache.k_conv[i] = tensors[f"k_conv.{i}"]
-            cache.v_conv[i] = tensors[f"v_conv.{i}"]
-            cache.attn_conv[i] = tensors[f"attn_conv.{i}"]
-            cache.mlp_conv[i] = tensors[f"mlp_conv.{i}"]
+                kv.offset = off
+                kv.ring_ptr = 0
+            cache.k_conv[i] = kc
+            cache.v_conv[i] = vc
+            cache.attn_conv[i] = ac
+            cache.mlp_conv[i] = mc
         if _get_offset(cache) != expected_off:
             raise ValueError(f"Inkling restored offset mismatch: {_get_offset(cache)} != {expected_off}")
         return
@@ -503,7 +867,11 @@ def deserialize_tensors_into_cache(
             ple_meta = meta.get("ple", {})
             if "ngram_ctx" in ple_meta:
                 ng = np.asarray(ple_meta["ngram_ctx"], dtype=np.int64)
-                ple_cache["ngram_ctx"] = ng
+                if ng.ndim == 1:
+                    ng = ng.reshape(1, -1)
+                if ng.ndim != 2 or ng.shape[0] < 1 or ng.shape[1] < 1:
+                    raise ValueError(f"Invalid PLE ngram_ctx shape: {ng.shape}")
+                ple_cache["ngram_ctx"] = ng.copy()
                 ple_cache["ngram_ctx_mx"] = mx.array(ng, dtype=mx.int64)
                 ple_cache["ngram_ctx_gpu_dirty"] = False
             if ple_meta.get("has_conv"):
@@ -511,6 +879,150 @@ def deserialize_tensors_into_cache(
 
     if _get_offset(cache) != expected_off:
         raise ValueError(f"Restored cache offset mismatch: {_get_offset(cache)} != {expected_off}")
+
+
+def _estimate_serialized_bytes(cache: Any, *, snapshot: Optional[Any] = None) -> int:
+    """Estimate serialized payload bytes without slicing, copying, or evaluating any tensors."""
+    total = 0
+    try:
+        if _is_inkling2_cache(cache):
+            if snapshot is not None and getattr(snapshot, "inkling_state", None) is not None:
+                ist = snapshot.inkling_state
+                for i, (s_off, _s_ptr, s_k, s_v) in enumerate(ist.get("kv_meta", ())):
+                    kv = cache.kv[i]
+                    off = max(0, int(s_off))
+                    if hasattr(kv, "to_disk_arrays"):
+                        if off > 0:
+                            c_dim = int(kv.head_dim) // 2
+                            s_dim = max(1, int(kv.head_dim) // 64)
+                            row_b = int(kv.n_kv) * (2 * c_dim + 2 * s_dim * 2)
+                            if getattr(kv, "use_qjl", False):
+                                row_b += int(kv.n_kv) * ((int(kv.head_dim) // 32) * 4 + s_dim * 2)
+                            total += off * row_b
+                    elif bool(kv.is_ring):
+                        w = int(kv.window)
+                        keep = w if off >= w else off
+                        if keep > 0:
+                            k_src = s_k if s_k is not None else kv.k
+                            v_src = s_v if s_v is not None else kv.v
+                            total += keep * int(kv.n_kv) * int(kv.head_dim) * (
+                                int(k_src.dtype.size) + int(v_src.dtype.size)
+                            )
+                    elif off > 0:
+                        total += off * int(kv.n_kv) * int(kv.head_dim) * (
+                            int(kv.k.dtype.size) + int(kv.v.dtype.size)
+                        )
+                for key in ("k_conv", "v_conv", "attn_conv", "mlp_conv"):
+                    for arr in ist.get(key, ()):
+                        if isinstance(arr, mx.array):
+                            total += int(arr.nbytes)
+                return total
+
+            for i, kv in enumerate(cache.kv):
+                off = max(0, int(kv.offset))
+                if hasattr(kv, "to_disk_arrays"):
+                    if off > 0:
+                        c_dim = int(kv.head_dim) // 2
+                        s_dim = max(1, int(kv.head_dim) // 64)
+                        row_b = int(kv.n_kv) * (2 * c_dim + 2 * s_dim * 2)
+                        if getattr(kv, "use_qjl", False):
+                            row_b += int(kv.n_kv) * ((int(kv.head_dim) // 32) * 4 + s_dim * 2)
+                        total += off * row_b
+                elif bool(kv.is_ring):
+                    w = int(kv.window)
+                    keep = w if off >= w else off
+                    if keep > 0:
+                        total += keep * int(kv.n_kv) * int(kv.head_dim) * (
+                            int(kv.k.dtype.size) + int(kv.v.dtype.size)
+                        )
+                elif off > 0:
+                    total += off * int(kv.n_kv) * int(kv.head_dim) * (
+                        int(kv.k.dtype.size) + int(kv.v.dtype.size)
+                    )
+                for arr in (cache.k_conv[i], cache.v_conv[i], cache.attn_conv[i], cache.mlp_conv[i]):
+                    if isinstance(arr, mx.array):
+                        total += int(arr.nbytes)
+            return total
+
+        is_qwen4 = hasattr(cache, "layer_caches")
+        layer_caches = cache.layer_caches if is_qwen4 else list(cache)
+        snap_off = int(snapshot.offset) if snapshot is not None else _get_offset(cache)
+        for i, c in enumerate(layer_caches):
+            if _is_gdn_cache(c):
+                arrs = snapshot.gdn_states.get(i, []) if snapshot is not None else c.cache
+                for arr in arrs:
+                    if isinstance(arr, mx.array):
+                        total += int(arr.nbytes)
+            elif _is_tq4_cache(c):
+                off = (
+                    int(snapshot.attn_offsets.get(i, snap_off))
+                    if snapshot is not None
+                    else int(c.offset)
+                )
+                if off > 0 and c.k_codes is not None:
+                    cap = max(1, int(c.k_codes.shape[2]))
+                    frac = min(off, cap) / cap
+                    total += int(
+                        (
+                            int(c.k_codes.nbytes)
+                            + int(c.k_scales.nbytes)
+                            + int(c.v_codes.nbytes)
+                            + int(c.v_scales.nbytes)
+                        )
+                        * frac
+                    )
+            elif _is_kv_cache(c):
+                off = (
+                    int(snapshot.attn_offsets.get(i, snap_off))
+                    if snapshot is not None
+                    else int(c.offset)
+                )
+                if off > 0 and c.keys is not None and c.values is not None:
+                    cap = max(1, int(c.keys.shape[2]))
+                    frac = min(off, cap) / cap
+                    total += int((int(c.keys.nbytes) + int(c.values.nbytes)) * frac)
+
+        if is_qwen4:
+            idx_caches = getattr(cache, "idx_caches", None) or {}
+            if snapshot is not None:
+                for lidx, (n_pooled, part, pend) in snapshot.idx_states.items():
+                    d = idx_caches.get(lidx)
+                    pk = d.get("pooled_keys") if isinstance(d, dict) else None
+                    if int(n_pooled) > 0 and isinstance(pk, mx.array):
+                        cap = max(1, int(pk.shape[1]))
+                        total += int(int(pk.nbytes) * (min(int(n_pooled), cap) / cap))
+                    if isinstance(part, mx.array):
+                        total += int(part.nbytes)
+                    for ch in pend:
+                        if isinstance(ch, mx.array):
+                            total += int(ch.nbytes)
+                conv_s = snapshot.ple_state.get("conv_state")
+                if isinstance(conv_s, mx.array):
+                    total += int(conv_s.nbytes)
+            else:
+                if isinstance(idx_caches, dict):
+                    for d in idx_caches.values():
+                        if not isinstance(d, dict):
+                            continue
+                        n_pooled = int(d.get("n_pooled", 0))
+                        pk = d.get("pooled_keys")
+                        if n_pooled > 0 and isinstance(pk, mx.array):
+                            cap = max(1, int(pk.shape[1]))
+                            total += int(int(pk.nbytes) * (min(n_pooled, cap) / cap))
+                        part = d.get("partial_keys")
+                        if isinstance(part, mx.array):
+                            total += int(part.nbytes)
+                        for ch in d.get("pending_chunks") or ():
+                            if isinstance(ch, mx.array):
+                                total += int(ch.nbytes)
+                ple_cache = getattr(cache, "ple_cache", None)
+                if isinstance(ple_cache, dict):
+                    conv_s = ple_cache.get("conv_state")
+                    if isinstance(conv_s, mx.array):
+                        total += int(conv_s.nbytes)
+    except Exception:
+        return max(0, total)
+    return max(0, total)
 
 
 @dataclass
@@ -536,24 +1048,33 @@ class WarmDiskCache:
         max_disk_bytes: int = 4 * 1024**3,
         min_tokens: int = 64,
         max_queue_size: int = 16,
+        max_pending_bytes: int = 1024**3,
     ) -> None:
         self.root = Path(cache_dir).expanduser().resolve() / str(fingerprint)
         self.root.mkdir(parents=True, exist_ok=True)
         self.fingerprint = str(fingerprint)
         self.max_disk_bytes = max(64 * 1024**2, int(max_disk_bytes))
         self.min_tokens = max(1, int(min_tokens))
+        self.max_queue_size = max(1, int(max_queue_size))
+        self.max_pending_bytes = max(1, int(max_pending_bytes))
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._entries: Dict[str, _DiskEntry] = {}
         self._pending: Dict[str, Tuple[List[int], float]] = {}
+        self._in_progress_keys: Set[str] = set()
+        self._pending_bytes: int = 0
+        self._queued_count: int = 0
+        self._dropped_writes: int = 0
+        self._closed: bool = False
         self._disk_hits: int = 0
         self._disk_writes: int = 0
         self._disk_evictions: int = 0
 
-        self._write_q: queue.Queue[Optional[Tuple[str, List[int], str, Dict[str, Any], Dict[str, mx.array]]]] = (
-            queue.Queue(maxsize=max(4, int(max_queue_size)))
-        )
+        # +1 slot reserved for the `None` shutdown sentinel so `close()` never blocks on a full queue.
+        self._write_q: queue.Queue[
+            Optional[Tuple[str, List[int], str, Dict[str, Any], Dict[str, mx.array], int]]
+        ] = queue.Queue(maxsize=self.max_queue_size + 1)
         self._writer = threading.Thread(
             target=self._writer_loop, name="coastline-warm-disk", daemon=True
         )
@@ -564,6 +1085,8 @@ class WarmDiskCache:
         for jp in self.root.glob("*.json"):
             try:
                 data = json.loads(jp.read_text(encoding="utf-8"))
+                if int(data.get("schema", 1)) != WARM_CACHE_SCHEMA_VERSION:
+                    continue
                 if data.get("fingerprint") != self.fingerprint:
                     continue
                 key = jp.stem
@@ -608,10 +1131,18 @@ class WarmDiskCache:
         while True:
             item = self._write_q.get()
             if item is None:
+                item = None
                 self._write_q.task_done()
                 break
-            key, tokens, cache_kind, meta, tensors = item
+            key: Optional[str] = None
+            tokens: Any = None
+            cache_kind: Any = None
+            meta: Any = None
+            tensors: Any = None
+            payload: Any = None
+            reserved_bytes = 0
             try:
+                key, tokens, cache_kind, meta, tensors, reserved_bytes = item
                 sp = self.root / f"{key}.safetensors"
                 jp = self.root / f"{key}.json"
                 tmp_sp = self.root / f".{key}.{os.getpid()}.tmp.safetensors"
@@ -619,6 +1150,7 @@ class WarmDiskCache:
                 mx.save_safetensors(str(tmp_sp), tensors)
                 now = time.time()
                 payload = {
+                    "schema": WARM_CACHE_SCHEMA_VERSION,
                     "fingerprint": self.fingerprint,
                     "cache_kind": cache_kind,
                     "tokens": tokens,
@@ -646,10 +1178,27 @@ class WarmDiskCache:
                     self._cond.notify_all()
             except Exception:
                 # Best-effort disk persistence; never crash inference.
+                if key is not None:
+                    try:
+                        (self.root / f".{key}.{os.getpid()}.tmp.safetensors").unlink(missing_ok=True)
+                        (self.root / f".{key}.{os.getpid()}.tmp.json").unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 with self._cond:
-                    self._pending.pop(key, None)
+                    if key is not None:
+                        self._pending.pop(key, None)
                     self._cond.notify_all()
             finally:
+                with self._cond:
+                    self._pending_bytes = max(0, self._pending_bytes - reserved_bytes)
+                    self._queued_count = max(0, self._queued_count - 1)
+                    self._cond.notify_all()
+                # Release all tensor/payload references BEFORE blocking on next `_write_q.get()`.
+                item = None
+                tokens = None
+                meta = None
+                tensors = None
+                payload = None
                 self._write_q.task_done()
 
     def save_async(self, tokens: Sequence[int], cache: Any, *, snapshot: Optional[Any] = None) -> bool:
@@ -658,33 +1207,76 @@ class WarmDiskCache:
         if len(tok_list) < self.min_tokens:
             return False
         key = _tokens_hash(tok_list)
+        est_bytes = _estimate_serialized_bytes(cache, snapshot=snapshot)
+
+        # Reserve queue slot & byte budget BEFORE serializing/evaluating tensors so oversize or
+        # full queues never materialize gigabytes of tensors only to discard them.
         with self._lock:
+            if self._closed:
+                return False
             if key in self._entries:
                 self._entries[key].last_used = time.time()
                 return False
-            if key in self._pending:
+            if key in self._pending or key in self._in_progress_keys:
                 return False
+            if self._queued_count >= self.max_queue_size:
+                self._dropped_writes += 1
+                return False
+            if self._pending_bytes + est_bytes > self.max_pending_bytes:
+                self._dropped_writes += 1
+                return False
+            self._queued_count += 1
+            self._pending_bytes += est_bytes
+            self._in_progress_keys.add(key)
+
+        reserved_bytes = est_bytes
+        enqueued = False
         try:
             if snapshot is not None:
-                cache_kind, meta, tensors = serialize_snapshot_to_tensors(cache, snapshot)
+                cache_kind, meta, tensors = serialize_snapshot_to_tensors(
+                    cache, snapshot, tokens=tok_list
+                )
             else:
-                cache_kind, meta, tensors = serialize_cache_to_tensors(cache)
+                cache_kind, meta, tensors = serialize_cache_to_tensors(
+                    cache, tokens=tok_list
+                )
             if tensors:
                 mx.eval(*tensors.values())
+            actual_bytes = sum(int(t.nbytes) for t in tensors.values())
+            with self._lock:
+                self._in_progress_keys.discard(key)
+                if self._closed:
+                    return False
+                if key in self._entries:
+                    self._entries[key].last_used = time.time()
+                    return False
+                if key in self._pending:
+                    return False
+                delta = actual_bytes - reserved_bytes
+                if delta > 0 and (self._pending_bytes + delta > self.max_pending_bytes):
+                    self._dropped_writes += 1
+                    return False
+                self._pending_bytes = max(0, self._pending_bytes + delta)
+                reserved_bytes = actual_bytes
+                try:
+                    self._write_q.put_nowait(
+                        (key, tok_list, cache_kind, meta, tensors, reserved_bytes)
+                    )
+                except queue.Full:
+                    self._dropped_writes += 1
+                    return False
+                self._pending[key] = (tok_list, time.time())
+                enqueued = True
+                return True
         except Exception:
             return False
-        with self._lock:
-            if key in self._entries:
-                self._entries[key].last_used = time.time()
-                return False
-            if key in self._pending:
-                return False
-            try:
-                self._write_q.put_nowait((key, tok_list, cache_kind, meta, tensors))
-            except queue.Full:
-                return False
-            self._pending[key] = (tok_list, time.time())
-            return True
+        finally:
+            if not enqueued:
+                with self._cond:
+                    self._in_progress_keys.discard(key)
+                    self._queued_count = max(0, self._queued_count - 1)
+                    self._pending_bytes = max(0, self._pending_bytes - reserved_bytes)
+                    self._cond.notify_all()
 
     def find_longest_prefix(
         self,
@@ -777,15 +1369,42 @@ class WarmDiskCache:
         while self._write_q.unfinished_tasks > 0 and time.monotonic() < deadline:
             time.sleep(0.01)
 
+    def close(self, timeout: float = 5.0) -> None:
+        """Idempotently flush pending writes, stop the background writer thread, and join it."""
+        with self._cond:
+            already_closed = self._closed
+            self._closed = True
+            self._cond.notify_all()
+        if not already_closed:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while True:
+                rem = deadline - time.monotonic()
+                try:
+                    self._write_q.put(None, timeout=max(0.01, min(0.1, rem)))
+                    break
+                except queue.Full:
+                    if time.monotonic() >= deadline:
+                        break
+        if self._writer.is_alive() and threading.current_thread() is not self._writer:
+            self._writer.join(timeout=max(0.0, float(timeout)))
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Alias for `close(timeout=timeout)`."""
+        self.close(timeout=timeout)
+
     def stats(self) -> Dict[str, Any]:
         with self._lock:
             return {
-                "enabled": True,
+                "enabled": not self._closed,
+                "schema": WARM_CACHE_SCHEMA_VERSION,
                 "entries": len(self._entries),
                 "disk_mb": round(sum(e.nbytes for e in self._entries.values()) / 1e6, 2),
                 "disk_hits": self._disk_hits,
                 "disk_writes": self._disk_writes,
                 "disk_evictions": self._disk_evictions,
+                "pending_bytes": self._pending_bytes,
+                "dropped_writes": self._dropped_writes,
+                "closed": self._closed,
             }
 
 
@@ -962,6 +1581,7 @@ def get_macos_memory_stats() -> Dict[str, Any]:
 
 
 __all__ = [
+    "WARM_CACHE_SCHEMA_VERSION",
     "compute_model_fingerprint",
     "serialize_cache_to_tensors",
     "serialize_snapshot_to_tensors",

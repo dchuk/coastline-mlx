@@ -11,14 +11,107 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
+_CLI_SUBCOMMANDS = frozenset({"serve", "chat", "generate", "bench"})
+_CLI_VALUE_FLAGS = frozenset(
+    {
+        # Common model args
+        "--engram-mode",
+        "--kv-quant",
+        "--dflash-dir",
+        "--speculative",
+        "--mtp-model",
+        "--mtp-steps",
+        "--mtp-shortlist",
+        "--mtp-dynamic",
+        "--mtp-conf-thresh",
+        "--mtp-k-min",
+        "--mtp-k-max",
+        "--max-cache-gb",
+        # serve
+        "--host",
+        "--port",
+        "--served-model-name",
+        "--default-max-tokens",
+        "--session-slots",
+        "--cache-dir",
+        "--max-disk-gb",
+        "--thinking-budget",
+        "--api-key",
+        "--cors-origin",
+        "--models",
+        # chat / generate
+        "--prompt",
+        "--system",
+        "--max-tokens",
+        "--temp",
+        "--top-p",
+        "--top-k",
+        "--presence-penalty",
+        "--seed",
+        "--reasoning-effort",
+        # bench
+        "--pp-len",
+        "--tg-len",
+        "--json-out",
+    }
+)
+
+
+def _extract_cli_model_targets(argv: Sequence[str]) -> List[str]:
+    """Extract ONLY positional model arguments and `--models` entries from raw CLI argv."""
+    targets: List[str] = []
+    seen_subcommand = False
+    positional_only = False
+    i = 0
+    n = len(argv)
+    while i < n:
+        raw = str(argv[i])
+        i += 1
+        if positional_only:
+            if not seen_subcommand and raw in _CLI_SUBCOMMANDS:
+                seen_subcommand = True
+                continue
+            targets.append(raw)
+            continue
+        if raw == "--":
+            positional_only = True
+            continue
+        if raw.startswith("-"):
+            if "=" in raw:
+                flag, val = raw.split("=", 1)
+                if flag == "--models":
+                    targets.extend(p.strip() for p in val.split(",") if p.strip())
+                continue
+            if raw == "--models":
+                if i < n:
+                    val = str(argv[i])
+                    i += 1
+                    targets.extend(p.strip() for p in val.split(",") if p.strip())
+                continue
+            if raw in _CLI_VALUE_FLAGS:
+                # Skip value belonging to a non-model option (--prompt, --system, --api-key, etc.).
+                if i < n:
+                    i += 1
+                continue
+            continue
+        if not seen_subcommand and raw in _CLI_SUBCOMMANDS:
+            seen_subcommand = True
+            continue
+        targets.append(raw)
+    return targets
+
+
 def _maybe_apply_inkling_cb_boost(argv: Optional[Sequence[str]] = None) -> bool:
     """Apply M1 Pro G13 MLX command-buffer boost ONLY when invoking Inkling (pre-MLX import).
 
+    Inspects ONLY positional model arguments and `--models` entries (ignoring values after
+    `--prompt`, `--system`, `--host`, `--api-key`, `--served-model-name`, etc.).
     Benchmarked +20.4% decode speedup on Inkling-2-Mini (11.3 -> 13.6 tok/s), while
     regressing Qwen4 (-8.7%) and Loyal (-3.2%). Respects explicit user env overrides.
     """
     args_seq = sys.argv[1:] if argv is None else argv
-    if any("inkling" in str(a).lower() for a in args_seq):
+    targets = _extract_cli_model_targets(args_seq)
+    if any("inkling" in t.lower() for t in targets):
         os.environ.setdefault("MLX_MAX_OPS_PER_BUFFER", "400")
         os.environ.setdefault("MLX_MAX_MB_PER_BUFFER", "1048576")
         return True
@@ -459,7 +552,7 @@ def _stream_single_turn(
                 top_k=args.top_k,
                 eos_token_ids=eos_ids,
             )
-    elif isinstance(drafter, CoastlineQwen4DFlashDrafter):
+    elif isinstance(drafter, CoastlineQwen4DFlashDrafter) and eff_presence == 0.0:
         spec_stats = DFlashSpecStats()
         gen_iter = speculative_stream_generate_qwen4_dflash(
             model,
@@ -473,7 +566,7 @@ def _stream_single_turn(
             adaptive_l1=(str(args.speculative).lower() == "auto"),
             stats_out=spec_stats,
         )
-    elif drafter is not None:
+    elif drafter is not None and not isinstance(drafter, CoastlineQwen4DFlashDrafter):
         spec_stats = SpeculativeStats()
         gen_iter = speculative_stream_generate(
             model,
@@ -547,7 +640,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     def _make_loader(model_spec: str):
         def _load() -> tuple[Any, Any, Any, set[int]]:
-            model, drafter, tokenizer, eos_ids, _, _ = load_model_and_tokenizer(
+            model, drafter, tokenizer, eos_ids, manifest, model_dir = load_model_and_tokenizer(
                 model_spec,
                 use_mtp=args.use_mtp,
                 speculative=args.speculative,
@@ -558,6 +651,18 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 kv_quant=args.kv_quant,
                 verbose=True,
             )
+            if getattr(model, "checkpoint_path", None) is None and model_dir is not None:
+                try:
+                    setattr(model, "checkpoint_path", str(model_dir))
+                except Exception:
+                    pass
+            if getattr(model, "checkpoint_weights_bytes", None) is None and isinstance(manifest, dict):
+                w_bytes = manifest.get("weights_bytes") or (manifest.get("audit") or {}).get("total_bytes")
+                if w_bytes is not None:
+                    try:
+                        setattr(model, "checkpoint_weights_bytes", int(w_bytes))
+                    except Exception:
+                        pass
             return model, drafter, tokenizer, eos_ids
 
         return _load

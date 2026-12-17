@@ -46,6 +46,11 @@ def qwen4_fused_moe_mma_enabled() -> bool:
     return resolve_g13_bool_flag("COASTLINE_QWEN4_FUSED_MOE_MMA", default_on_g13=True)
 
 
+def qwen4_moe_var_tiles_enabled() -> bool:
+    """Return True when `COASTLINE_QWEN4_MOE_VAR_TILES` is enabled (`BM=32` + `BM=16` tails; auto -> True on G13)."""
+    return resolve_g13_bool_flag("COASTLINE_QWEN4_MOE_VAR_TILES", default_on_g13=True)
+
+
 def _safe_fp16(x: mx.array) -> mx.array:
     """Cast `x` to `mx.float16` with finite range clamping (`[-65280, 65280]`, exact in BF16/FP16/FP32)."""
     if x.dtype == mx.float16:
@@ -1046,6 +1051,790 @@ def cquant_moe_prefill_mma_down_soa(
     )[0]
 
 
+@functools.lru_cache(maxsize=None)
+def _get_moe_prefill_prepare_perm_kernel():
+    """1-launch GPU permutation helper: builds `sorted_e`, `sorted_tok`, and `inv_order` without a 2nd `argsort()`."""
+    source = r"""
+        uint i = thread_position_in_grid.x;
+        uint p_total = uint(order_shape[0]);
+        if (i < p_total) {
+            uint orig = order[i];
+            sorted_e[i] = uint16_t(flat_e[orig]);
+            sorted_tok[i] = orig / uint(EFF_TOP_K);
+            inv_order[orig] = i;
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_moe_prefill_prepare_perm",
+        input_names=["flat_e", "order"],
+        output_names=["sorted_e", "sorted_tok", "inv_order"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def cquant_moe_prefill_prepare_perm(
+    flat_e: mx.array,
+    order: mx.array,
+    eff_top_k: int,
+) -> Tuple[mx.array, mx.array, mx.array]:
+    """Compute `(sorted_e[P] u16, sorted_tok[P] u32, inv_order[P] u32)` in 1 GPU launch (eliminates 2nd `argsort()`)."""
+    p_rows = int(order.shape[0])
+    assert p_rows > 0 and eff_top_k >= 1
+    k = _get_moe_prefill_prepare_perm_kernel()
+    order_u32 = order if order.dtype == mx.uint32 else order.astype(mx.uint32)
+    grid_x = ((p_rows + 255) // 256) * 256
+    sorted_e, sorted_tok, inv_order = k(
+        inputs=[flat_e, order_u32],
+        template=[("EFF_TOP_K", int(eff_top_k))],
+        grid=(grid_x, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(p_rows,), (p_rows,), (p_rows,)],
+        output_dtypes=[mx.uint16, mx.uint32, mx.uint32],
+    )
+    return sorted_e, sorted_tok, inv_order
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_prefill_weighted_reduce_kernel():
+    """1-launch fused indirect weighted gather-reduce: `out[tok, :] = sum_{k=0..K-1} d_rot[inv_order[tok*K+k], :] * top_val[tok*K+k]`."""
+    source = r"""
+        uint c4 = thread_position_in_grid.x;
+        uint tok = thread_position_in_grid.y;
+        uint h4 = uint(d_rot_shape[1]) >> 2;
+        if (c4 >= h4) return;
+        uint base_p = tok * uint(EFF_TOP_K);
+        const device float4* d4 = reinterpret_cast<const device float4*>(d_rot);
+        device float4* o4 = reinterpret_cast<device float4*>(out);
+        float4 acc = float4(0.0f);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint k = 0u; k < uint(EFF_TOP_K); ++k) {
+            uint row = inv_order[base_p + k];
+            float w = top_val[base_p + k];
+            acc = metal::fma(d4[ulong(row) * ulong(h4) + ulong(c4)], float4(w), acc);
+        }
+        o4[ulong(tok) * ulong(h4) + ulong(c4)] = acc;
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_moe_prefill_weighted_reduce_f4",
+        input_names=["d_rot", "inv_order", "top_val"],
+        output_names=["out"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def cquant_moe_prefill_weighted_reduce(
+    d_rot: mx.array,
+    inv_order: mx.array,
+    top_val: mx.array,
+) -> mx.array:
+    """Fused indirect gather + routing weight multiply + exact-order FP32 sum into `[N_tok, H]`."""
+    n_tok = int(top_val.shape[0])
+    eff_top_k = int(top_val.shape[1])
+    h_dim = int(d_rot.shape[1])
+    p_rows = n_tok * eff_top_k
+    assert int(d_rot.shape[0]) == p_rows and int(inv_order.shape[0]) == p_rows
+    if h_dim % 4 != 0 or n_tok > 65535:
+        return mx.sum(
+            d_rot[inv_order].reshape(n_tok, eff_top_k, h_dim) * top_val.astype(mx.float32)[:, :, None],
+            axis=1,
+        )
+    d_f32 = d_rot if d_rot.dtype == mx.float32 else d_rot.astype(mx.float32)
+    inv_u32 = inv_order if inv_order.dtype == mx.uint32 else inv_order.astype(mx.uint32)
+    val_f32 = top_val.reshape(p_rows).astype(mx.float32)
+    h4 = h_dim // 4
+    tg_x = 128 if h4 >= 128 else (64 if h4 >= 64 else 32)
+    grid_x = ((h4 + tg_x - 1) // tg_x) * tg_x
+    k = _get_moe_prefill_weighted_reduce_kernel()
+    return k(
+        inputs=[d_f32, inv_u32, val_f32],
+        template=[("EFF_TOP_K", int(eff_top_k))],
+        grid=(grid_x, n_tok, 1),
+        threadgroup=(tg_x, 1, 1),
+        output_shapes=[(n_tok, h_dim)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_prefill_build_var_tiles_kernel():
+    """1-TG (256-thread) zero-sync two-class GPU binary-search tile scheduler (`BM=32` full + `BM=16` residual tails).
+
+    Packs all `BM=32` tiles (`len in 17..32`) into `[0 .. total_32)` and all `BM=16` residual tail
+    tiles (`len in 1..16`) into `[total_32 .. total_32 + total_16)` so `n_tiles_out = [total_32, total_16]`
+    preserves the exact tight upper bound `total_32 + total_16 == sum_e ceil(cnt_e / 32) <= max_tiles`.
+    """
+    source = r"""
+        uint tid = thread_position_in_threadgroup.x; // 0..255
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint p_total = uint(sorted_e_shape[0]);
+        uint n_experts = uint(N_EXPERTS);
+
+        uint lo = 0u;
+        uint hi = 0u;
+        if (tid < n_experts) {
+            uint l = 0u;
+            uint r = p_total;
+            while (l < r) {
+                uint mid = (l + r) >> 1;
+                if (uint(sorted_e[mid]) < tid) {
+                    l = mid + 1u;
+                } else {
+                    r = mid;
+                }
+            }
+            lo = l;
+            l = lo;
+            r = p_total;
+            uint target = tid + 1u;
+            while (l < r) {
+                uint mid = (l + r) >> 1;
+                if (uint(sorted_e[mid]) < target) {
+                    l = mid + 1u;
+                } else {
+                    r = mid;
+                }
+            }
+            hi = l;
+        }
+        uint cnt = hi - lo;
+        uint full32 = cnt >> 5;
+        uint rem = cnt & 31u;
+        uint n32 = full32 + ((rem > 16u) ? 1u : 0u);
+        uint n16 = ((rem > 0u) && (rem <= 16u)) ? 1u : 0u;
+
+        uint e32 = metal::simd_prefix_exclusive_sum(n32);
+        uint s32 = metal::simd_sum(n32);
+        uint e16 = metal::simd_prefix_exclusive_sum(n16);
+        uint s16 = metal::simd_sum(n16);
+
+        threadgroup uint sg_s32[8];
+        threadgroup uint sg_o32[8];
+        threadgroup uint sg_s16[8];
+        threadgroup uint sg_o16[8];
+        if (lane == 0u) {
+            sg_s32[sg] = s32;
+            sg_s16[sg] = s16;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            uint v32 = (lane < 8u) ? sg_s32[lane] : 0u;
+            uint o32 = metal::simd_prefix_exclusive_sum(v32);
+            uint v16 = (lane < 8u) ? sg_s16[lane] : 0u;
+            uint o16 = metal::simd_prefix_exclusive_sum(v16);
+            if (lane < 8u) {
+                sg_o32[lane] = o32;
+                sg_o16[lane] = o16;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint total_32 = sg_o32[7] + sg_s32[7];
+        uint total_16 = sg_o16[7] + sg_s16[7];
+        if (tid == 0u) {
+            n_tiles_out[0] = total_32;
+            n_tiles_out[1] = total_16;
+        }
+
+        uint base32 = sg_o32[sg] + e32;
+        for (uint j = 0u; j < n32; ++j) {
+            uint off = lo + (j << 5);
+            uint left = cnt - (j << 5);
+            tile_e[base32 + j] = uint16_t(tid);
+            tile_off[base32 + j] = off;
+            tile_len[base32 + j] = uint16_t((left < 32u) ? left : 32u);
+        }
+        if (n16 != 0u) {
+            uint idx16 = total_32 + sg_o16[sg] + e16;
+            tile_e[idx16] = uint16_t(tid);
+            tile_off[idx16] = lo + (full32 << 5);
+            tile_len[idx16] = uint16_t(rem);
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_moe_prefill_build_tiles_var_bm32_16",
+        input_names=["sorted_e"],
+        output_names=["n_tiles_out", "tile_e", "tile_off", "tile_len"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def cquant_moe_prefill_build_var_tiles(
+    sorted_e: mx.array,
+    num_experts: int,
+) -> Tuple[mx.array, mx.array, mx.array, mx.array, int]:
+    """Build two-class (`BM=32` full + `BM=16` residual tail) tiles on GPU with zero CPU sync.
+
+    Returns `(n_tiles_buf[2] = [n32, n16], tile_e, tile_off, tile_len, max_tiles)`.
+    """
+    assert 1 <= num_experts <= 256, f"Expected 1 <= num_experts <= 256, got {num_experts}"
+    p_total = int(sorted_e.shape[0])
+    max_tiles = max(1, min(p_total, min(num_experts, p_total) + (p_total // 32)))
+    k = _get_moe_prefill_build_var_tiles_kernel()
+    n_tiles_buf, tile_e, tile_off, tile_len = k(
+        inputs=[sorted_e if sorted_e.dtype == mx.uint16 else sorted_e.astype(mx.uint16)],
+        template=[("N_EXPERTS", int(num_experts))],
+        grid=(256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(2,), (max_tiles,), (max_tiles,), (max_tiles,)],
+        output_dtypes=[mx.uint32, mx.uint16, mx.uint32, mx.uint16],
+    )
+    return n_tiles_buf, tile_e, tile_off, tile_len, max_tiles
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_prefill_mma_gu_var_kernel():
+    """Single-launch two-class fused 2.00 bpw MoE Gate+Up MMA (`32x64x16` full + `16x64x16` tail, 12.6 KB TG SRAM).
+
+    Both tile classes execute the identical `BK=16` (`kk=0, 8`) `simdgroup_half8x8` K-reduction arithmetic.
+    For `BM=16` residual tails (`g >= n32`), switches to a 1x4 SG grid (`acc16[2][2]`, 4 MMAs/kk vs 8,
+    half the `x_s` loads, 1 epilogue barrier) with zero extra TG SRAM or register footprint.
+    """
+    u_exprs = _soa_tile_u_exprs(200)
+
+    def _step32(u_expr: str, k_off: int) -> str:
+        return f"""{{
+            uint k_base = kb * 256u + {k_off}u;
+            if (tid < 64u) {{
+                uint xr = tid >> 1;
+                uint xc = (tid & 1u) << 3;
+                if (xr < t_len) {{
+                    uint tok = tg_tok[xr];
+                    *reinterpret_cast<threadgroup uint4*>(x_s + xr * 24u + xc) =
+                        *reinterpret_cast<const device uint4*>(x_rot + ulong(tok) * ulong(n_cols) + ulong(k_base + xc));
+                }} else {{
+                    *reinterpret_cast<threadgroup uint4*>(x_s + xr * 24u + xc) = uint4(0u);
+                }}
+            }}
+            if (valid_mt) {{
+                q4_decode_tile_200_to_tg({u_expr}, prev_lane, local_r, local_c0, tg_lut, w_sg_dst, 24u);
+            }} else {{
+                q4_zero_tile_to_tg(local_r, local_c0, w_sg_dst, 24u);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint kk = 0u; kk < 16u; kk += 8u) {{
+                metal::simdgroup_half8x8 xa0, xa1;
+                metal::simdgroup_half8x8 wb0, wb1, wb2, wb3;
+                metal::simdgroup_load(xa0, x_s + (sg_m * 16u + 0u) * 24u + kk, 24ul);
+                metal::simdgroup_load(xa1, x_s + (sg_m * 16u + 8u) * 24u + kk, 24ul);
+                metal::simdgroup_load(wb0, w_s + (sg_n * 32u +  0u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb1, w_s + (sg_n * 32u +  8u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb2, w_s + (sg_n * 32u + 16u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb3, w_s + (sg_n * 32u + 24u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc[0][0], xa0, wb0, acc[0][0]);
+                metal::simdgroup_multiply_accumulate(acc[0][1], xa0, wb1, acc[0][1]);
+                metal::simdgroup_multiply_accumulate(acc[0][2], xa0, wb2, acc[0][2]);
+                metal::simdgroup_multiply_accumulate(acc[0][3], xa0, wb3, acc[0][3]);
+                metal::simdgroup_multiply_accumulate(acc[1][0], xa1, wb0, acc[1][0]);
+                metal::simdgroup_multiply_accumulate(acc[1][1], xa1, wb1, acc[1][1]);
+                metal::simdgroup_multiply_accumulate(acc[1][2], xa1, wb2, acc[1][2]);
+                metal::simdgroup_multiply_accumulate(acc[1][3], xa1, wb3, acc[1][3]);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}"""
+
+    def _step16(u_expr: str, k_off: int) -> str:
+        return f"""{{
+            uint k_base = kb * 256u + {k_off}u;
+            if (tid < 32u) {{
+                uint xr = tid >> 1;
+                uint xc = (tid & 1u) << 3;
+                if (xr < t_len) {{
+                    uint tok = tg_tok[xr];
+                    *reinterpret_cast<threadgroup uint4*>(x_s + xr * 24u + xc) =
+                        *reinterpret_cast<const device uint4*>(x_rot + ulong(tok) * ulong(n_cols) + ulong(k_base + xc));
+                }} else {{
+                    *reinterpret_cast<threadgroup uint4*>(x_s + xr * 24u + xc) = uint4(0u);
+                }}
+            }}
+            if (valid_mt) {{
+                q4_decode_tile_200_to_tg({u_expr}, prev_lane, local_r, local_c0, tg_lut, w_sg_dst, 24u);
+            }} else {{
+                q4_zero_tile_to_tg(local_r, local_c0, w_sg_dst, 24u);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint kk = 0u; kk < 16u; kk += 8u) {{
+                metal::simdgroup_half8x8 xa0, xa1;
+                metal::simdgroup_half8x8 wb0, wb1;
+                metal::simdgroup_load(xa0, x_s + 0u * 24u + kk, 24ul);
+                metal::simdgroup_load(xa1, x_s + 8u * 24u + kk, 24ul);
+                metal::simdgroup_load(wb0, w_s + (sg * 16u + 0u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb1, w_s + (sg * 16u + 8u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc16[0][0], xa0, wb0, acc16[0][0]);
+                metal::simdgroup_multiply_accumulate(acc16[0][1], xa0, wb1, acc16[0][1]);
+                metal::simdgroup_multiply_accumulate(acc16[1][0], xa1, wb0, acc16[1][0]);
+                metal::simdgroup_multiply_accumulate(acc16[1][1], xa1, wb1, acc16[1][1]);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}"""
+
+    steps32_src = "\n".join(_step32(u_exprs[t], t * 16) for t in range(16))
+    steps16_src = "\n".join(_step16(u_exprs[t], t * 16) for t in range(16))
+
+    source = f"""
+        uint max_tiles = uint(tile_e_shape[0]);
+        uint g_gu = threadgroup_position_in_grid.y;
+        bool is_up = (g_gu >= max_tiles);
+        uint g = is_up ? (g_gu - max_tiles) : g_gu;
+        uint n32 = n_tiles_buf[0];
+        uint n_tot = n32 + n_tiles_buf[1];
+        if (g >= n_tot) return;
+        bool is_bm16 = (g >= n32);
+
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint sg_m = sg >> 1;
+        uint sg_n = sg & 1u;
+        uint n_blk = threadgroup_position_in_grid.x;
+        uint n_base = n_blk * 64u;
+
+        uint e_idx = uint(tile_e[g]);
+        uint t_off = tile_off[g];
+        uint t_len = uint(tile_len[g]);
+        uint mt_total = uint(gate_soa_shape[1]);
+        uint kb_total = uint(gate_soa_shape[2]);
+        uint m_rows = mt_total * 16u;
+        uint n_cols = kb_total * 256u;
+
+        threadgroup uint4 tg_u4[512];  // 8 KB LUT (reused for FP32 epilogue)
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        threadgroup uint tg_tok[32];   // 128 B tile token IDs
+        threadgroup uint4 x_s_u4[96];  // 32 x 24 halfs = 1.5 KB (16 x 24 used on BM=16)
+        threadgroup half* x_s = reinterpret_cast<threadgroup half*>(x_s_u4);
+        threadgroup uint4 w_s_u4[192]; // 64 x 24 halfs = 3.0 KB
+        threadgroup half* w_s = reinterpret_cast<threadgroup half*>(w_s_u4);
+
+        uint cid = uint(is_up ? up_cid[e_idx] : gate_cid[e_idx]);
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(
+            (is_up ? up_luts : gate_luts) + ulong(cid) * 4096ul
+        );
+        for (uint idx = tid; idx < 512u; idx += 128u) {{
+            tg_u4[idx] = s4[idx];
+        }}
+        if (tid < t_len) {{
+            tg_tok[tid] = sorted_tok[t_off + tid];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const device uint32_t* src_soa = is_up ? up_soa : gate_soa;
+        const device half* src_alpha = (is_up ? up_alpha : gate_alpha) + ulong(e_idx) * ulong(m_rows);
+        device float* dst = is_up ? u_out : g_out;
+
+        uint m_tile = n_blk * 4u + sg;
+        bool valid_mt = (m_tile < mt_total);
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        threadgroup half* w_sg_dst = w_s + (sg * 16u) * 24u;
+        ulong exp_mt_base = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total);
+
+        if (!is_bm16) {{
+            metal::simdgroup_float8x8 acc[2][4];
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint mi = 0u; mi < 2u; ++mi) {{
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint ni = 0u; ni < 4u; ++ni) {{
+                    acc[mi][ni] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                }}
+            }}
+            for (uint kb = 0u; kb < kb_total; ++kb) {{
+                uint4 c0 = uint4(0u), c1 = uint4(0u);
+                if (valid_mt) {{
+                    ulong blk = exp_mt_base + ulong(kb);
+                    const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
+                    c0 = p4[0];
+                    c1 = p4[32];
+                }}
+                {steps32_src}
+            }}
+
+            threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(tg_u4) + sg * 256u;
+            uint out_col = n_base + sg_n * 32u + lane;
+            bool valid_col = (out_col < m_rows);
+            float alpha = valid_col ? float(src_alpha[out_col]) : 0.0f;
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint mi = 0u; mi < 2u; ++mi) {{
+                metal::simdgroup_store(acc[mi][0], c_sg +  0u, 32ul);
+                metal::simdgroup_store(acc[mi][1], c_sg +  8u, 32ul);
+                metal::simdgroup_store(acc[mi][2], c_sg + 16u, 32ul);
+                metal::simdgroup_store(acc[mi][3], c_sg + 24u, 32ul);
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                if (valid_col) {{
+                    uint lr0 = sg_m * 16u + mi * 8u;
+                    MLX_MTL_PRAGMA_UNROLL
+                    for (uint r = 0u; r < 8u; ++r) {{
+                        uint lr = lr0 + r;
+                        if (lr < t_len) {{
+                            dst[ulong(t_off + lr) * ulong(m_rows) + ulong(out_col)] = c_sg[r * 32u + lane] * alpha;
+                        }}
+                    }}
+                }}
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            }}
+        }} else {{
+            metal::simdgroup_float8x8 acc16[2][2];
+            acc16[0][0] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc16[0][1] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc16[1][0] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc16[1][1] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint kb = 0u; kb < kb_total; ++kb) {{
+                uint4 c0 = uint4(0u), c1 = uint4(0u);
+                if (valid_mt) {{
+                    ulong blk = exp_mt_base + ulong(kb);
+                    const device uint4* p4 = reinterpret_cast<const device uint4*>(src_soa) + (blk * 2ul) * 32ul + ulong(lane);
+                    c0 = p4[0];
+                    c1 = p4[32];
+                }}
+                {steps16_src}
+            }}
+
+            threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(tg_u4) + sg * 256u;
+            metal::simdgroup_store(acc16[0][0], c_sg +   0u, 16ul);
+            metal::simdgroup_store(acc16[0][1], c_sg +   8u, 16ul);
+            metal::simdgroup_store(acc16[1][0], c_sg + 128u, 16ul);
+            metal::simdgroup_store(acc16[1][1], c_sg + 136u, 16ul);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            uint lc = lane & 15u;
+            uint lr0 = lane >> 4;
+            uint out_col = n_base + sg * 16u + lc;
+            if (out_col < m_rows) {{
+                float alpha = float(src_alpha[out_col]);
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint r = lr0; r < 16u; r += 2u) {{
+                    if (r < t_len) {{
+                        dst[ulong(t_off + r) * ulong(m_rows) + ulong(out_col)] = c_sg[r * 16u + lc] * alpha;
+                    }}
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_moe_prefill_mma_gu_var_32_16x64_200",
+        input_names=[
+            "x_rot", "n_tiles_buf", "tile_e", "tile_off", "tile_len", "sorted_tok",
+            "gate_soa", "gate_luts", "gate_alpha", "gate_cid",
+            "up_soa", "up_luts", "up_alpha", "up_cid",
+        ],
+        output_names=["g_out", "u_out"],
+        source=source,
+        header=_PREFILL_MMA_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_moe_prefill_mma_dn_var_kernel():
+    """Single-launch two-class fused 3.00 bpw MoE Down MMA (`32x64x16` full + `16x64x16` tail, 12.5 KB TG SRAM)."""
+    u_exprs = _soa_tile_u_exprs(300)
+
+    def _step32(u_expr: str, k_off: int) -> str:
+        return f"""{{
+            uint k_base = kb * 256u + {k_off}u;
+            if (tid < 64u) {{
+                uint xr = tid >> 1;
+                uint xc = (tid & 1u) << 3;
+                if (xr < t_len) {{
+                    *reinterpret_cast<threadgroup uint4*>(x_s + xr * 24u + xc) =
+                        *reinterpret_cast<const device uint4*>(mid_rot + ulong(t_off + xr) * ulong(n_cols) + ulong(k_base + xc));
+                }} else {{
+                    *reinterpret_cast<threadgroup uint4*>(x_s + xr * 24u + xc) = uint4(0u);
+                }}
+            }}
+            if (valid_mt) {{
+                q4_decode_tile_300_to_tg({u_expr}, prev_lane, local_r, local_c0, tg_lut, w_sg_dst, 24u);
+            }} else {{
+                q4_zero_tile_to_tg(local_r, local_c0, w_sg_dst, 24u);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint kk = 0u; kk < 16u; kk += 8u) {{
+                metal::simdgroup_half8x8 xa0, xa1;
+                metal::simdgroup_half8x8 wb0, wb1, wb2, wb3;
+                metal::simdgroup_load(xa0, x_s + (sg_m * 16u + 0u) * 24u + kk, 24ul);
+                metal::simdgroup_load(xa1, x_s + (sg_m * 16u + 8u) * 24u + kk, 24ul);
+                metal::simdgroup_load(wb0, w_s + (sg_n * 32u +  0u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb1, w_s + (sg_n * 32u +  8u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb2, w_s + (sg_n * 32u + 16u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb3, w_s + (sg_n * 32u + 24u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc[0][0], xa0, wb0, acc[0][0]);
+                metal::simdgroup_multiply_accumulate(acc[0][1], xa0, wb1, acc[0][1]);
+                metal::simdgroup_multiply_accumulate(acc[0][2], xa0, wb2, acc[0][2]);
+                metal::simdgroup_multiply_accumulate(acc[0][3], xa0, wb3, acc[0][3]);
+                metal::simdgroup_multiply_accumulate(acc[1][0], xa1, wb0, acc[1][0]);
+                metal::simdgroup_multiply_accumulate(acc[1][1], xa1, wb1, acc[1][1]);
+                metal::simdgroup_multiply_accumulate(acc[1][2], xa1, wb2, acc[1][2]);
+                metal::simdgroup_multiply_accumulate(acc[1][3], xa1, wb3, acc[1][3]);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}"""
+
+    def _step16(u_expr: str, k_off: int) -> str:
+        return f"""{{
+            uint k_base = kb * 256u + {k_off}u;
+            if (tid < 32u) {{
+                uint xr = tid >> 1;
+                uint xc = (tid & 1u) << 3;
+                if (xr < t_len) {{
+                    *reinterpret_cast<threadgroup uint4*>(x_s + xr * 24u + xc) =
+                        *reinterpret_cast<const device uint4*>(mid_rot + ulong(t_off + xr) * ulong(n_cols) + ulong(k_base + xc));
+                }} else {{
+                    *reinterpret_cast<threadgroup uint4*>(x_s + xr * 24u + xc) = uint4(0u);
+                }}
+            }}
+            if (valid_mt) {{
+                q4_decode_tile_300_to_tg({u_expr}, prev_lane, local_r, local_c0, tg_lut, w_sg_dst, 24u);
+            }} else {{
+                q4_zero_tile_to_tg(local_r, local_c0, w_sg_dst, 24u);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint kk = 0u; kk < 16u; kk += 8u) {{
+                metal::simdgroup_half8x8 xa0, xa1;
+                metal::simdgroup_half8x8 wb0, wb1;
+                metal::simdgroup_load(xa0, x_s + 0u * 24u + kk, 24ul);
+                metal::simdgroup_load(xa1, x_s + 8u * 24u + kk, 24ul);
+                metal::simdgroup_load(wb0, w_s + (sg * 16u + 0u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb1, w_s + (sg * 16u + 8u) * 24u + kk, 24ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc16[0][0], xa0, wb0, acc16[0][0]);
+                metal::simdgroup_multiply_accumulate(acc16[0][1], xa0, wb1, acc16[0][1]);
+                metal::simdgroup_multiply_accumulate(acc16[1][0], xa1, wb0, acc16[1][0]);
+                metal::simdgroup_multiply_accumulate(acc16[1][1], xa1, wb1, acc16[1][1]);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}"""
+
+    steps32_src = "\n".join(_step32(u_exprs[t], t * 16) for t in range(16))
+    steps16_src = "\n".join(_step16(u_exprs[t], t * 16) for t in range(16))
+
+    source = f"""
+        uint g = threadgroup_position_in_grid.y;
+        uint n32 = n_tiles_buf[0];
+        uint n_tot = n32 + n_tiles_buf[1];
+        if (g >= n_tot) return;
+        bool is_bm16 = (g >= n32);
+
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint sg_m = sg >> 1;
+        uint sg_n = sg & 1u;
+        uint n_blk = threadgroup_position_in_grid.x;
+        uint n_base = n_blk * 64u;
+
+        uint e_idx = uint(tile_e[g]);
+        uint t_off = tile_off[g];
+        uint t_len = uint(tile_len[g]);
+        uint mt_total = uint(down_soa_shape[1]);
+        uint kb_total = uint(down_soa_shape[2]);
+        uint m_rows = mt_total * 16u;
+        uint n_cols = kb_total * 256u;
+
+        threadgroup uint4 tg_u4[512];  // 8 KB LUT (reused for FP32 epilogue)
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        threadgroup uint4 x_s_u4[96];  // 32 x 24 halfs = 1.5 KB (16 x 24 used on BM=16)
+        threadgroup half* x_s = reinterpret_cast<threadgroup half*>(x_s_u4);
+        threadgroup uint4 w_s_u4[192]; // 64 x 24 halfs = 3.0 KB
+        threadgroup half* w_s = reinterpret_cast<threadgroup half*>(w_s_u4);
+
+        uint cid = uint(down_cid[e_idx]);
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(down_luts + ulong(cid) * 4096ul);
+        for (uint idx = tid; idx < 512u; idx += 128u) {{
+            tg_u4[idx] = s4[idx];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const device half* src_alpha = down_alpha + ulong(e_idx) * ulong(m_rows);
+
+        uint m_tile = n_blk * 4u + sg;
+        bool valid_mt = (m_tile < mt_total);
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        threadgroup half* w_sg_dst = w_s + (sg * 16u) * 24u;
+        ulong exp_mt_base = (ulong(e_idx) * ulong(mt_total) + ulong(m_tile)) * ulong(kb_total);
+
+        if (!is_bm16) {{
+            metal::simdgroup_float8x8 acc[2][4];
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint mi = 0u; mi < 2u; ++mi) {{
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint ni = 0u; ni < 4u; ++ni) {{
+                    acc[mi][ni] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                }}
+            }}
+            for (uint kb = 0u; kb < kb_total; ++kb) {{
+                uint4 c0 = uint4(0u), c1 = uint4(0u), c2 = uint4(0u);
+                if (valid_mt) {{
+                    ulong blk = exp_mt_base + ulong(kb);
+                    const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
+                    c0 = p4[0];
+                    c1 = p4[32];
+                    c2 = p4[64];
+                }}
+                {steps32_src}
+            }}
+
+            threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(tg_u4) + sg * 256u;
+            uint out_col = n_base + sg_n * 32u + lane;
+            bool valid_col = (out_col < m_rows);
+            float alpha = valid_col ? float(src_alpha[out_col]) : 0.0f;
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint mi = 0u; mi < 2u; ++mi) {{
+                metal::simdgroup_store(acc[mi][0], c_sg +  0u, 32ul);
+                metal::simdgroup_store(acc[mi][1], c_sg +  8u, 32ul);
+                metal::simdgroup_store(acc[mi][2], c_sg + 16u, 32ul);
+                metal::simdgroup_store(acc[mi][3], c_sg + 24u, 32ul);
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                if (valid_col) {{
+                    uint lr0 = sg_m * 16u + mi * 8u;
+                    MLX_MTL_PRAGMA_UNROLL
+                    for (uint r = 0u; r < 8u; ++r) {{
+                        uint lr = lr0 + r;
+                        if (lr < t_len) {{
+                            d_out[ulong(t_off + lr) * ulong(m_rows) + ulong(out_col)] = c_sg[r * 32u + lane] * alpha;
+                        }}
+                    }}
+                }}
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            }}
+        }} else {{
+            metal::simdgroup_float8x8 acc16[2][2];
+            acc16[0][0] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc16[0][1] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc16[1][0] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc16[1][1] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint kb = 0u; kb < kb_total; ++kb) {{
+                uint4 c0 = uint4(0u), c1 = uint4(0u), c2 = uint4(0u);
+                if (valid_mt) {{
+                    ulong blk = exp_mt_base + ulong(kb);
+                    const device uint4* p4 = reinterpret_cast<const device uint4*>(down_soa) + (blk * 3ul) * 32ul + ulong(lane);
+                    c0 = p4[0];
+                    c1 = p4[32];
+                    c2 = p4[64];
+                }}
+                {steps16_src}
+            }}
+
+            threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(tg_u4) + sg * 256u;
+            metal::simdgroup_store(acc16[0][0], c_sg +   0u, 16ul);
+            metal::simdgroup_store(acc16[0][1], c_sg +   8u, 16ul);
+            metal::simdgroup_store(acc16[1][0], c_sg + 128u, 16ul);
+            metal::simdgroup_store(acc16[1][1], c_sg + 136u, 16ul);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+            uint lc = lane & 15u;
+            uint lr0 = lane >> 4;
+            uint out_col = n_base + sg * 16u + lc;
+            if (out_col < m_rows) {{
+                float alpha = float(src_alpha[out_col]);
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint r = lr0; r < 16u; r += 2u) {{
+                    if (r < t_len) {{
+                        d_out[ulong(t_off + r) * ulong(m_rows) + ulong(out_col)] = c_sg[r * 16u + lc] * alpha;
+                    }}
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_moe_prefill_mma_dn_var_32_16x64_300",
+        input_names=[
+            "mid_rot", "n_tiles_buf", "tile_e", "tile_off", "tile_len",
+            "down_soa", "down_luts", "down_alpha", "down_cid",
+        ],
+        output_names=["d_out"],
+        source=source,
+        header=_PREFILL_MMA_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def cquant_moe_prefill_mma_gate_up_var_soa(
+    x_rot_h: mx.array,
+    n_tiles_buf: mx.array,
+    tile_e: mx.array,
+    tile_off: mx.array,
+    tile_len: mx.array,
+    sorted_tok: mx.array,
+    gate_soa: mx.array,
+    gate_luts: mx.array,
+    gate_alpha: mx.array,
+    gate_cid: mx.array,
+    up_soa: mx.array,
+    up_luts: mx.array,
+    up_alpha: mx.array,
+    up_cid: mx.array,
+    p_rows: int,
+    max_tiles: int,
+) -> Tuple[mx.array, mx.array]:
+    """Single-launch two-class (`BM=32` + `BM=16`) 2.00 bpw MoE Gate+Up MMA -> `(g_rot, u_rot)` FP32."""
+    m_rows = int(gate_soa.shape[1]) * 16
+    n_cols = int(gate_soa.shape[2]) * 256
+    assert int(x_rot_h.shape[-1]) == n_cols, f"Expected x_rot last dim {n_cols}, got {x_rot_h.shape}"
+    n_tg_n = (m_rows + 63) // 64
+    gl = gate_luts if gate_luts.dtype == mx.float16 else gate_luts.astype(mx.float16)
+    ga = gate_alpha if gate_alpha.dtype == mx.float16 else gate_alpha.astype(mx.float16)
+    gc = gate_cid if gate_cid.dtype == mx.uint8 else gate_cid.astype(mx.uint8)
+    ul = up_luts if up_luts.dtype == mx.float16 else up_luts.astype(mx.float16)
+    ua = up_alpha if up_alpha.dtype == mx.float16 else up_alpha.astype(mx.float16)
+    uc = up_cid if up_cid.dtype == mx.uint8 else up_cid.astype(mx.uint8)
+    k = _get_moe_prefill_mma_gu_var_kernel()
+    return k(
+        inputs=[
+            _safe_fp16(x_rot_h), n_tiles_buf, tile_e, tile_off, tile_len,
+            sorted_tok if sorted_tok.dtype == mx.uint32 else sorted_tok.astype(mx.uint32),
+            gate_soa, gl, ga, gc,
+            up_soa, ul, ua, uc,
+        ],
+        grid=(n_tg_n * 128, 2 * max_tiles, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(p_rows, m_rows), (p_rows, m_rows)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+
+
+def cquant_moe_prefill_mma_down_var_soa(
+    mid_rot_h: mx.array,
+    n_tiles_buf: mx.array,
+    tile_e: mx.array,
+    tile_off: mx.array,
+    tile_len: mx.array,
+    down_soa: mx.array,
+    down_luts: mx.array,
+    down_alpha: mx.array,
+    down_cid: mx.array,
+    p_rows: int,
+    max_tiles: int,
+) -> mx.array:
+    """Single-launch two-class (`BM=32` + `BM=16`) 3.00 bpw MoE Down MMA -> `d_rot[p_rows, m]` FP32."""
+    m_rows = int(down_soa.shape[1]) * 16
+    n_cols = int(down_soa.shape[2]) * 256
+    assert int(mid_rot_h.shape[-1]) == n_cols, f"Expected mid_rot last dim {n_cols}, got {mid_rot_h.shape}"
+    n_tg_n = (m_rows + 63) // 64
+    dl = down_luts if down_luts.dtype == mx.float16 else down_luts.astype(mx.float16)
+    da = down_alpha if down_alpha.dtype == mx.float16 else down_alpha.astype(mx.float16)
+    dc = down_cid if down_cid.dtype == mx.uint8 else down_cid.astype(mx.uint8)
+    k = _get_moe_prefill_mma_dn_var_kernel()
+    return k(
+        inputs=[
+            _safe_fp16(mid_rot_h), n_tiles_buf, tile_e, tile_off, tile_len,
+            down_soa, dl, da, dc,
+        ],
+        grid=(n_tg_n * 128, max_tiles, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(p_rows, m_rows)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 def cquant_moe_prefill_mma_soa(
     x_rot: mx.array,
     top_idx: mx.array,
@@ -1068,12 +1857,12 @@ def cquant_moe_prefill_mma_soa(
     """Zero-sync pure-GPU fused dequant-in-register MoE prefill returning `final_rot[N_tok, H]` FP32.
 
     Supports arbitrary `N_tok >= 1`, `eff_top_k >= 1`, and `1 <= num_experts <= 256` with
-    zero dense `[E, M, N]` weight expansion and zero CPU synchronization.
+    zero dense `[E, M, N]` weight expansion, zero 2nd `argsort()`, fused weighted gather-reduce,
+    optional two-class `BM=32/16` tiles (`COASTLINE_QWEN4_MOE_VAR_TILES`), and zero CPU sync.
     """
     from coastline_mlx.qwen4.basis import fused_moe_rht512_swiglu_rht512
 
     n_tok = int(x_rot.shape[0])
-    h_dim = int(x_rot.shape[1])
     eff_top_k = int(top_idx.shape[1])
     num_experts = int(gate_soa.shape[0])
     p_rows = n_tok * eff_top_k
@@ -1082,40 +1871,60 @@ def cquant_moe_prefill_mma_soa(
     x_rot_h = _safe_fp16(x_rot)
     flat_e = top_idx.reshape(-1)
     order = mx.argsort(flat_e)
-    sorted_e = flat_e[order].astype(mx.uint16)
-    sorted_tok = (order // eff_top_k).astype(mx.uint32)
-    inv_order = mx.argsort(order)
+    sorted_e, sorted_tok, inv_order = cquant_moe_prefill_prepare_perm(flat_e, order, eff_top_k)
 
-    n_tiles_buf, tile_e, tile_off, tile_len, max_tiles = cquant_moe_prefill_build_tiles(
-        sorted_e, num_experts
-    )
+    if qwen4_moe_var_tiles_enabled():
+        n_tiles_buf, tile_e, tile_off, tile_len, max_tiles = cquant_moe_prefill_build_var_tiles(
+            sorted_e, num_experts
+        )
+        g_rot, u_rot = cquant_moe_prefill_mma_gate_up_var_soa(
+            x_rot_h, n_tiles_buf, tile_e, tile_off, tile_len, sorted_tok,
+            gate_soa, gate_luts, gate_alpha, gate_cid,
+            up_soa, up_luts, up_alpha, up_cid,
+            p_rows, max_tiles,
+        )
+        mid_rot = fused_moe_rht512_swiglu_rht512(
+            g_rot, u_rot, signs_i_left, signs_i_right, out_dtype=mx.float16
+        )
+        d_rot = cquant_moe_prefill_mma_down_var_soa(
+            mid_rot, n_tiles_buf, tile_e, tile_off, tile_len,
+            down_soa, down_luts, down_alpha, down_cid,
+            p_rows, max_tiles,
+        )
+    else:
+        n_tiles_buf, tile_e, tile_off, tile_len, max_tiles = cquant_moe_prefill_build_tiles(
+            sorted_e, num_experts
+        )
+        g_rot, u_rot = cquant_moe_prefill_mma_gate_up_soa(
+            x_rot_h, n_tiles_buf, tile_e, tile_off, tile_len, sorted_tok,
+            gate_soa, gate_luts, gate_alpha, gate_cid,
+            up_soa, up_luts, up_alpha, up_cid,
+            p_rows, max_tiles,
+        )
+        mid_rot = fused_moe_rht512_swiglu_rht512(
+            g_rot, u_rot, signs_i_left, signs_i_right, out_dtype=mx.float16
+        )
+        d_rot = cquant_moe_prefill_mma_down_soa(
+            mid_rot, n_tiles_buf, tile_e, tile_off, tile_len,
+            down_soa, down_luts, down_alpha, down_cid,
+            p_rows, max_tiles,
+        )
 
-    g_rot, u_rot = cquant_moe_prefill_mma_gate_up_soa(
-        x_rot_h, n_tiles_buf, tile_e, tile_off, tile_len, sorted_tok,
-        gate_soa, gate_luts, gate_alpha, gate_cid,
-        up_soa, up_luts, up_alpha, up_cid,
-        p_rows, max_tiles,
-    )
-    mid_rot = fused_moe_rht512_swiglu_rht512(
-        g_rot, u_rot, signs_i_left, signs_i_right, out_dtype=mx.float16
-    )
-    d_rot = cquant_moe_prefill_mma_down_soa(
-        mid_rot, n_tiles_buf, tile_e, tile_off, tile_len,
-        down_soa, down_luts, down_alpha, down_cid,
-        p_rows, max_tiles,
-    )
-    return mx.sum(
-        d_rot[inv_order].reshape(n_tok, eff_top_k, h_dim) * top_val.astype(mx.float32)[:, :, None],
-        axis=1,
-    )
+    return cquant_moe_prefill_weighted_reduce(d_rot, inv_order, top_val)
 
 
 __all__ = [
     "qwen4_fused_prefill_mma_enabled",
     "qwen4_fused_moe_mma_enabled",
+    "qwen4_moe_var_tiles_enabled",
     "cquant_prefill_mma_soa",
+    "cquant_moe_prefill_prepare_perm",
+    "cquant_moe_prefill_weighted_reduce",
     "cquant_moe_prefill_build_tiles",
+    "cquant_moe_prefill_build_var_tiles",
     "cquant_moe_prefill_mma_gate_up_soa",
     "cquant_moe_prefill_mma_down_soa",
+    "cquant_moe_prefill_mma_gate_up_var_soa",
+    "cquant_moe_prefill_mma_down_var_soa",
     "cquant_moe_prefill_mma_soa",
 ]

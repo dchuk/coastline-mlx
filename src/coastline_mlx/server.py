@@ -962,8 +962,9 @@ class CoastlineEngine:
         }
 
     def close(self) -> None:
-        """Flush SSD Warm Start, release HotSessionPool & model refs, and free Metal memory."""
+        """Flush & stop SSD Warm Start writer, release HotSessionPool & model refs, and free Metal memory."""
         self.cancel_active()
+        pool_disk = getattr(self._session_pool, "_disk_cache", None) if self._session_pool is not None else None
         if self._session_pool is not None:
             try:
                 self._session_pool.flush_disk(timeout=10.0)
@@ -973,11 +974,19 @@ class CoastlineEngine:
                 self._session_pool.clear()
             except Exception:
                 pass
-        if self._disk_cache is not None:
+        for dc in (self._disk_cache, pool_disk):
+            if dc is None:
+                continue
             try:
-                self._disk_cache.flush(timeout=10.0)
+                if hasattr(dc, "close"):
+                    dc.close(timeout=5.0)
+                elif hasattr(dc, "flush"):
+                    dc.flush(timeout=10.0)
             except Exception:
                 pass
+        if self._session_pool is not None and hasattr(self._session_pool, "_disk_cache"):
+            self._session_pool._disk_cache = None
+        self._disk_cache = None
         self.model = None
         self.drafter = None
         self._session_index = None
@@ -990,6 +999,10 @@ class CoastlineEngine:
         gc.collect()
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
+
+    def shutdown(self) -> None:
+        """Alias for `close()`."""
+        self.close()
 
     def _turn_end_token_ids(self) -> Set[int]:
         """Collect turn-delimiter special token IDs (`<|im_end|>`, `<|end_message|>`, `<|eot_id|>`)."""
@@ -1359,13 +1372,28 @@ class CoastlineEngine:
 
                     eval_qwen4_cache(acquired.cache)
                     if end in cp_set:
-                        cp_snap = snapshot_qwen4_cache(acquired.cache)
-                        cp_ring = (
-                            acquired.ring.snapshot()
-                            if (acquired.ring is not None and hasattr(acquired.ring, "snapshot"))
-                            else None
-                        )
-                        extra_checkpoints.append((cp_snap, cp_ring))
+                        if self.is_inkling2:
+                            if self._disk_cache is not None or getattr(self._session_pool, "_disk_cache", None) is not None:
+                                self._session_pool.persist_prefix(target_ids[:end], acquired.cache)
+                            if self._session_pool.max_checkpoints > 0:
+                                cp_snap = snapshot_qwen4_cache(acquired.cache)
+                                cp_ring = (
+                                    acquired.ring.snapshot()
+                                    if (acquired.ring is not None and hasattr(acquired.ring, "snapshot"))
+                                    else None
+                                )
+                                extra_checkpoints.append((cp_snap, cp_ring))
+                                extra_checkpoints = self._session_pool.prune_extra_checkpoints(
+                                    extra_checkpoints
+                                )
+                        else:
+                            cp_snap = snapshot_qwen4_cache(acquired.cache)
+                            cp_ring = (
+                                acquired.ring.snapshot()
+                                if (acquired.ring is not None and hasattr(acquired.ring, "snapshot"))
+                                else None
+                            )
+                            extra_checkpoints.append((cp_snap, cp_ring))
                     pos = end
                     progress_cb(pos - prefix_len, uncached_len, time.perf_counter() - t0)
                 mx.synchronize()
@@ -1461,6 +1489,15 @@ class CoastlineEngine:
         progress_cb: Optional[Callable[[int, int, float], None]],
     ) -> Any:
         if self.is_inkling2:
+            has_disk = self._disk_cache is not None or (
+                self._session_pool is not None
+                and getattr(self._session_pool, "_disk_cache", None) is not None
+            )
+            persist_fn = (
+                self._session_pool.persist_prefix
+                if (self._session_pool is not None and has_disk)
+                else None
+            )
             if isinstance(self.drafter, CoastlineInkling2Drafter):
                 istats = Inkling2SpecStats()
                 k_d = min(max(int(self.mtp_steps), 1), 6)
@@ -1486,6 +1523,7 @@ class CoastlineEngine:
                     prefix_len=acquired.prefix_len if acquired is not None else 0,
                     cache_state_out=state_out,
                     checkpoint_offsets=checkpoint_offsets,
+                    persist_prefix_fn=persist_fn,
                     prefill_progress_cb=progress_cb,
                     stats_out=istats,
                 )
@@ -1501,29 +1539,48 @@ class CoastlineEngine:
                 prefix_len=acquired.prefix_len if acquired is not None else 0,
                 cache_state_out=state_out,
                 checkpoint_offsets=checkpoint_offsets,
+                persist_prefix_fn=persist_fn,
                 prefill_progress_cb=progress_cb,
             )
+        eff_presence = float(presence_penalty or 0.0)
         if isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
-            dstats = DFlashSpecStats()
-            return speculative_stream_generate_qwen4_dflash(
+            if eff_presence == 0.0:
+                dstats = DFlashSpecStats()
+                return speculative_stream_generate_qwen4_dflash(
+                    self.model,
+                    self.drafter,
+                    prompt_ids,
+                    max_tokens=max_tokens,
+                    temp=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    eos_token_ids=self.eos_token_ids,
+                    adaptive_l1=(self.speculative_mode == "auto"),
+                    enable_rad1=self.enable_rad1,
+                    session_index=self._session_index,
+                    cache=acquired.cache if acquired is not None else None,
+                    ring=acquired.ring if acquired is not None else None,
+                    prefix_len=acquired.prefix_len if acquired is not None else 0,
+                    checkpoint_offsets=checkpoint_offsets,
+                    cache_state_out=state_out,
+                    prefill_progress_cb=progress_cb,
+                    stats_out=dstats,
+                )
+            # DFlash2 does not support presence_penalty; route cleanly to standalone generation.
+            return stream_generate_tokens(
                 self.model,
-                self.drafter,
                 prompt_ids,
                 max_tokens=max_tokens,
                 temp=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                presence_penalty=eff_presence,
                 eos_token_ids=self.eos_token_ids,
-                adaptive_l1=(self.speculative_mode == "auto"),
-                enable_rad1=self.enable_rad1,
-                session_index=self._session_index,
                 cache=acquired.cache if acquired is not None else None,
-                ring=acquired.ring if acquired is not None else None,
                 prefix_len=acquired.prefix_len if acquired is not None else 0,
                 checkpoint_offsets=checkpoint_offsets,
                 cache_state_out=state_out,
                 prefill_progress_cb=progress_cb,
-                stats_out=dstats,
             )
         if self.drafter is not None:
             stats = SpeculativeStats()
@@ -3658,7 +3715,13 @@ def run_server(
         cors_origins=cors_origins,
         sse_keepalive_interval=sse_keepalive_interval,
     )
-    uvicorn.run(app, host=host, port=int(port), log_level="info")
+    try:
+        uvicorn.run(app, host=host, port=int(port), log_level="info")
+    finally:
+        if isinstance(engine, ModelRegistry):
+            engine.close_all()
+        elif hasattr(engine, "close"):
+            engine.close()
 
 
 __all__ = [

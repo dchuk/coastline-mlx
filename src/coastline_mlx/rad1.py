@@ -454,6 +454,9 @@ class EmpiricalSpecController:
         prior_width_ratios: Optional[Dict[int, float]] = None,
         prior_slope: float = 0.35,
         prior_neural_draft_ratio: float = 0.15,
+        prior_neural_draft_fixed_ratio: Optional[float] = None,
+        prior_neural_draft_marginal_ratio: Optional[float] = None,
+        prior_rollback_ratio: float = 0.0,
         neural_draft_scales_with_k: bool = False,
         neural_prior_accept: float = 0.65,
         lookup_prior_accept: float = 0.85,
@@ -464,6 +467,17 @@ class EmpiricalSpecController:
         self._prior_slope = float(prior_slope)
         self._prior_neural_draft_ratio = float(prior_neural_draft_ratio)
         self._neural_draft_scales_with_k = bool(neural_draft_scales_with_k)
+        if prior_neural_draft_fixed_ratio is None and prior_neural_draft_marginal_ratio is None:
+            if self._neural_draft_scales_with_k:
+                self._prior_neural_draft_fixed_ratio = 0.0
+                self._prior_neural_draft_marginal_ratio = max(0.0, float(prior_neural_draft_ratio))
+            else:
+                self._prior_neural_draft_fixed_ratio = max(0.0, float(prior_neural_draft_ratio))
+                self._prior_neural_draft_marginal_ratio = 0.0
+        else:
+            self._prior_neural_draft_fixed_ratio = max(0.0, float(prior_neural_draft_fixed_ratio or 0.0))
+            self._prior_neural_draft_marginal_ratio = max(0.0, float(prior_neural_draft_marginal_ratio or 0.0))
+        self._prior_rollback_ratio = max(0.0, float(prior_rollback_ratio))
         self._max_pause_steps = max(0, int(max_pause_steps))
         self._min_gain_margin = float(min_gain_margin)
 
@@ -471,6 +485,12 @@ class EmpiricalSpecController:
         self._ratios: Dict[int, Tuple[float, int]] = {}  # width -> (ratio, last_step)
         self._seen_widths: set[int] = set()
         self._neural_draft_sec: Optional[float] = None
+        self._neural_draft_fixed_sec: Optional[float] = None
+        self._neural_draft_marginal_sec: Optional[float] = None
+        self._neural_draft_by_k: Dict[int, float] = {}
+        self._rollback_sec: Optional[float] = None
+        self._discarded_draft_sec_ema: Optional[float] = None
+        self._discard_rate_ema: float = 0.0
         self._steps: int = 0
 
         self.reach: Dict[str, SourceReach] = {
@@ -480,6 +500,7 @@ class EmpiricalSpecController:
 
         self._pause_remaining: int = 0
         self._pause_backoff: int = 1
+        self._reprobe_due: bool = False
         self._shadow_drafts: Dict[str, Tuple[int, List[int]]] = {}  # source -> (ctx_len, tokens)
 
         # Diagnostics
@@ -488,12 +509,55 @@ class EmpiricalSpecController:
         self.pause_plain_steps: int = 0
         self.lookup_accepted: int = 0
         self.lookup_drafted: int = 0
+        self.discarded_draft_rounds: int = 0
+        self.discarded_draft_sec: float = 0.0
+        self.total_rollback_sec: float = 0.0
 
     def _ema(self, cur: Optional[float], sample: float) -> float:
         if cur is None:
             return sample
         alpha = self.RISE if sample > cur else self.FALL
         return cur + alpha * (sample - cur)
+
+    def _observe_neural_draft_cost(self, k: int, draft_sec: float) -> None:
+        """Update fixed + marginal neural draft latency model `D(k) = D_fixed + k * D_marginal`."""
+        sec = float(draft_sec)
+        if sec <= 0.0:
+            return
+        k_i = max(1, int(k))
+        per_unit = (sec / float(k_i)) if self._neural_draft_scales_with_k else sec
+        self._neural_draft_sec = self._ema(self._neural_draft_sec, per_unit)
+        self._neural_draft_by_k[k_i] = self._ema(self._neural_draft_by_k.get(k_i), sec)
+
+        if len(self._neural_draft_by_k) >= 2:
+            ks = list(self._neural_draft_by_k.keys())
+            ts = [self._neural_draft_by_k[kj] for kj in ks]
+            n = float(len(ks))
+            mean_k = sum(ks) / n
+            mean_t = sum(ts) / n
+            var_k = sum((float(kj) - mean_k) ** 2 for kj in ks)
+            if var_k > 1e-9:
+                cov_kt = sum((float(kj) - mean_k) * (tj - mean_t) for kj, tj in zip(ks, ts))
+                slope = max(0.0, cov_kt / var_k)
+                intercept = max(0.0, mean_t - slope * mean_k)
+                if intercept == 0.0 and mean_k > 0.0:
+                    slope = max(0.0, mean_t / mean_k)
+                self._neural_draft_fixed_sec = self._ema(self._neural_draft_fixed_sec, intercept)
+                self._neural_draft_marginal_sec = self._ema(self._neural_draft_marginal_sec, slope)
+                return
+
+        # Single distinct `k` observed so far: partition according to configured prior fixed/marginal split.
+        p_fix = self._prior_neural_draft_fixed_ratio
+        p_marg = self._prior_neural_draft_marginal_ratio
+        p_tot = p_fix + float(k_i) * p_marg
+        if p_tot > 1e-9:
+            fixed_est = sec * (p_fix / p_tot)
+            marg_est = sec * (p_marg / p_tot)
+        else:
+            fixed_est = 0.0 if self._neural_draft_scales_with_k else sec
+            marg_est = (sec / float(k_i)) if self._neural_draft_scales_with_k else 0.0
+        self._neural_draft_fixed_sec = self._ema(self._neural_draft_fixed_sec, fixed_est)
+        self._neural_draft_marginal_sec = self._ema(self._neural_draft_marginal_sec, marg_est)
 
     def width_cost_ratio(self, width: int) -> float:
         """Expected cost of a `width`-token verify step in units of a `B = 1` step."""
@@ -508,10 +572,51 @@ class EmpiricalSpecController:
         # Interpolate from nearest measured width or linear slope
         return 1.0 + self._prior_slope * float(w - 1)
 
-    def neural_draft_cost_ratio(self) -> float:
-        if self._neural_draft_sec is not None and self._plain_sec is not None and self._plain_sec > 1e-6:
-            return max(0.0, self._neural_draft_sec / self._plain_sec)
-        return self._prior_neural_draft_ratio
+    def neural_draft_cost_ratio(self, k: Optional[int] = None) -> float:
+        """Expected neural draft cost in units of a `B = 1` step.
+
+        When `k` is provided, evaluates `D(k) / T_plain = (D_fixed + k * D_marginal) / T_plain`
+        plus amortized discarded-draft overhead. When `k is None`, returns the legacy scalar ratio.
+        """
+        if k is None:
+            if self._neural_draft_sec is not None and self._plain_sec is not None and self._plain_sec > 1e-6:
+                return max(0.0, self._neural_draft_sec / self._plain_sec)
+            return self._prior_neural_draft_ratio
+
+        kf = float(max(0, int(k)))
+        if (
+            self._neural_draft_fixed_sec is not None
+            and self._neural_draft_marginal_sec is not None
+            and self._plain_sec is not None
+            and self._plain_sec > 1e-6
+        ):
+            base_r = max(
+                0.0,
+                (self._neural_draft_fixed_sec + kf * self._neural_draft_marginal_sec) / self._plain_sec,
+            )
+        else:
+            base_r = max(
+                0.0,
+                self._prior_neural_draft_fixed_ratio + kf * self._prior_neural_draft_marginal_ratio,
+            )
+
+        if self._discard_rate_ema > 1e-6:
+            if (
+                self._discarded_draft_sec_ema is not None
+                and self._plain_sec is not None
+                and self._plain_sec > 1e-6
+            ):
+                disc_r = max(0.0, self._discarded_draft_sec_ema / self._plain_sec)
+            else:
+                disc_r = base_r
+            base_r += (self._discard_rate_ema / max(1.0 - self._discard_rate_ema, 0.20)) * disc_r
+        return base_r
+
+    def rollback_cost_ratio(self) -> float:
+        """Expected verify rollback/replay latency in units of a `B = 1` step."""
+        if self._rollback_sec is not None and self._plain_sec is not None and self._plain_sec > 1e-6:
+            return max(0.0, self._rollback_sec / self._plain_sec)
+        return self._prior_rollback_ratio
 
     def record_plain_step(self, step_sec: float) -> None:
         if step_sec <= 0.0:
@@ -524,6 +629,32 @@ class EmpiricalSpecController:
         self._plain_sec = self._ema(self._plain_sec, step_sec)
         self._steps += 1
 
+    def record_discarded_draft(
+        self,
+        draft_sec: float,
+        *,
+        source: str = "neural",
+        drafted: int = 1,
+    ) -> None:
+        """Account for a draft round that ran and was discarded (e.g. low confidence) before verify."""
+        sec = max(0.0, float(draft_sec))
+        self.discarded_draft_rounds += 1
+        self.discarded_draft_sec += sec
+        if source == "neural":
+            if sec > 0.0:
+                self._discarded_draft_sec_ema = self._ema(self._discarded_draft_sec_ema, sec)
+                self._observe_neural_draft_cost(max(1, int(drafted)), sec)
+            self._discard_rate_ema += 0.25 * (1.0 - self._discard_rate_ema)
+        self._steps += 1
+
+    def record_rollback(self, rollback_sec: float) -> None:
+        """Account for verify KV/conv rollback or draft-tap replay overhead."""
+        sec = float(rollback_sec)
+        if sec <= 0.0:
+            return
+        self.total_rollback_sec += sec
+        self._rollback_sec = self._ema(self._rollback_sec, sec)
+
     def record_verify_step(
         self,
         *,
@@ -533,6 +664,8 @@ class EmpiricalSpecController:
         drafted: int,
         accepted: int,
         draft_sec: float = 0.0,
+        draft_k: Optional[int] = None,
+        rollback_sec: float = 0.0,
     ) -> None:
         """Record measured latency and acceptance for one speculative verify cycle."""
         w = max(1, int(width))
@@ -551,9 +684,14 @@ class EmpiricalSpecController:
                 new_r = self._ema(cur_r, verify_sec / self._plain_sec)
                 self._ratios[w] = (max(1.0, new_r), self._steps)
 
-        if source == "neural" and draft_sec > 0.0:
-            per_unit = (draft_sec / float(max(drafted, 1))) if self._neural_draft_scales_with_k else draft_sec
-            self._neural_draft_sec = self._ema(self._neural_draft_sec, per_unit)
+        if source == "neural":
+            if draft_sec > 0.0:
+                eff_draft_k = max(1, int(draft_k if draft_k is not None else drafted))
+                self._observe_neural_draft_cost(eff_draft_k, draft_sec)
+            self._discard_rate_ema += 0.25 * (0.0 - self._discard_rate_ema)
+
+        if rollback_sec > 0.0:
+            self.record_rollback(rollback_sec)
 
         src = self.reach.get(source)
         if src is not None and drafted > 0:
@@ -569,6 +707,7 @@ class EmpiricalSpecController:
         if accepted > 0:
             self._pause_backoff = 1
             self._pause_remaining = 0
+            self._reprobe_due = False
 
         self._steps += 1
         # Expire stale width measurements
@@ -601,17 +740,16 @@ class EmpiricalSpecController:
             del self._shadow_drafts[source]
 
     def expected_throughput_gain(self, source: str, k: int, *, regime: Optional[int] = None) -> float:
-        """Expected tokens/sec multiplier vs plain `B = 1` for verifying `k` tokens."""
+        """Expected tokens/sec multiplier vs plain `B = 1` for verifying `k` tokens.
+
+        Computes `E[emitted(k)] / ((T_verify(k + 1) + D(k) + T_rollback) / T_plain)`.
+        """
         if k <= 0:
             return 1.0
         src = self.reach[source]
         e_emit = src.expected_emit(k, regime=regime)
-        if source == "neural":
-            base_d = self.neural_draft_cost_ratio()
-            draft_r = base_d * float(k) if self._neural_draft_scales_with_k else base_d
-        else:
-            draft_r = 0.0
-        total_cost = self.width_cost_ratio(k + 1) + draft_r
+        draft_r = self.neural_draft_cost_ratio(k) if source == "neural" else 0.0
+        total_cost = self.width_cost_ratio(k + 1) + draft_r + self.rollback_cost_ratio()
         return e_emit / max(total_cost, 1e-6)
 
     def choose_optimal_k(
@@ -646,6 +784,16 @@ class EmpiricalSpecController:
         if self._pause_remaining > 0:
             self._pause_remaining -= 1
             self.pause_plain_steps += 1
+            if self._pause_remaining == 0:
+                self._reprobe_due = True
+            return True
+        return False
+
+    def consume_reprobe(self) -> bool:
+        """Return True once right after a neural backoff pause expires to allow a re-probe."""
+        if self._reprobe_due:
+            self._reprobe_due = False
+            self._discard_rate_ema *= 0.5
             return True
         return False
 
@@ -655,6 +803,7 @@ class EmpiricalSpecController:
             return
         self._pause_remaining = min(self._pause_backoff, self._max_pause_steps)
         self._pause_backoff = min(self._pause_backoff * 2, self._max_pause_steps)
+        self._reprobe_due = False
 
     def should_prefer_lookup(
         self,
@@ -713,10 +862,23 @@ class EmpiricalSpecController:
         return {
             "plain_ms": round(self._plain_sec * 1e3, 2) if self._plain_sec else None,
             "neural_draft_ms": round(self._neural_draft_sec * 1e3, 2) if self._neural_draft_sec else None,
+            "draft_fixed_ms": (
+                round(self._neural_draft_fixed_sec * 1e3, 2)
+                if self._neural_draft_fixed_sec is not None
+                else None
+            ),
+            "draft_marginal_ms": (
+                round(self._neural_draft_marginal_sec * 1e3, 2)
+                if self._neural_draft_marginal_sec is not None
+                else None
+            ),
+            "rollback_ms": round(self._rollback_sec * 1e3, 3) if self._rollback_sec else None,
             "width_ratios": {str(w): round(r, 3) for w, (r, _) in sorted(self._ratios.items())},
             "lookup_rounds": self.lookup_rounds,
             "neural_rounds": self.neural_rounds,
             "pause_plain_steps": self.pause_plain_steps,
+            "discarded_draft_rounds": self.discarded_draft_rounds,
+            "discarded_draft_sec": round(self.discarded_draft_sec, 4),
             "lookup_drafted": self.lookup_drafted,
             "lookup_accepted": self.lookup_accepted,
         }
@@ -954,8 +1116,8 @@ def sample_sparse_topk_token_mx(
         sorted_p = p_1d[order]
         sorted_idx = idx_1d[order]
         cum = mx.cumsum(sorted_p)
-        keep = (cum - sorted_p) < float(top_p)
-        keep = mx.concatenate([mx.array([True]), keep[1:]])
+        cum_prev = mx.concatenate([mx.zeros((1,), dtype=mx.float32), cum[:-1]])
+        keep = cum_prev < float(top_p)
         p_filt = mx.where(keep, sorted_p, 0.0)
         p_filt = p_filt / mx.maximum(mx.sum(p_filt), mx.array(1e-12, dtype=mx.float32))
         log_p = mx.where(

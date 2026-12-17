@@ -33,6 +33,27 @@ def resolve_inkling_opt_flag(env_name: str, *, default_on_g13: bool = True) -> b
     """Resolve an Inkling M1/G13 optimization flag (`auto`/unset, `1`/`0`, `true`/`false`, `on`/`off`)."""
     return resolve_g13_bool_flag(env_name, default_on_g13=default_on_g13)
 
+
+def resolve_inkling_unpack_sb() -> int:
+    """Resolve `COASTLINE_INKLING_UNPACK_SB` (superblocks/TG for LUT unpack; default 4, benchmark-gated on G13)."""
+    raw = os.environ.get("COASTLINE_INKLING_UNPACK_SB")
+    if raw is None:
+        return 4
+    norm = raw.strip().lower()
+    if norm in ("", "auto"):
+        return 4
+    try:
+        val = int(norm)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid COASTLINE_INKLING_UNPACK_SB={raw!r}; expected auto or multiple of 4 in 4..128."
+        ) from exc
+    if val < 4 or val > 128 or (val % 4) != 0:
+        raise ValueError(
+            f"Invalid COASTLINE_INKLING_UNPACK_SB={raw!r}; expected multiple of 4 in 4..128."
+        )
+    return val
+
 # ---------------------------------------------------------------------------
 # 1. Zero-Padding Load-Time GPU Repack Kernels (~135 ms for full 5.49 GB)
 # ---------------------------------------------------------------------------
@@ -2122,7 +2143,16 @@ static inline void unpack_aosoa_sb(
         for (uint t = 0u; t < 16u; ++t) {
             uint u = pop_bits32<BL, MASK>(rem, nbits, wp);
             uint idx[8]; decode_idx8<RATE_ID>(u, prev1, prev2, idx);
-            for (uint c = 0u; c < 8u; ++c) dst[c] = half(float(lp[idx[c]]) * alpha);
+            *reinterpret_cast<device half4*>(dst) = half4(
+                half(float(lp[idx[0]]) * alpha),
+                half(float(lp[idx[1]]) * alpha),
+                half(float(lp[idx[2]]) * alpha),
+                half(float(lp[idx[3]]) * alpha));
+            *reinterpret_cast<device half4*>(dst + 4u) = half4(
+                half(float(lp[idx[4]]) * alpha),
+                half(float(lp[idx[5]]) * alpha),
+                half(float(lp[idx[6]]) * alpha),
+                half(float(lp[idx[7]]) * alpha));
             dst += 16u;
         }
     } else {
@@ -2133,29 +2163,76 @@ static inline void unpack_aosoa_sb(
         for (uint t = 0u; t < 8u; ++t) {
             uint u = pop_bits16<BL, MASK>(rem, nbits, wp);
             uint idx[8]; decode_idx8<RATE_ID>(u, prev1, prev2, idx);
-            for (uint c = 0u; c < 8u; ++c) dst[c] = half(float(lp[idx[c]]) * alpha);
+            *reinterpret_cast<device half4*>(dst) = half4(
+                half(float(lp[idx[0]]) * alpha),
+                half(float(lp[idx[1]]) * alpha),
+                half(float(lp[idx[2]]) * alpha),
+                half(float(lp[idx[3]]) * alpha));
+            *reinterpret_cast<device half4*>(dst + 4u) = half4(
+                half(float(lp[idx[4]]) * alpha),
+                half(float(lp[idx[5]]) * alpha),
+                half(float(lp[idx[6]]) * alpha),
+                half(float(lp[idx[7]]) * alpha));
             dst += 16u;
         }
+    }
+}
+
+template <uint RATE_ID, bool IS_SB16, bool HAS_PA, uint N_SB, uint ITERS>
+static inline void unpack_aosoa_panel_sbs(
+    const device uchar* arena_e,
+    const device half* row_alpha_e,
+    const device half* pass_alpha_e,
+    uint mt_start,
+    uint lin_start,
+    uint total_sb,
+    uint lane,
+    const threadgroup half* lp,
+    device half* out_e,
+    ulong n_cols)
+{
+    const uint local_r = lane >> 1;
+    uint cached_mt = 0xFFFFFFFFu;
+    float alpha = 0.0f;
+    for (uint rep = 0u; rep < ITERS; ++rep) {
+        const uint lin = lin_start + rep;
+        if (lin >= total_sb) break;
+        const uint rel_mt = lin / N_SB;
+        const uint sb = lin - rel_mt * N_SB;
+        const uint m_tile = mt_start + rel_mt;
+        const uint rel_row = rel_mt * 16u + local_r;
+        if (m_tile != cached_mt) {
+            const uint abs_row = m_tile * 16u + local_r;
+            alpha = float(row_alpha_e[abs_row]);
+            if (HAS_PA) {
+                alpha *= float(pass_alpha_e[abs_row]);
+            }
+            cached_mt = m_tile;
+        }
+        device half* dst_row = out_e + ulong(rel_row) * n_cols;
+        unpack_aosoa_sb<RATE_ID, IS_SB16>(arena_e, m_tile, sb, N_SB, lane, lp, alpha, dst_row);
     }
 }
 """
 
 
 @functools.lru_cache(maxsize=None)
-def _get_aosoa_unpack_moe_selected_kernel(m: int, n: int, has_pass_alpha: bool):
-    mt = m // 16
+def _get_var_moe_unpack_panel_f16_kernel(m: int, n: int, has_pass_alpha: bool, sb_per_tg: int):
     kt = n // 16
     is_sb16 = (kt % 16) == 0
     n_sb = kt // (16 if is_sb16 else 8)
     sb_flag = "true" if is_sb16 else "false"
-    inputs = ["arena", "offsets", "rates", "cids", "luts", "row_alpha", "exp_ids"]
+    pa_flag = "true" if has_pass_alpha else "false"
+    iters = sb_per_tg // 4
+    inputs = ["arena", "offsets", "rates", "cids", "luts", "row_alpha", "exp_ids", "params"]
     if has_pass_alpha:
         inputs.append("pass_alpha")
-        pa_mul = " * float(pass_alpha[ulong(e) * " + str(m) + "ul + ulong(row)])"
+        pa_ptr_expr = f"pass_alpha + ulong(e) * {m}ul"
     else:
-        pa_mul = ""
+        pa_ptr_expr = "row_alpha_e"
     cases = "\n        ".join(
-        f"case {rid}u: unpack_aosoa_sb<{rid}u, {sb_flag}>(arena_e, m_tile, sb, {n_sb}u, lane, tg_lut, alpha, dst_row); break;"
+        f"case {rid}u: unpack_aosoa_panel_sbs<{rid}u, {sb_flag}, {pa_flag}, {n_sb}u, {iters}u>("
+        f"arena_e, row_alpha_e, pass_alpha_e, mt_start, lin_start, total_sb, lane, tg_lut, out_e, {n}ul); break;"
         for rid in range(9)
     )
     src = f"""
@@ -2164,35 +2241,262 @@ def _get_aosoa_unpack_moe_selected_kernel(m: int, n: int, has_pass_alpha: bool):
         const uint tid = thread_position_in_threadgroup.x;
         const uint sg = tid >> 5;
         const uint lane = tid & 31u;
+        const uint mt_start = params[0];
+        const uint mt_panel = params[1];
+        const uint total_sb = mt_panel * {n_sb}u;
+        const uint lin_start = (threadgroup_position_in_grid.x * 4u + sg) * {iters}u;
+        if (threadgroup_position_in_grid.x * {sb_per_tg}u >= total_sb) return;
+
         threadgroup half tg_lut[4096];
         const device uint4* s4 = reinterpret_cast<const device uint4*>(luts + ulong(cids[e]) * 4096ul);
         threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_lut);
         for (uint i = tid; i < 512u; i += 128u) d4[i] = s4[i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint total_sb = {mt * n_sb}u;
-        const uint lin = threadgroup_position_in_grid.x * 4u + sg;
-        if (lin >= total_sb) return;
-        const uint m_tile = lin / {n_sb}u;
-        const uint sb = lin - m_tile * {n_sb}u;
-        const uint local_r = lane >> 1;
-        const uint row = m_tile * 16u + local_r;
-        const float alpha = float(row_alpha[ulong(e) * {m}ul + ulong(row)]){pa_mul};
+        if (lin_start >= total_sb) return;
         const device uchar* arena_e = arena + ulong(offsets[e]);
-        device half* dst_row = out + (ulong(sel_idx) * {m}ul + ulong(row)) * {n}ul;
+        const device half* row_alpha_e = row_alpha + ulong(e) * {m}ul;
+        const device half* pass_alpha_e = {pa_ptr_expr};
+        const uint row_count = mt_panel * 16u;
+        device half* out_e = out + ulong(sel_idx) * ulong(row_count) * {n}ul;
         const uint rid = uint(rates[e]);
         switch (rid) {{
             {cases}
         }}
     """
     return mx.fast.metal_kernel(
-        name=f"coastline_aosoa_unpack_moe_m{m}_n{n}_pa{int(has_pass_alpha)}",
+        name=f"coastline_aosoa_unpack_moe_panel_m{m}_n{n}_pa{int(has_pass_alpha)}_sb{sb_per_tg}",
         input_names=inputs,
         output_names=["out"],
         header=_MOE_UNPACK_HEADER,
         source=src,
         ensure_row_contiguous=True,
     )
+
+
+def var_moe_unpack_panel_f16(
+    arena: mx.array,
+    offsets: mx.array,
+    rates: mx.array,
+    cids: mx.array,
+    luts: mx.array,
+    row_alpha: mx.array,
+    exp_ids: Optional[mx.array],
+    m: int,
+    n: int,
+    row_start: int,
+    row_count: int,
+    *,
+    pass_alpha: Optional[mx.array] = None,
+    sb_per_tg: Optional[int] = None,
+) -> mx.array:
+    """Unpack output-row panel `[row_start : row_start + row_count]` for selected experts `[E_sel, row_count, N]` FP16.
+
+    Each threadgroup stages its 8 KB LUT once and processes `sb_per_tg` consecutive superblocks
+    (default 16 via `COASTLINE_INKLING_UNPACK_SB`, cutting logical LUT staging by 75%) while
+    preserving exact `half(float(lut[idx]) * alpha)` arithmetic.
+    """
+    m_i = int(m)
+    n_i = int(n)
+    r0 = int(row_start)
+    rc = int(row_count)
+    if m_i <= 0 or (m_i % 16) != 0:
+        raise ValueError(f"var_moe_unpack_panel_f16 requires positive m divisible by 16, got {m}")
+    if n_i <= 0 or (n_i % 16) != 0:
+        raise ValueError(f"var_moe_unpack_panel_f16 requires positive n divisible by 16, got {n}")
+    kt = n_i // 16
+    if (kt % 16) != 0 and (kt % 8) != 0:
+        raise ValueError(f"var_moe_unpack_panel_f16 requires n/16 divisible by 8 or 16, got n={n}")
+    if r0 < 0 or rc <= 0 or (r0 % 16) != 0 or (rc % 16) != 0 or (r0 + rc) > m_i:
+        raise ValueError(
+            f"var_moe_unpack_panel_f16 requires 16-aligned row_start={r0}, row_count={rc} within m={m_i}"
+        )
+    exp_u32 = mx.arange(int(rates.shape[0]), dtype=mx.uint32) if exp_ids is None else exp_ids.astype(mx.uint32)
+    e_sel = int(exp_u32.shape[0])
+    if e_sel == 0:
+        return mx.zeros((0, rc, n_i), dtype=mx.float16)
+
+    sb = resolve_inkling_unpack_sb() if sb_per_tg is None else int(sb_per_tg)
+    if sb < 4 or sb > 128 or (sb % 4) != 0:
+        raise ValueError(f"sb_per_tg must be a multiple of 4 in 4..128, got {sb}")
+
+    mt_start = r0 // 16
+    mt_panel = rc // 16
+    n_sb = kt // (16 if (kt % 16 == 0) else 8)
+    total_sb = mt_panel * n_sb
+    n_tg_x = (total_sb + sb - 1) // sb
+    has_pa = pass_alpha is not None
+    params = mx.array([mt_start, mt_panel], dtype=mx.uint32)
+    inps = [arena, offsets, rates, cids, luts, row_alpha, exp_u32, params]
+    if has_pa:
+        inps.append(pass_alpha)
+    return _get_var_moe_unpack_panel_f16_kernel(m_i, n_i, has_pa, sb)(
+        inputs=inps,
+        grid=(n_tg_x * 128, e_sel, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(e_sel, rc, n_i)],
+        output_dtypes=[mx.float16],
+    )[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _get_var_moe_unpack_gate_up_panel_f16_kernel(
+    m: int,
+    n: int,
+    has_g_pa: bool,
+    has_u_pa: bool,
+    sb_per_tg: int,
+):
+    kt = n // 16
+    is_sb16 = (kt % 16) == 0
+    n_sb = kt // (16 if is_sb16 else 8)
+    sb_flag = "true" if is_sb16 else "false"
+    iters = sb_per_tg // 4
+    inputs = [
+        "ga", "go", "gr", "gc", "gl", "gal",
+        "ua", "uo", "ur", "uc", "ul", "ual",
+        "exp_ids", "params",
+    ]
+    if has_g_pa:
+        inputs.append("gpa")
+    if has_u_pa:
+        inputs.append("upa")
+
+    def _switch_block(pa_bool_str: str) -> str:
+        cases = "\n            ".join(
+            f"case {rid}u: unpack_aosoa_panel_sbs<{rid}u, {sb_flag}, {pa_bool_str}, {n_sb}u, {iters}u>("
+            f"arena_e, row_alpha_e, pass_alpha_e, mt_start, lin_start, total_sb, lane, tg_lut, out_e, {n}ul); break;"
+            for rid in range(9)
+        )
+        return f"switch (rid) {{\n            {cases}\n        }}"
+
+    if has_g_pa and has_u_pa:
+        pa_setup = f"const device half* pass_alpha_e = (is_up ? upa : gpa) + ulong(e) * {m}ul;"
+        dispatch_code = _switch_block("true")
+    elif (not has_g_pa) and (not has_u_pa):
+        pa_setup = "const device half* pass_alpha_e = row_alpha_e;"
+        dispatch_code = _switch_block("false")
+    else:
+        g_pa_expr = f"gpa + ulong(e) * {m}ul" if has_g_pa else "row_alpha_e"
+        u_pa_expr = f"upa + ulong(e) * {m}ul" if has_u_pa else "row_alpha_e"
+        use_pa_expr = "is_up" if has_u_pa else "(!is_up)"
+        pa_setup = f"const device half* pass_alpha_e = is_up ? ({u_pa_expr}) : ({g_pa_expr});"
+        dispatch_code = f"if ({use_pa_expr}) {{\n            {_switch_block('true')}\n        }} else {{\n            {_switch_block('false')}\n        }}"
+
+    src = f"""
+        const uint e_sel = uint(exp_ids_shape[0]);
+        const uint y = threadgroup_position_in_grid.y;
+        const bool is_up = y >= e_sel;
+        const uint sel_idx = is_up ? (y - e_sel) : y;
+        const uint e = uint(exp_ids[sel_idx]);
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = tid >> 5;
+        const uint lane = tid & 31u;
+        const uint mt_start = params[0];
+        const uint mt_panel = params[1];
+        const uint total_sb = mt_panel * {n_sb}u;
+        const uint lin_start = (threadgroup_position_in_grid.x * 4u + sg) * {iters}u;
+        if (threadgroup_position_in_grid.x * {sb_per_tg}u >= total_sb) return;
+
+        const device uchar* pa = is_up ? ua : ga;
+        const device uint* po = is_up ? uo : go;
+        const device uchar* pr = is_up ? ur : gr;
+        const device uchar* pc = is_up ? uc : gc;
+        const device half* pl = is_up ? ul : gl;
+        const device half* pal = is_up ? ual : gal;
+
+        threadgroup half tg_lut[4096];
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(pl + ulong(pc[e]) * 4096ul);
+        threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(tg_lut);
+        for (uint i = tid; i < 512u; i += 128u) d4[i] = s4[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lin_start >= total_sb) return;
+        const device uchar* arena_e = pa + ulong(po[e]);
+        const device half* row_alpha_e = pal + ulong(e) * {m}ul;
+        {pa_setup}
+        const uint row_count = mt_panel * 16u;
+        device half* out_e = out + (ulong(sel_idx) * ulong(2u * row_count) + (is_up ? ulong(row_count) : 0ul)) * {n}ul;
+        const uint rid = uint(pr[e]);
+        {dispatch_code}
+    """
+    return mx.fast.metal_kernel(
+        name=f"coastline_aosoa_unpack_moe_gu_panel_m{m}_n{n}_gp{int(has_g_pa)}_up{int(has_u_pa)}_sb{sb_per_tg}",
+        input_names=inputs,
+        output_names=["out"],
+        header=_MOE_UNPACK_HEADER,
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def var_moe_unpack_gate_up_panel_f16(
+    ga: mx.array, go: mx.array, gr: mx.array, gc: mx.array, gl: mx.array, gal: mx.array,
+    ua: mx.array, uo: mx.array, ur: mx.array, uc: mx.array, ul: mx.array, ual: mx.array,
+    exp_ids: Optional[mx.array],
+    m: int,
+    n: int,
+    row_start: int,
+    row_count: int,
+    *,
+    g_pa: Optional[mx.array] = None,
+    u_pa: Optional[mx.array] = None,
+    sb_per_tg: Optional[int] = None,
+) -> mx.array:
+    """Unpack combined Gate+Up output-row panel into ONE `[E_sel, 2 * row_count, N]` FP16 tensor.
+
+    Rows `[0 : row_count]` hold Gate rows `[row_start : row_start + row_count]` and
+    rows `[row_count : 2 * row_count]` hold Up rows `[row_start : row_start + row_count]`,
+    enabling a single `mx.gather_mm` across both projections with zero concatenation copy.
+    """
+    m_i = int(m)
+    n_i = int(n)
+    r0 = int(row_start)
+    rc = int(row_count)
+    if m_i <= 0 or (m_i % 16) != 0:
+        raise ValueError(f"var_moe_unpack_gate_up_panel_f16 requires positive m divisible by 16, got {m}")
+    if n_i <= 0 or (n_i % 16) != 0:
+        raise ValueError(f"var_moe_unpack_gate_up_panel_f16 requires positive n divisible by 16, got {n}")
+    kt = n_i // 16
+    if (kt % 16) != 0 and (kt % 8) != 0:
+        raise ValueError(f"var_moe_unpack_gate_up_panel_f16 requires n/16 divisible by 8 or 16, got n={n}")
+    if r0 < 0 or rc <= 0 or (r0 % 16) != 0 or (rc % 16) != 0 or (r0 + rc) > m_i:
+        raise ValueError(
+            f"var_moe_unpack_gate_up_panel_f16 requires 16-aligned row_start={r0}, row_count={rc} within m={m_i}"
+        )
+    exp_u32 = mx.arange(int(gr.shape[0]), dtype=mx.uint32) if exp_ids is None else exp_ids.astype(mx.uint32)
+    e_sel = int(exp_u32.shape[0])
+    if e_sel == 0:
+        return mx.zeros((0, 2 * rc, n_i), dtype=mx.float16)
+
+    sb = resolve_inkling_unpack_sb() if sb_per_tg is None else int(sb_per_tg)
+    if sb < 4 or sb > 128 or (sb % 4) != 0:
+        raise ValueError(f"sb_per_tg must be a multiple of 4 in 4..128, got {sb}")
+
+    mt_start = r0 // 16
+    mt_panel = rc // 16
+    n_sb = kt // (16 if (kt % 16 == 0) else 8)
+    total_sb = mt_panel * n_sb
+    n_tg_x = (total_sb + sb - 1) // sb
+    has_g_pa = g_pa is not None
+    has_u_pa = u_pa is not None
+    params = mx.array([mt_start, mt_panel], dtype=mx.uint32)
+    inps = [
+        ga, go, gr, gc, gl, gal,
+        ua, uo, ur, uc, ul, ual,
+        exp_u32, params,
+    ]
+    if has_g_pa:
+        inps.append(g_pa)
+    if has_u_pa:
+        inps.append(u_pa)
+    return _get_var_moe_unpack_gate_up_panel_f16_kernel(m_i, n_i, has_g_pa, has_u_pa, sb)(
+        inputs=inps,
+        grid=(n_tg_x * 128, 2 * e_sel, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(e_sel, 2 * rc, n_i)],
+        output_dtypes=[mx.float16],
+    )[0]
 
 
 def aosoa_unpack_moe_selected(
@@ -2207,24 +2511,24 @@ def aosoa_unpack_moe_selected(
     n: int,
     *,
     pass_alpha: Optional[mx.array] = None,
+    sb_per_tg: Optional[int] = None,
 ) -> mx.array:
     """Unpack selected experts `[len(exp_ids), M, N]` FP16 directly from AoSoA-32 arena."""
-    e_sel = int(exp_ids.shape[0])
-    mt = m // 16
-    kt = n // 16
-    n_sb = kt // (16 if (kt % 16 == 0) else 8)
-    n_tg_x = (mt * n_sb + 3) // 4
-    has_pa = pass_alpha is not None
-    inps = [arena, offsets, rates, cids, luts, row_alpha, exp_ids.astype(mx.uint32)]
-    if has_pa:
-        inps.append(pass_alpha)
-    return _get_aosoa_unpack_moe_selected_kernel(m, n, has_pa)(
-        inputs=inps,
-        grid=(n_tg_x * 128, e_sel, 1),
-        threadgroup=(128, 1, 1),
-        output_shapes=[(e_sel, m, n)],
-        output_dtypes=[mx.float16],
-    )[0]
+    return var_moe_unpack_panel_f16(
+        arena,
+        offsets,
+        rates,
+        cids,
+        luts,
+        row_alpha,
+        exp_ids,
+        m,
+        n,
+        0,
+        m,
+        pass_alpha=pass_alpha,
+        sb_per_tg=sb_per_tg,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2617,4 +2921,7 @@ __all__ = [
     "repack_dense_300_u4",
     "repack_moe_arena_aosoa32",
     "resolve_inkling_opt_flag",
+    "resolve_inkling_unpack_sb",
+    "var_moe_unpack_gate_up_panel_f16",
+    "var_moe_unpack_panel_f16",
 ]

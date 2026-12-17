@@ -70,6 +70,10 @@ from coastline_mlx.qwen4.gemv import (
     _safe_fp16_cast,
     build_paired_lut_200,
     build_paired_lut_300,
+    fused_hc_epilogue_rht8192_mix_small_b,
+    fused_hc_mid_rht256_silu_rht256_small_b,
+    fused_hc_prologue_8192_small_b,
+    fused_hc_residual_inject_8192_small_b,
     fused_moe_router_topk8,
     cquant_dual_gemv_300_soa,
     cquant_linear_rot,
@@ -82,6 +86,7 @@ from coastline_mlx.qwen4.gemv import (
     cquant_moe_prefill_small_reg_gate_up_soa,
     cquant_moe_small_b_gpu_soa,
     qwen4_fp16_prefill_enabled,
+    qwen4_hc_small_b_enabled,
 )
 from coastline_mlx.qwen4.prefill_mma import (
     cquant_moe_prefill_mma_soa,
@@ -109,7 +114,12 @@ from coastline_mlx.qwen4.megakernel import (
     moe_9slot_split_v2,
     resolve_moe_kernel_mode,
 )
-from coastline_mlx.qwen4.tq4 import TQ4KVCache, tq4_unpack
+from coastline_mlx.qwen4.tq4 import (
+    TQ4KVCache,
+    _sdpa_prefill_maybe_fused,
+    qwen4_qsa_force_fused_enabled,
+    tq4_unpack,
+)
 from coastline_mlx.qwen4.decode import (
     embed_lookup_cquant_200_mlx,
     q4_0_engram_gather_mlx,
@@ -949,6 +959,41 @@ class Qwen4GatedResidual(nn.Module):
             mid_rot = fused_hc_mid_rht256_silu_rht256(down_rot, self.basis_256_l.signs, self.basis_256_r.signs)
             up_rot = self.input_mix_weight_up(mid_rot, apply_right=False, apply_left=False)
             mixed = fused_hc_epilogue_rht8192_mix(up_rot, normed, self.basis_8192_l.signs)
+            if not self.use_combine:
+                return mixed
+            return mixed, hyper_input, inj_w
+
+        n_tok = B * T
+        if (
+            self.use_fused_hc
+            and 2 <= n_tok <= 8
+            and qwen4_hc_small_b_enabled()
+            and hyper_input.dtype == mx.bfloat16
+            and self.hc_count == 4
+            and self.hidden_size == 2048
+            and self.input_mix_weight_down.soa is not None
+            and self.input_mix_weight_up.soa is not None
+            and self.input_mix_weight_down.m == 256
+            and self.input_mix_weight_down.n == 8192
+            and self.input_mix_weight_up.m == 8192
+            and self.input_mix_weight_up.n == 256
+        ):
+            normed, normed_rot, inj_w = fused_hc_prologue_8192_small_b(
+                hyper_input,
+                self.hc_norm.weight_plus_1,
+                self.basis_8192_r.signs,
+                self.hc_norm.eps,
+                self.block_inject_weight if self.use_combine else None,
+                rot_dtype=mx.float16,
+            )
+            down_rot = self.input_mix_weight_down(normed_rot, apply_right=False, apply_left=False)
+            mid_rot = fused_hc_mid_rht256_silu_rht256_small_b(
+                down_rot, self.basis_256_l.signs, self.basis_256_r.signs, out_dtype=mx.float16
+            )
+            up_rot = self.input_mix_weight_up(mid_rot, apply_right=False, apply_left=False)
+            mixed = fused_hc_epilogue_rht8192_mix_small_b(
+                up_rot, normed, self.basis_8192_l.signs, out_batch_shape=(B, T)
+            )
             if not self.use_combine:
                 return mixed
             return mixed, hyper_input, inj_w
@@ -2624,7 +2669,7 @@ class Qwen4PLELayer(nn.Module):
         if snap_out is not None:
             snap_out["conv_history"] = full
         if ple_cache is not None:
-            ple_cache["conv_state"] = full[:, -self.short_conv_state_len:, :]
+            ple_cache["conv_state"] = mx.contiguous(full[:, -self.short_conv_state_len:, :])
 
         # Exact dilated conv: sum_{j=0..3} full[:, t + j*3, :] * w[:, j]
         w = self.conv_weight_2d.astype(x.dtype)  # (C, 4)
@@ -3049,6 +3094,11 @@ class Qwen4Attention(nn.Module):
             n_blocks = int(idx_cache["n_pooled"])
             pooled_k = idx_cache["pooled_keys"][:, :n_blocks, :]  # (B, n_blocks, 128)
         else:
+            if offset > 0:
+                raise ValueError(
+                    f"QSA attention with nonzero KV cache offset ({offset}) requires a matching idx_cache "
+                    "to reconstruct historical pooled keys."
+                )
             if kv_len <= budget:
                 return None, 0
             n_blocks = kv_len // self.idx_compress
@@ -3232,7 +3282,7 @@ class Qwen4Attention(nn.Module):
             k_pre, v_pre = _slice_prefix_kv(offset + n_dense)
             pre_mask = None if n_dense == 1 else "causal"
             attn_parts.append(
-                mx.fast.scaled_dot_product_attention(
+                _sdpa_prefill_maybe_fused(
                     queries[:, :, :n_dense, :], k_pre, v_pre, scale=self.scale, mask=pre_mask
                 )
             )
@@ -3251,8 +3301,10 @@ class Qwen4Attention(nn.Module):
             if tile_blk_start <= eff_block_topk:
                 k_tile, v_tile = _slice_prefix_kv(q_end + 1)
             else:
-                # Max-pool block scores across queries in this tile over strictly-past blocks [0, tile_blk_start)
-                tile_scores = mx.max(scores[:, l0:l1, :tile_blk_start], axis=1)  # (B, tile_blk_start)
+                # Strictly causal historical block selection using ONLY tile anchor query `l0`
+                # (position `q_start <= q_pos` for every query in `[l0, l1)`), preventing any
+                # future token `> q_start` from influencing earlier queries inside the same tile.
+                tile_scores = scores[:, l0, :tile_blk_start]  # (B, tile_blk_start)
                 top_blk = mx.argpartition(-tile_scores, kth=eff_block_topk - 1, axis=-1)[:, :eff_block_topk]
                 top_blk = mx.sort(top_blk, axis=-1).astype(mx.int32)
                 past_tok_idx = (top_blk[:, :, None] * C + blk_offs).reshape(B, eff_block_topk * C)
@@ -3264,7 +3316,7 @@ class Qwen4Attention(nn.Module):
                 k_tile, v_tile = _gather_kv(all_idx)
 
             attn_parts.append(
-                mx.fast.scaled_dot_product_attention(
+                _sdpa_prefill_maybe_fused(
                     q_tile, k_tile, v_tile, scale=self.scale, mask=tile_mask
                 )
             )
@@ -3439,7 +3491,7 @@ class Qwen4Attention(nn.Module):
                     idx_snap_out=idx_snap_out,
                 )
                 if scores is None:
-                    attn = mx.fast.scaled_dot_product_attention(
+                    attn = _sdpa_prefill_maybe_fused(
                         queries, keys, values, scale=self.scale, mask=mask
                     )
                 else:
@@ -3456,7 +3508,7 @@ class Qwen4Attention(nn.Module):
                     idx_snap_out=idx_snap_out,
                 )
                 eff_mask = qsa_mask if qsa_mask is not None else mask
-                attn = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=self.scale, mask=eff_mask)
+                attn = _sdpa_prefill_maybe_fused(queries, keys, values, scale=self.scale, mask=eff_mask)
         attn = attn.transpose(0, 2, 1, 3).reshape(B, L, self.num_heads * self.head_dim)
         if use_fused and B == 1 and L == 1 and self.num_heads * self.head_dim == 4096:
             attn_rot = fused_qsa_gate_rht4096(attn, gate, self.basis_out_in.signs)
@@ -4178,7 +4230,17 @@ class Qwen4DecoderLayer(nn.Module):
                 sub_out = sub_out[:, -1:, :]
                 inj_w = inj_w[:, -1:, :]
                 T = 1
-            hidden_states = hyper_in + (sub_out[:, :, None, :] * inj_w[:, :, :, None]).reshape(B, T, -1)
+            if (
+                self.attn_hyper_connection.use_fused_hc
+                and 2 <= B * T <= 8
+                and qwen4_hc_small_b_enabled()
+                and hyper_in.dtype == mx.bfloat16
+                and int(hyper_in.shape[-1]) == 8192
+                and int(sub_out.shape[-1]) == 2048
+            ):
+                hidden_states = fused_hc_residual_inject_8192_small_b(hyper_in, sub_out, inj_w)
+            else:
+                hidden_states = hyper_in + (sub_out[:, :, None, :] * inj_w[:, :, :, None]).reshape(B, T, -1)
 
         mixed, hyper_in, inj_w = self.mlp_hyper_connection(hidden_states)
         if (
@@ -4205,6 +4267,15 @@ class Qwen4DecoderLayer(nn.Module):
             sub_out = self.mlp(mixed)
             if self.mlp_hyper_connection.use_fused_hc and B == 1 and T == 1:
                 hidden_states = fused_hc_residual_inject_8192(hyper_in, sub_out, inj_w)
+            elif (
+                self.mlp_hyper_connection.use_fused_hc
+                and 2 <= B * T <= 8
+                and qwen4_hc_small_b_enabled()
+                and hyper_in.dtype == mx.bfloat16
+                and int(hyper_in.shape[-1]) == 8192
+                and int(sub_out.shape[-1]) == 2048
+            ):
+                hidden_states = fused_hc_residual_inject_8192_small_b(hyper_in, sub_out, inj_w)
             else:
                 hidden_states = hyper_in + (sub_out[:, :, None, :] * inj_w[:, :, :, None]).reshape(B, T, -1)
         return hidden_states
