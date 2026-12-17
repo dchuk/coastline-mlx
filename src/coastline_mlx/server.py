@@ -417,6 +417,60 @@ def _extract_message_text(content: Union[str, List[Dict[str, Any]], None]) -> st
     return extract_message_text(content)
 
 
+def _prefix_cache_source(match_mode: str, cached_tokens: int) -> str:
+    """Map HotSessionPool `match_mode` + hit length to canonical source (`ram`, `ssd`, or `cold`)."""
+    if int(cached_tokens) <= 0:
+        return "cold"
+    if match_mode == "disk_warm":
+        return "ssd"
+    if match_mode in ("hot_live", "checkpoint_rewind"):
+        return "ram"
+    return "cold"
+
+
+def _format_prefix_cache_log(
+    *,
+    cached_tokens: int,
+    prompt_len: int,
+    source: str,
+) -> str:
+    """Format a concise single-line server prefix-cache HIT/MISS telemetry log."""
+    cached = max(0, int(cached_tokens))
+    total = max(0, int(prompt_len))
+    if cached > 0 and source in ("ram", "ssd"):
+        pct = 100.0 * cached / max(total, 1)
+        return f"[Coastline Server] Prefix cache: HIT {cached}/{total} tok ({pct:.1f}%, source={source})"
+    return f"[Coastline Server] Prefix cache: MISS 0/{total} tok (cold prefill)"
+
+
+_DYNAMIC_SYSTEM_TAIL_MARKERS: Tuple[str, ...] = (
+    "\n<other_agents",
+    "\n<active_agents",
+    "\n<environment_details",
+    "\n<system-reminder",
+    "\n<workspace_state",
+    "\ncurrent date",
+    "\ncurrent time",
+    "\ntoday's date",
+    "\ncurrent working directory",
+    "\ndate:",
+)
+
+
+def _find_dynamic_system_split_pos(text: str) -> Optional[int]:
+    """Find earliest dynamic-footer marker in the tail half of a long system prompt, if present."""
+    if not text or len(text) < 1024:
+        return None
+    lower = text.lower()
+    min_pos = len(lower) // 2
+    best: Optional[int] = None
+    for marker in _DYNAMIC_SYSTEM_TAIL_MARKERS:
+        idx = lower.find(marker, min_pos)
+        if idx != -1 and (best is None or idx < best):
+            best = idx
+    return best
+
+
 class CoastlineEngine:
     """Thread-safe single-GPU inference engine powering the OpenAI HTTP/SSE server."""
 
@@ -434,6 +488,11 @@ class CoastlineEngine:
     _session_index: Optional[CrossRequestSessionIndex] = None
     _disk_cache: Optional[WarmDiskCache] = None
     _session_pool: Optional[HotSessionPool] = None
+    prefix_cache_hits: int = 0
+    prefix_cache_misses: int = 0
+    prefix_tokens_saved: int = 0
+    prefix_ram_hits: int = 0
+    prefix_ssd_hits: int = 0
 
     def __init__(
         self,
@@ -539,6 +598,59 @@ class CoastlineEngine:
             if (session_cache and supports_session)
             else None
         )
+        self._telemetry_lock = threading.Lock()
+        self.prefix_cache_hits = 0
+        self.prefix_cache_misses = 0
+        self.prefix_tokens_saved = 0
+        self.prefix_ram_hits = 0
+        self.prefix_ssd_hits = 0
+
+    def _get_telemetry_lock(self) -> threading.Lock:
+        lock = self.__dict__.get("_telemetry_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self._telemetry_lock = lock
+        return lock
+
+    def _record_prefix_cache_outcome(
+        self,
+        *,
+        cached_tokens: int,
+        prompt_len: int,
+        match_mode: str,
+    ) -> str:
+        """Update cumulative prefix-cache telemetry counters and return canonical source (`ram`/`ssd`/`cold`)."""
+        cached = max(0, int(cached_tokens))
+        source = _prefix_cache_source(match_mode, cached)
+        with self._get_telemetry_lock():
+            if cached > 0 and source in ("ram", "ssd"):
+                self.prefix_cache_hits = int(self.__dict__.get("prefix_cache_hits", 0)) + 1
+                self.prefix_tokens_saved = int(self.__dict__.get("prefix_tokens_saved", 0)) + cached
+                if source == "ssd":
+                    self.prefix_ssd_hits = int(self.__dict__.get("prefix_ssd_hits", 0)) + 1
+                else:
+                    self.prefix_ram_hits = int(self.__dict__.get("prefix_ram_hits", 0)) + 1
+            else:
+                self.prefix_cache_misses = int(self.__dict__.get("prefix_cache_misses", 0)) + 1
+        return source
+
+    def prefix_cache_stats(self) -> Dict[str, Any]:
+        """Return cumulative prefix-cache hit/miss/saved-token counters."""
+        with self._get_telemetry_lock():
+            hits = int(self.__dict__.get("prefix_cache_hits", 0))
+            misses = int(self.__dict__.get("prefix_cache_misses", 0))
+            saved = int(self.__dict__.get("prefix_tokens_saved", 0))
+            ram_hits = int(self.__dict__.get("prefix_ram_hits", 0))
+            ssd_hits = int(self.__dict__.get("prefix_ssd_hits", 0))
+        total = hits + misses
+        return {
+            "prefix_cache_hits": hits,
+            "prefix_cache_misses": misses,
+            "prefix_tokens_saved": saved,
+            "prefix_ram_hits": ram_hits,
+            "prefix_ssd_hits": ssd_hits,
+            "hit_rate": round(hits / total, 4) if total > 0 else 0.0,
+        }
 
     def _make_session_ring_fn(self):
         if isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
@@ -959,8 +1071,10 @@ class CoastlineEngine:
         Combines:
           1. Zero-probe O(N) penultimate turn-boundary detection (`<|im_end|>` / `<|end_message|>`),
              so editing or regenerating the last user turn hits instant Warm Start.
-          2. Exact system+tools prefix boundary (via sentinel user probe for new chats).
-          3. Periodic checkpoints on long prompts.
+          2. Exact system+tools prefix boundary (and pre-dynamic-footer boundary for long system
+             prompts) via sentinel user probe for new chats.
+          3. Coarse chunk-aligned interior checkpoints (`2048, 4096, 6144, ...`) across long prompts
+             so dynamic tails near the end of long system prompts still hit interior RAM/SSD caches.
         """
         total = len(prompt_ids)
         if total < 40:
@@ -973,13 +1087,20 @@ class CoastlineEngine:
             for tb in find_turn_boundary_checkpoints(prompt_ids, turn_end_ids):
                 if 0 < tb < total - 1:
                     cps.add(tb)
+            if messages is None and total >= 80:
+                for idx, tid in enumerate(prompt_ids):
+                    if int(tid) in turn_end_ids:
+                        first_tb = idx + 1
+                        if 64 <= first_tb <= total - 16:
+                            cps.add(first_tb)
+                        break
 
         if total < 80:
             return sorted(cps)
 
         max_cp = total - 16
 
-        # 1. Exact system + tools prefix boundary via sentinel probe LCP
+        # 1. Exact system + tools prefix boundary (and optional pre-dynamic-footer boundary)
         if messages:
             sys_prefix: List[ChatMessage] = []
             for m in messages:
@@ -1014,15 +1135,75 @@ class CoastlineEngine:
                 except Exception:
                     pass
 
-        # 2. Periodic checkpoints for long prompts (aligned with model chunk step, spaced >=256 from existing)
-        interval = max(256, int(periodic_interval if periodic_interval is not None else self._prefill_chunk_size()))
-        off = interval
-        added_periodic = 0
-        while off <= max_cp and added_periodic < 4:
-            if all(abs(off - existing) >= 256 for existing in cps):
-                cps.add(off)
-                added_periodic += 1
-            off += interval
+            if sys_prefix and total >= 1024:
+                last_sys_text = _extract_message_text(sys_prefix[-1].content)
+                split_pos = _find_dynamic_system_split_pos(last_sys_text)
+                if split_pos is not None:
+                    try:
+                        dyn_probe_msgs = (
+                            list(sys_prefix[:-1])
+                            + [
+                                ChatMessage(
+                                    role=sys_prefix[-1].role,
+                                    content=last_sys_text[:split_pos] + "__COASTLINE_WARM_CP_SENTINEL__",
+                                ),
+                                ChatMessage(role="user", content="x"),
+                            ]
+                        )
+                        dyn_text = self.format_chat_prompt(
+                            dyn_probe_msgs,
+                            tools=tools,
+                            tool_choice=tool_choice,
+                            enable_thinking=enable_thinking,
+                            reasoning_effort=reasoning_effort,
+                            preserve_thinking=preserve_thinking,
+                            chat_template_kwargs=chat_template_kwargs,
+                        )
+                        dyn_ids = self.encode_prompt(dyn_text)
+                        dyn_lcp = 0
+                        dyn_lim = min(len(prompt_ids), len(dyn_ids))
+                        while dyn_lcp < dyn_lim and int(prompt_ids[dyn_lcp]) == int(dyn_ids[dyn_lcp]):
+                            dyn_lcp += 1
+                        if 64 <= dyn_lcp <= max_cp and all(abs(dyn_lcp - existing) >= 8 for existing in cps):
+                            cps.add(dyn_lcp)
+                    except Exception:
+                        pass
+
+        # 2. Coarse interior checkpoints aligned with prefill chunks across the full prompt
+        if periodic_interval is not None:
+            interval = max(256, int(periodic_interval))
+            off = interval
+            added_periodic = 0
+            while off <= max_cp and added_periodic < 12:
+                if all(abs(off - existing) >= 64 for existing in cps):
+                    cps.add(off)
+                    added_periodic += 1
+                off += interval
+        elif max_cp >= 2048:
+            # Long prompts (>= 2048 tokens): place coarse interior checkpoints every 2048 tokens
+            # up to 16K (exact multiple of both 512 and 1024 prefill chunk sizes), then stride
+            # 4096 up to 32K and 8192 beyond so dynamic tails never force cold prefill from 0.
+            off = 2048
+            added_periodic = 0
+            while off <= max_cp and added_periodic < 12:
+                if all(abs(off - existing) >= 64 for existing in cps):
+                    cps.add(off)
+                    added_periodic += 1
+                if off < 16384:
+                    off += 2048
+                elif off < 32768:
+                    off += 4096
+                else:
+                    off += 8192
+        else:
+            interval = max(512, int(self._prefill_chunk_size()))
+            off = interval
+            added_periodic = 0
+            while off <= max_cp and added_periodic < 4:
+                if all(abs(off - existing) >= 64 for existing in cps):
+                    cps.add(off)
+                    added_periodic += 1
+                off += interval
 
         return sorted(cps)
 
@@ -1043,6 +1224,8 @@ class CoastlineEngine:
                 "cached_tokens": 0,
                 "prefilled_tokens": 0,
                 "total_cached_tokens": 0,
+                "source": "cold",
+                "elapsed_ms": 0.0,
                 "prefill_ms": 0.0,
                 "match_mode": "disabled",
             }
@@ -1055,6 +1238,8 @@ class CoastlineEngine:
                 "cached_tokens": 0,
                 "prefilled_tokens": 0,
                 "total_cached_tokens": 0,
+                "source": "cold",
+                "elapsed_ms": 0.0,
                 "prefill_ms": 0.0,
                 "match_mode": "noop",
             }
@@ -1062,22 +1247,30 @@ class CoastlineEngine:
         target_ids = [int(t) for t in prompt_ids[:target_len]]
         # Sentinel `-1` ensures `acquire()` allows exact matches up to `len == target_len`.
         probe_ids = target_ids + [-1]
+        t0 = time.perf_counter()
         acquired = self._session_pool.acquire(
             probe_ids,
             make_cache_fn=self.model.make_cache,
             make_ring_fn=self._make_session_ring_fn(),
         )
-        t0 = time.perf_counter()
         prefix_len = int(acquired.prefix_len)
         uncached_len = max(target_len - prefix_len, 0)
+        prefix_source = self._record_prefix_cache_outcome(
+            cached_tokens=prefix_len,
+            prompt_len=total_len,
+            match_mode=acquired.match_mode,
+        )
         had_error = False
         was_cancelled = False
         extra_checkpoints: List[Tuple[Any, Optional[Any]]] = []
         progress_cb = self._make_prefill_progress_cb(label="Coastline /v1/prefill")
-        if target_len >= 256 or prefix_len > 0:
+        if total_len >= 64:
             print(
-                f"[Coastline /v1/prefill] prompt={total_len} tok "
-                f"(cached={prefix_len} [{acquired.match_mode}], prefill={uncached_len})",
+                _format_prefix_cache_log(
+                    cached_tokens=prefix_len,
+                    prompt_len=total_len,
+                    source=prefix_source,
+                ),
                 flush=True,
             )
 
@@ -1194,6 +1387,7 @@ class CoastlineEngine:
             mx.clear_cache()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        rounded_ms = round(elapsed_ms, 2)
         if was_cancelled:
             return {
                 "status": "cancelled",
@@ -1201,7 +1395,9 @@ class CoastlineEngine:
                 "cached_tokens": prefix_len,
                 "prefilled_tokens": 0,
                 "total_cached_tokens": prefix_len,
-                "prefill_ms": round(elapsed_ms, 2),
+                "source": prefix_source,
+                "elapsed_ms": rounded_ms,
+                "prefill_ms": rounded_ms,
                 "match_mode": acquired.match_mode,
             }
         if target_len >= 256 or prefix_len > 0:
@@ -1217,7 +1413,9 @@ class CoastlineEngine:
             "cached_tokens": prefix_len,
             "prefilled_tokens": max(target_len - prefix_len, 0),
             "total_cached_tokens": target_len,
-            "prefill_ms": round(elapsed_ms, 2),
+            "source": prefix_source,
+            "elapsed_ms": rounded_ms,
+            "prefill_ms": rounded_ms,
             "match_mode": acquired.match_mode,
         }
 
@@ -1408,12 +1606,20 @@ class CoastlineEngine:
         cached_tokens = int(acquired.prefix_len) if acquired is not None else 0
         uncached_tokens = max(prompt_len - cached_tokens, 0)
         match_mode = acquired.match_mode if acquired is not None else "disabled"
+        prefix_source = self._record_prefix_cache_outcome(
+            cached_tokens=cached_tokens,
+            prompt_len=prompt_len,
+            match_mode=match_mode,
+        )
         log_prefill = prompt_len >= 256 or cached_tokens > 0
         t_req_start = time.perf_counter()
-        if log_prefill:
+        if prompt_len >= 64:
             print(
-                f"[Coastline] prompt={prompt_len} tok "
-                f"(cached={cached_tokens} [{match_mode}], prefill={uncached_tokens})",
+                _format_prefix_cache_log(
+                    cached_tokens=cached_tokens,
+                    prompt_len=prompt_len,
+                    source=prefix_source,
+                ),
                 flush=True,
             )
 
@@ -1784,7 +1990,7 @@ class CoastlineEngine:
                 self._session_index.ingest(list(prompt_ids) + generated_ids)
             mx.clear_cache()
 
-    async def generate_complete(
+    async def _generate_complete_details(
         self,
         prompt_ids: List[int],
         *,
@@ -1797,14 +2003,15 @@ class CoastlineEngine:
         presence_penalty: float = 0.0,
         checkpoint_offsets: Optional[Sequence[int]] = None,
         cancel_event: Optional[threading.Event] = None,
-    ) -> Tuple[str, str, int, int, float]:
-        """Run a full non-streaming generation under the single-GPU lock."""
+    ) -> Tuple[str, str, int, int, int, float]:
+        """Run a full non-streaming text generation returning `(text, finish, prompt_tokens, cached_tokens, completion_tokens, tps)`."""
         ev = cancel_event if cancel_event is not None else threading.Event()
 
-        def _run() -> Tuple[str, str, int, int, float]:
+        def _run() -> Tuple[str, str, int, int, int, float]:
             chunks: List[str] = []
             finish = "stop"
             p_toks = len(prompt_ids)
+            cached = 0
             c_toks = 0
             tps = 0.0
             for d in self._generate_sync(
@@ -1824,9 +2031,10 @@ class CoastlineEngine:
                 if d.finish_reason is not None:
                     finish = d.finish_reason
                 p_toks = d.prompt_tokens
+                cached = d.cached_tokens
                 c_toks = d.completion_tokens
                 tps = d.generation_tps
-            return "".join(chunks), finish, p_toks, c_toks, tps
+            return "".join(chunks), finish, p_toks, cached, c_toks, tps
 
         loop = asyncio.get_running_loop()
         async with self._gpu_lock:
@@ -1836,6 +2044,35 @@ class CoastlineEngine:
             finally:
                 if self._active_cancel_event is ev:
                     self._active_cancel_event = None
+
+    async def generate_complete(
+        self,
+        prompt_ids: List[int],
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        stop_strings: List[str],
+        seed: Optional[int],
+        presence_penalty: float = 0.0,
+        checkpoint_offsets: Optional[Sequence[int]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[str, str, int, int, float]:
+        """Run a full non-streaming generation under the single-GPU lock."""
+        text, finish, p_toks, _cached, c_toks, tps = await self._generate_complete_details(
+            prompt_ids,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            presence_penalty=presence_penalty,
+            stop_strings=stop_strings,
+            seed=seed,
+            checkpoint_offsets=checkpoint_offsets,
+            cancel_event=cancel_event,
+        )
+        return text, finish, p_toks, c_toks, tps
 
     async def generate_chat_complete(
         self,
@@ -2621,6 +2858,18 @@ def create_app(
             if (eng is not None and eng._disk_cache is not None)
             else None
         )
+        prefix_stats = (
+            eng.prefix_cache_stats()
+            if eng is not None
+            else {
+                "prefix_cache_hits": 0,
+                "prefix_cache_misses": 0,
+                "prefix_tokens_saved": 0,
+                "prefix_ram_hits": 0,
+                "prefix_ssd_hits": 0,
+                "hit_rate": 0.0,
+            }
+        )
         macos_stats = get_macos_memory_stats()
         return {
             "status": "ok",
@@ -2630,6 +2879,12 @@ def create_app(
             "active_memory_gb": active_gb,
             "peak_memory_gb": peak_gb,
             "cache_memory_gb": cache_gb,
+            "prefix_cache_hits": prefix_stats["prefix_cache_hits"],
+            "prefix_cache_misses": prefix_stats["prefix_cache_misses"],
+            "prefix_tokens_saved": prefix_stats["prefix_tokens_saved"],
+            "prefix_ram_hits": prefix_stats["prefix_ram_hits"],
+            "prefix_ssd_hits": prefix_stats["prefix_ssd_hits"],
+            "prefix_cache": prefix_stats,
             "metal": {
                 "active_memory_gb": active_gb,
                 "peak_memory_gb": peak_gb,
@@ -2757,10 +3012,10 @@ def create_app(
             if res.tool_calls:
                 msg_out["tool_calls"] = [tc.to_openai_dict() for tc in res.tool_calls]
             usage_out: Dict[str, Any] = {
-                "prompt_tokens": res.prompt_tokens,
-                "completion_tokens": res.completion_tokens,
-                "total_tokens": res.prompt_tokens + res.completion_tokens,
-                "prompt_tokens_details": {"cached_tokens": res.cached_tokens},
+                "prompt_tokens": int(res.prompt_tokens),
+                "completion_tokens": int(res.completion_tokens),
+                "total_tokens": int(res.prompt_tokens) + int(res.completion_tokens),
+                "prompt_tokens_details": {"cached_tokens": int(res.cached_tokens)},
             }
             if budget_active or res.thinking_budget_forced_close:
                 usage_out["thinking_budget_forced_close"] = bool(res.thinking_budget_forced_close)
@@ -2909,10 +3164,10 @@ def create_app(
 
             if include_usage:
                 u_obj: Dict[str, Any] = {
-                    "prompt_tokens": last_p,
-                    "completion_tokens": last_c,
-                    "total_tokens": last_p + last_c,
-                    "prompt_tokens_details": {"cached_tokens": last_cached},
+                    "prompt_tokens": int(last_p),
+                    "completion_tokens": int(last_c),
+                    "total_tokens": int(last_p) + int(last_c),
+                    "prompt_tokens_details": {"cached_tokens": int(last_cached)},
                 }
                 if budget_active or forced_close:
                     u_obj["thinking_budget_forced_close"] = bool(forced_close)
@@ -2953,7 +3208,7 @@ def create_app(
         model_name = req.model or eng.model_id
 
         if not req.stream:
-            text, finish_reason, p_toks, c_toks, tps = await eng.generate_complete(
+            text, finish_reason, p_toks, cached_toks, c_toks, tps = await eng._generate_complete_details(
                 prompt_ids,
                 max_tokens=req.max_tokens,
                 temperature=req.temperature,
@@ -2978,9 +3233,10 @@ def create_app(
                     }
                 ],
                 "usage": {
-                    "prompt_tokens": p_toks,
-                    "completion_tokens": c_toks,
-                    "total_tokens": p_toks + c_toks,
+                    "prompt_tokens": int(p_toks),
+                    "completion_tokens": int(c_toks),
+                    "total_tokens": int(p_toks) + int(c_toks),
+                    "prompt_tokens_details": {"cached_tokens": int(cached_toks)},
                 },
             }
             return JSONResponse(
@@ -2991,7 +3247,7 @@ def create_app(
         include_usage = bool(req.stream_options and req.stream_options.include_usage)
 
         async def _sse_text() -> AsyncGenerator[str, None]:
-            last_p, last_c = len(prompt_ids), 0
+            last_p, last_c, last_cached = len(prompt_ids), 0, 0
             cancel_event = threading.Event()
             stream_aiter = eng.generate_stream(
                 prompt_ids,
@@ -3013,6 +3269,7 @@ def create_app(
                     continue
                 last_p = delta.prompt_tokens
                 last_c = delta.completion_tokens
+                last_cached = delta.cached_tokens
                 if delta.text or delta.finish_reason is not None:
                     chunk = {
                         "id": completion_id,
@@ -3041,9 +3298,10 @@ def create_app(
                     "model": model_name,
                     "choices": [],
                     "usage": {
-                        "prompt_tokens": last_p,
-                        "completion_tokens": last_c,
-                        "total_tokens": last_p + last_c,
+                        "prompt_tokens": int(last_p),
+                        "completion_tokens": int(last_c),
+                        "total_tokens": int(last_p) + int(last_c),
+                        "prompt_tokens_details": {"cached_tokens": int(last_cached)},
                     },
                 }
                 yield f"data: {json.dumps(usage_chunk)}\n\n"
@@ -3156,10 +3414,12 @@ def create_app(
             stop_reason, stop_seq = _map_anthropic_stop_reason(
                 res.finish_reason, res.matched_stop_sequence
             )
+            cached_in = int(res.cached_tokens)
+            uncached_in = max(int(res.prompt_tokens) - cached_in, 0)
             usage_out: Dict[str, Any] = {
-                "input_tokens": res.prompt_tokens,
-                "output_tokens": res.completion_tokens,
-                "cache_read_input_tokens": res.cached_tokens,
+                "input_tokens": uncached_in,
+                "output_tokens": int(res.completion_tokens),
+                "cache_read_input_tokens": cached_in,
             }
             if res.thinking_budget_forced_close:
                 usage_out["thinking_budget_forced_close"] = True
@@ -3191,6 +3451,8 @@ def create_app(
             cancel_event = threading.Event()
 
             def _make_message_start(inp_toks: int, cached_toks: int) -> str:
+                cached_in = int(cached_toks)
+                uncached_in = max(int(inp_toks) - cached_in, 0)
                 return _evt(
                     "message_start",
                     {
@@ -3204,9 +3466,9 @@ def create_app(
                             "stop_reason": None,
                             "stop_sequence": None,
                             "usage": {
-                                "input_tokens": inp_toks,
+                                "input_tokens": uncached_in,
                                 "output_tokens": 0,
-                                "cache_read_input_tokens": cached_toks,
+                                "cache_read_input_tokens": cached_in,
                             },
                         },
                     },

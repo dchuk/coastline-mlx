@@ -65,7 +65,9 @@ from coastline_mlx.qwen4.fused import (
     qwen4_gdn_step_or_deferred,
     set_qwen4_gdn_ssm_state,
 )
+from coastline_mlx._device import resolve_g13_bool_flag
 from coastline_mlx.qwen4.gemv import (
+    _safe_fp16_cast,
     build_paired_lut_200,
     build_paired_lut_300,
     fused_moe_router_topk8,
@@ -79,6 +81,13 @@ from coastline_mlx.qwen4.gemv import (
     cquant_moe_prefill_small_reg_down_soa,
     cquant_moe_prefill_small_reg_gate_up_soa,
     cquant_moe_small_b_gpu_soa,
+    qwen4_fp16_prefill_enabled,
+)
+from coastline_mlx.qwen4.prefill_mma import (
+    cquant_moe_prefill_mma_soa,
+    cquant_prefill_mma_soa,
+    qwen4_fused_moe_mma_enabled,
+    qwen4_fused_prefill_mma_enabled,
 )
 from coastline_mlx.qwen4.basis import (
     PowerOf2BasisMLX,
@@ -100,7 +109,7 @@ from coastline_mlx.qwen4.megakernel import (
     moe_9slot_split_v2,
     resolve_moe_kernel_mode,
 )
-from coastline_mlx.qwen4.tq4 import TQ4KVCache
+from coastline_mlx.qwen4.tq4 import TQ4KVCache, tq4_unpack
 from coastline_mlx.qwen4.decode import (
     embed_lookup_cquant_200_mlx,
     q4_0_engram_gather_mlx,
@@ -315,7 +324,17 @@ class Qwen4QuantLinear(nn.Module):
         out_dtype: Optional[mx.Dtype] = None,
     ) -> mx.array:
         eff_dtype = x.dtype if out_dtype is None else out_dtype
-        x_in = self.basis_right.apply_last(x, out_dtype=mx.float32) if (apply_right and self.basis_right is not None) else x
+        if apply_right and self.basis_right is not None:
+            b = x.size // self.n
+            if b <= 8:
+                rot_dtype = mx.float32
+            elif qwen4_fp16_prefill_enabled() or qwen4_fused_prefill_mma_enabled():
+                rot_dtype = mx.float16
+            else:
+                rot_dtype = mx.bfloat16
+            x_in = self.basis_right.apply_last(x, out_dtype=rot_dtype)
+        else:
+            x_in = x
         y_rot = cquant_linear_rot(
             x_in,
             packed=self.packed,
@@ -689,32 +708,52 @@ class Qwen4QuantLMHead(nn.Module):
         )
 
     def __call__(self, x: mx.array) -> mx.array:
-        # For large prefill (B*T > 8), chunk vocab to keep temp BF16 matrix < 128 MB
+        # For large prefill (B*T > 8), chunk vocab to keep temp FP16/BF16 matrix < 128 MB
         b_tot = x.size // self.hidden_size
         if b_tot <= 8:
             return self.proj(x, apply_right=True, apply_left=False)
         orig_shape = x.shape
-        x_rot = self.basis_right.apply_last(x.reshape(b_tot, self.hidden_size), out_dtype=mx.bfloat16)
+        use_fused_mma = (
+            qwen4_fused_prefill_mma_enabled()
+            and self.proj.soa is not None
+            and (self.hidden_size % 256 == 0)
+        )
+        use_fp16 = qwen4_fp16_prefill_enabled()
+        mm_dtype = mx.float16 if (use_fp16 or use_fused_mma) else mx.bfloat16
+        x_rot = self.basis_right.apply_last(x.reshape(b_tot, self.hidden_size), out_dtype=mm_dtype)
         chunk_v = 31040  # 248320 / 8, multiple of 16
-        n_tiles_per_chunk = (chunk_v // 16) * (self.hidden_size // 16)
         outs = []
         for i in range(0, self.vocab_size, chunk_v):
             v1 = min(i + chunk_v, self.vocab_size)
             cv = v1 - i
-            if self.proj.soa is not None:
+            if use_fused_mma:
+                assert self.proj.soa is not None
                 mt0 = i // 16
                 mt1 = v1 // 16
-                q_blk = unpack_soa_to_dense_mlx(
-                    self.proj.soa[mt0:mt1], self.proj.lut, cv, self.hidden_size, 3.0, out_dtype=mx.bfloat16
+                y_blk = cquant_prefill_mma_soa(
+                    x_rot,
+                    self.proj.soa[mt0:mt1],
+                    self.proj.lut,
+                    self.proj.row_alpha[i:v1],
+                    cv,
+                    self.hidden_size,
+                    3.0,
                 )
             else:
-                t0 = (i // 16) * (self.hidden_size // 16)
-                t1 = t0 + (cv // 16) * (self.hidden_size // 16)
-                assert self.proj.packed is not None
-                q_blk = unpack_cquant_to_dense_mlx(
-                    self.proj.packed[t0:t1], self.proj.lut, cv, self.hidden_size, 3.0, out_dtype=mx.bfloat16
-                )
-            y_blk = mx.matmul(x_rot, q_blk.T).astype(mx.float32) * self.proj.row_alpha[i:v1].astype(mx.float32)
+                if self.proj.soa is not None:
+                    mt0 = i // 16
+                    mt1 = v1 // 16
+                    q_blk = unpack_soa_to_dense_mlx(
+                        self.proj.soa[mt0:mt1], self.proj.lut, cv, self.hidden_size, 3.0, out_dtype=mm_dtype
+                    )
+                else:
+                    t0 = (i // 16) * (self.hidden_size // 16)
+                    t1 = t0 + (cv // 16) * (self.hidden_size // 16)
+                    assert self.proj.packed is not None
+                    q_blk = unpack_cquant_to_dense_mlx(
+                        self.proj.packed[t0:t1], self.proj.lut, cv, self.hidden_size, 3.0, out_dtype=mm_dtype
+                    )
+                y_blk = mx.matmul(x_rot, q_blk.T).astype(mx.float32) * self.proj.row_alpha[i:v1].astype(mx.float32)
             outs.append(y_blk.astype(mx.bfloat16))
         return mx.concatenate(outs, axis=-1).reshape(*orig_shape[:-1], self.vocab_size)
 
@@ -783,7 +822,8 @@ class Qwen4QuantLMHead(nn.Module):
             return y_f32.astype(eff_dtype).reshape(*orig_shape[:-1], out_rows)
 
         # Large-batch fallback (`b_tot > 8`): chunk tiles to keep transient dense buffer small.
-        x_rot = self.basis_right.apply_last(x.reshape(b_tot, self.hidden_size), out_dtype=mx.bfloat16)
+        mm_dtype = mx.float16 if qwen4_fp16_prefill_enabled() else mx.bfloat16
+        x_rot = self.basis_right.apply_last(x.reshape(b_tot, self.hidden_size), out_dtype=mm_dtype)
         chunk_tiles = 1940  # 31,040 rows
         kt = self.hidden_size // 16
         outs = []
@@ -794,14 +834,14 @@ class Qwen4QuantLMHead(nn.Module):
             cv = c_tiles * 16
             if self.proj.soa is not None:
                 q_blk = unpack_soa_to_dense_mlx(
-                    self.proj.soa[sub_tids], lut_h, cv, self.hidden_size, 3.0, out_dtype=mx.bfloat16
+                    self.proj.soa[sub_tids], lut_h, cv, self.hidden_size, 3.0, out_dtype=mm_dtype
                 )
             else:
                 assert self.proj.packed is not None
                 pk_3d = self.proj.packed.reshape(self.vocab_size // 16, kt, 96)
                 pk_sub = mx.contiguous(pk_3d[sub_tids].reshape(c_tiles * kt, 96))
                 q_blk = unpack_cquant_to_dense_mlx(
-                    pk_sub, lut_h, cv, self.hidden_size, 3.0, out_dtype=mx.bfloat16
+                    pk_sub, lut_h, cv, self.hidden_size, 3.0, out_dtype=mm_dtype
                 )
             row_ids = (sub_tids[:, None] * mx.array(16, dtype=mx.uint32) + mx.arange(16, dtype=mx.uint32)[None, :]).reshape(-1)
             y_blk = mx.matmul(x_rot, q_blk.T).astype(mx.float32) * ra_h[row_ids].astype(mx.float32)
@@ -2709,8 +2749,13 @@ class Qwen4GatedDeltaNet(nn.Module):
         assert self.in_proj_qkv is not None and self.in_proj_z is not None and self.out_proj is not None
 
         # Share input Basis_2048 once across in_proj_qkv and in_proj_z!
+        prefill_rot_dtype = (
+            mx.float16
+            if (qwen4_fp16_prefill_enabled() or qwen4_fused_prefill_mma_enabled())
+            else mx.bfloat16
+        )
         x_rot = x_rot_in if x_rot_in is not None else self.basis_in.apply_last(
-            hidden_states, out_dtype=mx.float32 if B * L <= 8 else mx.bfloat16
+            hidden_states, out_dtype=mx.float32 if B * L <= 8 else prefill_rot_dtype
         )
         mixed_qkv = self.in_proj_qkv(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
         z = self.in_proj_z(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype).reshape(
@@ -2753,6 +2798,14 @@ class Qwen4GatedDeltaNet(nn.Module):
         if self.in_proj_ab_weight is not None and B * L <= 8:
             ab = mx.matmul(hidden_states, self.in_proj_ab_weight.T)
             a, b = ab[..., : self.num_v_heads], ab[..., self.num_v_heads :]
+        elif B * L > 8 and qwen4_fp16_prefill_enabled():
+            h_f16 = _safe_fp16_cast(hidden_states)
+            if self.in_proj_ab_weight is not None:
+                ab = mx.matmul(h_f16, self.in_proj_ab_weight.astype(mx.float16).T).astype(hidden_states.dtype)
+                a, b = ab[..., : self.num_v_heads], ab[..., self.num_v_heads :]
+            else:
+                a = mx.matmul(h_f16, self.in_proj_a_weight.astype(mx.float16).T).astype(hidden_states.dtype)
+                b = mx.matmul(h_f16, self.in_proj_b_weight.astype(mx.float16).T).astype(hidden_states.dtype)
         else:
             a = mx.matmul(hidden_states, self.in_proj_a_weight.T)
             b = mx.matmul(hidden_states, self.in_proj_b_weight.T)
@@ -2852,6 +2905,31 @@ class Qwen4GatedDeltaNet(nn.Module):
         return self.out_proj(out, apply_right=True, apply_left=True)
 
 
+def qsa_sparse_prefill_enabled() -> bool:
+    """Return True when `COASTLINE_QSA_SPARSE_PREFILL=1` (opt-in; default False = exact dense masked SDPA)."""
+    return resolve_g13_bool_flag("COASTLINE_QSA_SPARSE_PREFILL", default_on_g13=False)
+
+
+def resolve_qsa_prefill_budget(default_budget: int, compress_ratio: int = 4) -> int:
+    """Resolve `COASTLINE_QSA_PREFILL_BUDGET` (`0`/unset = `default_budget`)."""
+    raw = os.environ.get("COASTLINE_QSA_PREFILL_BUDGET")
+    if raw is None or raw.strip().lower() in ("", "0", "auto", "none"):
+        return int(default_budget)
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid COASTLINE_QSA_PREFILL_BUDGET={raw!r}; expected positive integer or 0/auto."
+        ) from exc
+    if val == 0:
+        return int(default_budget)
+    if val < int(compress_ratio):
+        raise ValueError(
+            f"Invalid COASTLINE_QSA_PREFILL_BUDGET={val}; expected >= {compress_ratio}."
+        )
+    return val
+
+
 class Qwen4Attention(nn.Module):
     """Qwen4 QSA Full Attention (`10` layers, `16Q/2KV`, `head_dim=256`, `rotary_dim=64`, QSA indexer)."""
 
@@ -2886,22 +2964,23 @@ class Qwen4Attention(nn.Module):
         self.idx_q_norm = Qwen4ZeroCenteredRMSNorm(self.idx_head_dim, eps=config.rms_norm_eps)
         self.idx_k_norm = Qwen4ZeroCenteredRMSNorm(self.idx_head_dim, eps=config.rms_norm_eps)
 
-    def _compute_qsa_mask(
+    def _update_qsa_cache_and_scores(
         self,
         hidden_states: mx.array,
         offset: int,
         kv_len: int,
         idx_cache: Optional[Dict[str, Any]],
         *,
+        budget: int,
         capture_snapshots: bool = False,
         idx_snap_out: Optional[Dict[str, Any]] = None,
-        return_top_blocks: bool = False,
-    ) -> Any:
-        """Exact QSA block indexer with incremental pooled+normed+RoPE'd block cache. Fast-paths when `kv_len <= indexer_budget`."""
+    ) -> Tuple[Optional[mx.array], int]:
+        """Update incremental QSA pooled-key cache and return raw `(scores[B, L, n_blocks], n_blocks)` if `kv_len > budget`."""
         B, L, _ = hidden_states.shape
         k_start = self.idx_n_heads * self.idx_head_dim
         raw_k_cur = mx.matmul(hidden_states, self.index_qk_weight[k_start:].T)  # (B, L, 128)
 
+        flush_thresh = min(self.idx_budget, int(budget))
         if idx_cache is not None:
             n_pooled_cur = int(idx_cache.get("n_pooled", 0))
             prev_partial_cur = idx_cache.get("partial_keys")
@@ -2922,9 +3001,9 @@ class Qwen4Attention(nn.Module):
                 idx_cache["pending_chunks"] = pending
             pending.append(raw_k_cur)
             # Defer pooling/RoPE below indexer_budget on T=1 decode to avoid per-step work;
-            # always flush on prefill chunks (L > 1), every 16 decode steps, once kv_len > idx_budget,
+            # always flush on prefill chunks (L > 1), every 16 decode steps, once kv_len > flush_thresh,
             # or when capturing exact rollback snapshots for speculative verify.
-            if kv_len > self.idx_budget or L > 1 or len(pending) >= 16 or capture_snapshots:
+            if kv_len > flush_thresh or L > 1 or len(pending) >= 16 or capture_snapshots:
                 prev_partial = idx_cache.get("partial_keys")
                 parts = ([prev_partial] if prev_partial is not None else []) + pending
                 partial = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
@@ -2964,14 +3043,14 @@ class Qwen4Attention(nn.Module):
                     idx_cache["n_pooled"] = n_pooled
                 idx_cache["partial_keys"] = partial[:, n_new * self.idx_compress :, :] if rem > 0 else None
 
-            # Mathematically exact fast path: when kv_len <= 2048, num_complete_blocks <= 512 == block_topk!
-            if kv_len <= self.idx_budget:
-                return (None, None) if return_top_blocks else None
+            # Mathematically exact fast path: when kv_len <= budget, num_complete_blocks <= block_topk!
+            if kv_len <= budget:
+                return None, 0
             n_blocks = int(idx_cache["n_pooled"])
             pooled_k = idx_cache["pooled_keys"][:, :n_blocks, :]  # (B, n_blocks, 128)
         else:
-            if kv_len <= self.idx_budget:
-                return (None, None) if return_top_blocks else None
+            if kv_len <= budget:
+                return None, 0
             n_blocks = kv_len // self.idx_compress
             blk_k = raw_k_cur[:, : n_blocks * self.idx_compress, :].reshape(B, n_blocks, self.idx_compress, self.idx_head_dim)
             pooled_k = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(raw_k_cur.dtype))
@@ -2984,8 +3063,9 @@ class Qwen4Attention(nn.Module):
                 offset=0,
             )[:, 0, :, :]
 
-        # Full QSA sparse block selection for kv_len > 2048
-        idx_q = mx.matmul(hidden_states, self.index_qk_weight[:k_start].T).reshape(B, L, self.idx_n_heads, self.idx_head_dim)
+        # Full QSA sparse block scoring for kv_len > budget
+        idx_q = mx.matmul(hidden_states, self.index_qk_weight[:k_start].T)
+        idx_q = idx_q.reshape(B, L, self.idx_n_heads, self.idx_head_dim)
         idx_q = self.idx_q_norm(idx_q).transpose(0, 2, 1, 3)
         idx_q = mx.fast.rope(idx_q, dims=self.rotary_dim, traditional=False, base=self.rope_theta, scale=1.0, offset=offset)
         idx_q = idx_q.transpose(0, 2, 1, 3)  # (B, L, 4, 128)
@@ -2993,6 +3073,32 @@ class Qwen4Attention(nn.Module):
         # Scores: (B, L, n_blocks)
         scores = mx.matmul(idx_q.astype(mx.float32), pooled_k.astype(mx.float32)[:, None, :, :].swapaxes(-1, -2))
         scores = mx.sum(mx.maximum(scores, 0.0), axis=2) / math.sqrt(float(self.idx_head_dim))
+        return scores, n_blocks
+
+    def _compute_qsa_mask(
+        self,
+        hidden_states: mx.array,
+        offset: int,
+        kv_len: int,
+        idx_cache: Optional[Dict[str, Any]],
+        *,
+        capture_snapshots: bool = False,
+        idx_snap_out: Optional[Dict[str, Any]] = None,
+        return_top_blocks: bool = False,
+    ) -> Any:
+        """Exact QSA block indexer with incremental pooled+normed+RoPE'd block cache. Fast-paths when `kv_len <= indexer_budget`."""
+        B, L, _ = hidden_states.shape
+        scores, n_blocks = self._update_qsa_cache_and_scores(
+            hidden_states,
+            offset,
+            kv_len,
+            idx_cache,
+            budget=self.idx_budget,
+            capture_snapshots=capture_snapshots,
+            idx_snap_out=idx_snap_out,
+        )
+        if scores is None:
+            return (None, None) if return_top_blocks else None
 
         # Causal mask on blocks + top-k selection per query
         q_pos = mx.arange(offset, offset + L, dtype=mx.int32)[:, None]
@@ -3026,6 +3132,145 @@ class Qwen4Attention(nn.Module):
         )
         return ((tok_mask | own_partial[None, :, :]) & causal[None, :, :])[:, None, :, :]
 
+    def _sparse_prefill_sdpa(
+        self,
+        queries: mx.array,
+        keys: Optional[mx.array],
+        values: Optional[mx.array],
+        scores: mx.array,
+        offset: int,
+        kv_len: int,
+        eff_budget: int,
+        *,
+        tq4_cache: Optional[TQ4KVCache] = None,
+    ) -> mx.array:
+        """Tile-coalesced block-sparse prefill SDPA (`BQ=64`) over `<= eff_budget + BQ + C - 1` KV tokens.
+
+        Preserves exact causal masking and every query's own incomplete partial block while
+        avoiding dense `(B, 1, L, kv_len)` boolean masks and full `kv_len` KV scans.
+        """
+        B = int(queries.shape[0])
+        L = int(queries.shape[2])
+        C = int(self.idx_compress)
+        eff_block_topk = max(1, int(eff_budget) // C)
+        bq = 64
+
+        def _slice_prefix_kv(end_len: int) -> Tuple[mx.array, mx.array]:
+            if tq4_cache is not None:
+                assert (
+                    tq4_cache.k_codes is not None
+                    and tq4_cache.k_scales is not None
+                    and tq4_cache.v_codes is not None
+                    and tq4_cache.v_scales is not None
+                )
+                k_pre = tq4_unpack(
+                    tq4_cache.k_codes[:, :, :end_len, :],
+                    tq4_cache.k_scales[:, :, :end_len, :],
+                    out_dtype=queries.dtype,
+                )
+                v_pre = tq4_unpack(
+                    tq4_cache.v_codes[:, :, :end_len, :],
+                    tq4_cache.v_scales[:, :, :end_len, :],
+                    out_dtype=queries.dtype,
+                )
+                return k_pre, v_pre
+            assert keys is not None and values is not None
+            return keys[:, :, :end_len, :], values[:, :, :end_len, :]
+
+        def _gather_kv(idx_2d: mx.array) -> Tuple[mx.array, mx.array]:
+            if tq4_cache is not None:
+                assert (
+                    tq4_cache.k_codes is not None
+                    and tq4_cache.k_scales is not None
+                    and tq4_cache.v_codes is not None
+                    and tq4_cache.v_scales is not None
+                )
+                if B == 1:
+                    idx_1d = idx_2d[0]
+                    return (
+                        tq4_unpack(
+                            mx.take(tq4_cache.k_codes, idx_1d, axis=2),
+                            mx.take(tq4_cache.k_scales, idx_1d, axis=2),
+                            out_dtype=queries.dtype,
+                        ),
+                        tq4_unpack(
+                            mx.take(tq4_cache.v_codes, idx_1d, axis=2),
+                            mx.take(tq4_cache.v_scales, idx_1d, axis=2),
+                            out_dtype=queries.dtype,
+                        ),
+                    )
+                k_list, v_list = [], []
+                for bi in range(B):
+                    idx_1d = idx_2d[bi]
+                    k_list.append(
+                        tq4_unpack(
+                            mx.take(tq4_cache.k_codes[bi : bi + 1], idx_1d, axis=2),
+                            mx.take(tq4_cache.k_scales[bi : bi + 1], idx_1d, axis=2),
+                            out_dtype=queries.dtype,
+                        )
+                    )
+                    v_list.append(
+                        tq4_unpack(
+                            mx.take(tq4_cache.v_codes[bi : bi + 1], idx_1d, axis=2),
+                            mx.take(tq4_cache.v_scales[bi : bi + 1], idx_1d, axis=2),
+                            out_dtype=queries.dtype,
+                        )
+                    )
+                return mx.concatenate(k_list, axis=0), mx.concatenate(v_list, axis=0)
+            assert keys is not None and values is not None
+            if B == 1:
+                idx_1d = idx_2d[0]
+                return mx.take(keys, idx_1d, axis=2), mx.take(values, idx_1d, axis=2)
+            k_list = [mx.take(keys[bi : bi + 1], idx_2d[bi], axis=2) for bi in range(B)]
+            v_list = [mx.take(values[bi : bi + 1], idx_2d[bi], axis=2) for bi in range(B)]
+            return mx.concatenate(k_list, axis=0), mx.concatenate(v_list, axis=0)
+
+        attn_parts: List[mx.array] = []
+        # Exact dense causal prefix for any queries with q_pos < eff_budget
+        n_dense = max(0, min(L, int(eff_budget) - offset))
+        if n_dense > 0:
+            k_pre, v_pre = _slice_prefix_kv(offset + n_dense)
+            pre_mask = None if n_dense == 1 else "causal"
+            attn_parts.append(
+                mx.fast.scaled_dot_product_attention(
+                    queries[:, :, :n_dense, :], k_pre, v_pre, scale=self.scale, mask=pre_mask
+                )
+            )
+
+        blk_offs = mx.arange(C, dtype=mx.int32)[None, None, :]
+        for l0 in range(n_dense, L, bq):
+            l1 = min(l0 + bq, L)
+            tile_len = l1 - l0
+            q_start = offset + l0
+            q_end = offset + l1 - 1
+            tile_blk_start = q_start // C
+            local_tok_start = tile_blk_start * C
+            q_tile = queries[:, :, l0:l1, :]
+            tile_mask = None if tile_len == 1 else "causal"
+
+            if tile_blk_start <= eff_block_topk:
+                k_tile, v_tile = _slice_prefix_kv(q_end + 1)
+            else:
+                # Max-pool block scores across queries in this tile over strictly-past blocks [0, tile_blk_start)
+                tile_scores = mx.max(scores[:, l0:l1, :tile_blk_start], axis=1)  # (B, tile_blk_start)
+                top_blk = mx.argpartition(-tile_scores, kth=eff_block_topk - 1, axis=-1)[:, :eff_block_topk]
+                top_blk = mx.sort(top_blk, axis=-1).astype(mx.int32)
+                past_tok_idx = (top_blk[:, :, None] * C + blk_offs).reshape(B, eff_block_topk * C)
+                local_idx = mx.broadcast_to(
+                    mx.arange(local_tok_start, q_end + 1, dtype=mx.int32)[None, :],
+                    (B, q_end + 1 - local_tok_start),
+                )
+                all_idx = mx.concatenate([past_tok_idx, local_idx], axis=-1)
+                k_tile, v_tile = _gather_kv(all_idx)
+
+            attn_parts.append(
+                mx.fast.scaled_dot_product_attention(
+                    q_tile, k_tile, v_tile, scale=self.scale, mask=tile_mask
+                )
+            )
+
+        return attn_parts[0] if len(attn_parts) == 1 else mx.concatenate(attn_parts, axis=2)
+
     def __call__(
         self,
         hidden_states: mx.array,
@@ -3043,8 +3288,13 @@ class Qwen4Attention(nn.Module):
         assert self.q_proj is not None and self.k_proj is not None and self.v_proj is not None and self.o_proj is not None
 
         # Share input Basis_2048 ONCE across q, k, v!
+        prefill_rot_dtype = (
+            mx.float16
+            if (qwen4_fp16_prefill_enabled() or qwen4_fused_prefill_mma_enabled())
+            else mx.bfloat16
+        )
         x_rot = x_rot_in if x_rot_in is not None else self.basis_in.apply_last(
-            hidden_states, out_dtype=mx.float32 if B * L <= 8 else mx.bfloat16
+            hidden_states, out_dtype=mx.float32 if B * L <= 8 else prefill_rot_dtype
         )
         q_out = self.q_proj(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
         k_flat = self.k_proj(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
@@ -3092,6 +3342,14 @@ class Qwen4Attention(nn.Module):
                     "resuming or trimming KV cache without a matching indexer cache is unsupported."
                 )
 
+        mask_is_causal = (mask is None) or (isinstance(mask, str) and mask == "causal")
+        use_sparse_prefill = (
+            (L > 1)
+            and (not capture_snapshots)
+            and mask_is_causal
+            and qsa_sparse_prefill_enabled()
+        )
+
         if isinstance(cache, TQ4KVCache):
             raw_kv = (keys, values)
             kv_len = int(cache.update(keys, values))
@@ -3102,16 +3360,92 @@ class Qwen4Attention(nn.Module):
                 and self.num_kv_heads == 2
                 and self.head_dim == 256
             )
-            if want_top_blocks:
-                qsa_mask, top_blk = self._compute_qsa_mask(
+            if use_sparse_prefill and not want_top_blocks:
+                eff_budget = resolve_qsa_prefill_budget(self.idx_budget, self.idx_compress)
+                scores, _n_blks = self._update_qsa_cache_and_scores(
                     hidden_states,
                     offset,
                     kv_len,
                     idx_cache,
+                    budget=eff_budget,
                     capture_snapshots=capture_snapshots,
                     idx_snap_out=idx_snap_out,
-                    return_top_blocks=True,
                 )
+                if scores is None:
+                    attn = cache.quantized_sdpa(
+                        queries,
+                        scale=self.scale,
+                        mask=mask,
+                        top_blocks=None,
+                        compress_ratio=self.idx_compress,
+                        raw_kv=raw_kv,
+                        past_len=offset,
+                    )
+                else:
+                    attn = self._sparse_prefill_sdpa(
+                        queries,
+                        raw_kv[0] if offset == 0 else None,
+                        raw_kv[1] if offset == 0 else None,
+                        scores,
+                        offset,
+                        kv_len,
+                        eff_budget,
+                        tq4_cache=None if offset == 0 else cache,
+                    )
+            else:
+                if want_top_blocks:
+                    qsa_mask, top_blk = self._compute_qsa_mask(
+                        hidden_states,
+                        offset,
+                        kv_len,
+                        idx_cache,
+                        capture_snapshots=capture_snapshots,
+                        idx_snap_out=idx_snap_out,
+                        return_top_blocks=True,
+                    )
+                else:
+                    qsa_mask = self._compute_qsa_mask(
+                        hidden_states,
+                        offset,
+                        kv_len,
+                        idx_cache,
+                        capture_snapshots=capture_snapshots,
+                        idx_snap_out=idx_snap_out,
+                    )
+                    top_blk = None
+                eff_mask = qsa_mask if qsa_mask is not None else mask
+                attn = cache.quantized_sdpa(
+                    queries,
+                    scale=self.scale,
+                    mask=eff_mask,
+                    top_blocks=top_blk,
+                    compress_ratio=self.idx_compress,
+                    raw_kv=raw_kv,
+                    past_len=offset,
+                )
+        else:
+            if cache is not None:
+                keys, values = cache.update_and_fetch(keys, values)
+            kv_len = int(keys.shape[2])
+            if use_sparse_prefill:
+                eff_budget = resolve_qsa_prefill_budget(self.idx_budget, self.idx_compress)
+                scores, _n_blks = self._update_qsa_cache_and_scores(
+                    hidden_states,
+                    offset,
+                    kv_len,
+                    idx_cache,
+                    budget=eff_budget,
+                    capture_snapshots=capture_snapshots,
+                    idx_snap_out=idx_snap_out,
+                )
+                if scores is None:
+                    attn = mx.fast.scaled_dot_product_attention(
+                        queries, keys, values, scale=self.scale, mask=mask
+                    )
+                else:
+                    attn = self._sparse_prefill_sdpa(
+                        queries, keys, values, scores, offset, kv_len, eff_budget
+                    )
             else:
                 qsa_mask = self._compute_qsa_mask(
                     hidden_states,
@@ -3121,31 +3455,8 @@ class Qwen4Attention(nn.Module):
                     capture_snapshots=capture_snapshots,
                     idx_snap_out=idx_snap_out,
                 )
-                top_blk = None
-            eff_mask = qsa_mask if qsa_mask is not None else mask
-            attn = cache.quantized_sdpa(
-                queries,
-                scale=self.scale,
-                mask=eff_mask,
-                top_blocks=top_blk,
-                compress_ratio=self.idx_compress,
-                raw_kv=raw_kv,
-                past_len=offset,
-            )
-        else:
-            if cache is not None:
-                keys, values = cache.update_and_fetch(keys, values)
-            kv_len = int(keys.shape[2])
-            qsa_mask = self._compute_qsa_mask(
-                hidden_states,
-                offset,
-                kv_len,
-                idx_cache,
-                capture_snapshots=capture_snapshots,
-                idx_snap_out=idx_snap_out,
-            )
-            eff_mask = qsa_mask if qsa_mask is not None else mask
-            attn = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=self.scale, mask=eff_mask)
+                eff_mask = qsa_mask if qsa_mask is not None else mask
+                attn = mx.fast.scaled_dot_product_attention(queries, keys, values, scale=self.scale, mask=eff_mask)
         attn = attn.transpose(0, 2, 1, 3).reshape(B, L, self.num_heads * self.head_dim)
         if use_fused and B == 1 and L == 1 and self.num_heads * self.head_dim == 4096:
             attn_rot = fused_qsa_gate_rht4096(attn, gate, self.basis_out_in.signs)
@@ -3175,6 +3486,26 @@ def _qwen4_gpu_moe_prefill_enabled() -> bool:
         f"Invalid COASTLINE_QWEN4_GPU_MOE_PREFILL={raw!r}; "
         "expected auto, 1/0, true/false, yes/no, or on/off."
     )
+
+
+def resolve_prefill_moe_topk(default_top_k: int = 8) -> int:
+    """Resolve `COASTLINE_PREFILL_MOE_TOPK` (`0`/unset = exact `default_top_k`; `1..default_top_k` = prefill top-K)."""
+    raw = os.environ.get("COASTLINE_PREFILL_MOE_TOPK")
+    if raw is None or raw.strip().lower() in ("", "0", "off", "false", "auto", "none"):
+        return int(default_top_k)
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid COASTLINE_PREFILL_MOE_TOPK={raw!r}; expected 0 (disabled) or integer in 1..{default_top_k}."
+        ) from exc
+    if val == 0:
+        return int(default_top_k)
+    if val < 1 or val > int(default_top_k):
+        raise ValueError(
+            f"Invalid COASTLINE_PREFILL_MOE_TOPK={val}; expected 0 or integer in 1..{default_top_k}."
+        )
+    return val
 
 
 class Qwen4SparseMoeBlock(nn.Module):
@@ -3255,12 +3586,17 @@ class Qwen4SparseMoeBlock(nn.Module):
         else:
             g_rot = self.shared_gate(x_rot, apply_right=False, apply_left=False)
             u_rot = self.shared_up(x_rot, apply_right=False, apply_left=False)
+        sh_mid_dtype = (
+            mx.float16
+            if (qwen4_fp16_prefill_enabled() or qwen4_fused_prefill_mma_enabled())
+            else mx.bfloat16
+        )
         mid_rot = fused_moe_rht512_swiglu_rht512(
             g_rot.astype(mx.float32),
             u_rot.astype(mx.float32),
             self.basis_i_left.signs,
             self.basis_i_right.signs,
-            out_dtype=mx.float32 if x_raw.shape[0] <= 8 else mx.bfloat16,
+            out_dtype=mx.float32 if x_raw.shape[0] <= 8 else sh_mid_dtype,
         )
         sh_down_rot = self.shared_down(mid_rot, apply_right=False, apply_left=False).astype(mx.float32)
         s_gate = mx.sigmoid(mx.matmul(x_raw, self.shared_gate_weight.T).astype(mx.float32))
@@ -3277,7 +3613,12 @@ class Qwen4SparseMoeBlock(nn.Module):
         x_flat = hidden_states.reshape(N_tok, H)
 
         # Rotate input ONCE for BOTH routed experts AND shared expert!
-        x_rot = self.basis_h_right.apply_last(x_flat, out_dtype=mx.float32 if N_tok <= 8 else mx.bfloat16)
+        prefill_rot_dtype = (
+            mx.float16
+            if (self.use_prefill_moe_fp16 or qwen4_fused_moe_mma_enabled())
+            else mx.bfloat16
+        )
+        x_rot = self.basis_h_right.apply_last(x_flat, out_dtype=mx.float32 if N_tok <= 8 else prefill_rot_dtype)
 
         # Fast single-token indexed MoE path (Rung 2+): combine routed + gated shared BEFORE single inv_Basis_2048!
         if N_tok == 1 and self.use_indexed_moe and self.gate_soa is not None:
@@ -3343,13 +3684,45 @@ class Qwen4SparseMoeBlock(nn.Module):
             return self.basis_h_left.apply_last_inv(comb_rot, out_dtype=hidden_states.dtype).reshape(B, T, H)
 
         # General path (prefill & unindexed fallback):
-        router_logits = mx.matmul(x_flat, self.router_weight.T)
+        if N_tok > 8 and qwen4_fp16_prefill_enabled():
+            router_logits = mx.matmul(
+                _safe_fp16_cast(x_flat), self.router_weight.astype(mx.float16).T
+            )
+        else:
+            router_logits = mx.matmul(x_flat, self.router_weight.T)
         router_probs = mx.softmax(router_logits.astype(mx.float32), axis=-1)
-        # Exact top-k
-        top_idx = mx.argpartition(-router_probs, kth=self.top_k - 1, axis=-1)[:, : self.top_k]
+        eff_top_k = resolve_prefill_moe_topk(self.top_k) if N_tok > 8 else self.top_k
+        # Top-k selection (exact top-8 for decode/verify or when COASTLINE_PREFILL_MOE_TOPK=0)
+        top_idx = mx.argpartition(-router_probs, kth=eff_top_k - 1, axis=-1)[:, :eff_top_k]
         top_val = mx.take_along_axis(router_probs, top_idx, axis=-1)
         if self.norm_topk_prob:
             top_val = top_val / mx.sum(top_val, axis=-1, keepdims=True)
+
+        # Opt-in fused dequant-in-register grouped MoE MMA (`COASTLINE_QWEN4_FUSED_MOE_MMA=1`):
+        # Zero dense weight expansion, zero CPU sync, works for any N_tok > 8 and eff_top_k in 1..8.
+        if (
+            N_tok > 8
+            and self.gate_soa is not None
+            and self.up_soa is not None
+            and self.down_soa is not None
+            and self.num_experts <= 256
+            and self.inter_size == 512
+            and H % 256 == 0
+            and qwen4_fused_moe_mma_enabled()
+        ):
+            final_rot = cquant_moe_prefill_mma_soa(
+                x_rot,
+                top_idx,
+                top_val,
+                self.basis_i_left.signs,
+                self.basis_i_right.signs,
+                self.gate_soa, self.gate_luts, self.gate_alpha, self.gate_cid,
+                self.up_soa,   self.up_luts,   self.up_alpha,   self.up_cid,
+                self.down_soa, self.down_luts, self.down_alpha, self.down_cid,
+            )
+            sh_down_rot, s_gate = self._shared_expert_forward_rot(x_flat, x_rot)
+            comb_rot = final_rot + sh_down_rot * s_gate
+            return self.basis_h_left.apply_last_inv(comb_rot, out_dtype=hidden_states.dtype).reshape(B, T, H)
 
         # Long prefill (N_tok >= 512): 100% GPU-side zero-sync 256-expert MoE + single inv_Basis_2048!
         # Eliminates per-layer GPU->CPU `mx.eval(top_idx, top_val)` stalls, NumPy sorting/bucketing,
@@ -3362,12 +3735,12 @@ class Qwen4SparseMoeBlock(nn.Module):
             and _qwen4_gpu_moe_prefill_enabled()
         ):
             mm_dtype = mx.float16 if self.use_prefill_moe_fp16 else mx.bfloat16
-            x_rot_mm = x_rot.astype(mm_dtype)
+            x_rot_mm = _safe_fp16_cast(x_rot) if mm_dtype == mx.float16 else x_rot.astype(mm_dtype)
             flat_e = top_idx.reshape(-1)
             order = mx.argsort(flat_e)
             sorted_e = flat_e[order].astype(mx.uint32)
             inv_order = mx.argsort(order)
-            xs = x_rot_mm[order // self.top_k][:, None, :]
+            xs = x_rot_mm[order // eff_top_k][:, None, :]
             all_e = self._all_experts
             wg = unpack_soa_experts_batch_to_dense_mlx(
                 self.gate_soa, self.gate_luts, self.gate_alpha, self.gate_cid,
@@ -3402,7 +3775,7 @@ class Qwen4SparseMoeBlock(nn.Module):
             )[:, 0, :].astype(mx.float32)
             del wd, mid_rot
             final_rot = mx.sum(
-                d_rot[inv_order].reshape(N_tok, self.top_k, H) * top_val[:, :, None],
+                d_rot[inv_order].reshape(N_tok, eff_top_k, H) * top_val[:, :, None],
                 axis=1,
             )
             sh_down_rot, s_gate = self._shared_expert_forward_rot(x_flat, x_rot)
@@ -3416,7 +3789,7 @@ class Qwen4SparseMoeBlock(nn.Module):
             val_np = np.asarray(top_val, dtype=np.float32)
 
             flat_e = idx_np.reshape(-1)
-            flat_t = np.repeat(np.arange(N_tok, dtype=np.int32), self.top_k)
+            flat_t = np.repeat(np.arange(N_tok, dtype=np.int32), eff_top_k)
             flat_w = val_np.reshape(-1)
             order = np.argsort(flat_e, kind="stable")
             s_e = flat_e[order]
@@ -3427,7 +3800,7 @@ class Qwen4SparseMoeBlock(nn.Module):
 
             use_hybrid = bool(self.use_prefill_moe_hybrid or N_tok <= 8)
             mm_dtype = mx.float16 if (self.use_prefill_moe_fp16 or N_tok <= 8) else mx.bfloat16
-            x_rot_mm = x_rot.astype(mm_dtype)
+            x_rot_mm = _safe_fp16_cast(x_rot) if mm_dtype == mx.float16 else x_rot.astype(mm_dtype)
             final_rot = mx.zeros((N_tok, H), dtype=mx.float32)
 
             if use_hybrid and mm_dtype == mx.float16:
@@ -3567,7 +3940,7 @@ class Qwen4SparseMoeBlock(nn.Module):
         exp_toks: Dict[int, List[int]] = {}
         exp_ws: Dict[int, List[float]] = {}
         for t in range(N_tok):
-            for k in range(self.top_k):
+            for k in range(eff_top_k):
                 e = int(idx_np[t, k])
                 if e not in exp_toks:
                     exp_toks[e] = []
@@ -4364,7 +4737,7 @@ class CoastlineQwen4Model(nn.Module):
             and (n_layers - 1) not in tap_set
         )
         pre_pro: Optional[Tuple[mx.array, mx.array]] = None
-        eval_per_layer = (B * T >= 512) and _qwen4_gpu_moe_prefill_enabled()
+        eval_per_layer = (B * T >= 512) and (_qwen4_gpu_moe_prefill_enabled() or qwen4_fused_moe_mma_enabled())
         for i, layer in enumerate(self.layers):
             next_hc = None
             if B == 1 and T == 1 and not capture_snapshots and layer.supports_hc_fuse_decode(self.use_fused):

@@ -840,17 +840,24 @@ class HotSessionPool:
                     )
             if self._disk_cache is not None and acquired.cache is not None:
                 self._disk_cache.save_async(slot.tokens, acquired.cache)
+                disk_snaps: Dict[int, Qwen4CacheSnapshot] = {}
                 if extra_checkpoints:
-                    # Persist extra checkpoints to SSD in ascending offset order so the earliest
-                    # (system+tools) checkpoint always gets write-queue priority even when
-                    # `max_checkpoints` prunes intermediate periodic checkpoints from RAM.
-                    disk_snaps: Dict[int, Qwen4CacheSnapshot] = {}
                     for cp_snap, _cp_ring in extra_checkpoints:
                         if cp_snap is not None:
                             off = int(cp_snap.offset)
                             if 0 < off < len(slot.tokens):
                                 disk_snaps[off] = cp_snap
-                    for off in sorted(disk_snaps):
+                if post_prefill_snap is not None:
+                    pf_off = int(post_prefill_snap.offset)
+                    if 0 < pf_off < len(slot.tokens):
+                        disk_snaps[pf_off] = post_prefill_snap
+                if disk_snaps:
+                    # Persist earliest root checkpoint first (guaranteeing write-queue priority
+                    # even when `max_checkpoints` prunes intermediate checkpoints from RAM), then
+                    # remaining checkpoints from longest to shortest for maximal prefix coverage.
+                    sorted_offs = sorted(disk_snaps)
+                    ordered_offs = [sorted_offs[0]] + list(reversed(sorted_offs[1:]))
+                    for off in ordered_offs:
                         self._disk_cache.save_async(
                             slot.tokens[:off],
                             acquired.cache,

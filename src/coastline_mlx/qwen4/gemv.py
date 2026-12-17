@@ -22,7 +22,26 @@ from typing import Dict, Optional, Tuple
 
 import mlx.core as mx
 
+from coastline_mlx._device import resolve_g13_bool_flag
 from coastline_mlx.qwen4.decode import unpack_cquant_to_dense_mlx, unpack_soa_to_dense_mlx
+from coastline_mlx.qwen4.prefill_mma import (
+    cquant_prefill_mma_soa,
+    qwen4_fused_prefill_mma_enabled,
+)
+
+_FP16_SAFE_MAX: float = 65280.0
+
+
+def qwen4_fp16_prefill_enabled() -> bool:
+    """Return True when native FP16 dense prefill matmuls should be used (`COASTLINE_QWEN4_FP16_PREFILL`; auto: True on Apple G13, False on M2+)."""
+    return resolve_g13_bool_flag("COASTLINE_QWEN4_FP16_PREFILL")
+
+
+def _safe_fp16_cast(x: mx.array) -> mx.array:
+    """Cast `x` safely to `mx.float16`, clamping to `[-65280, 65280]` (exact in BF16/FP16/FP32) to prevent Inf/NaN."""
+    if x.dtype == mx.float16:
+        return x
+    return mx.clip(x, -_FP16_SAFE_MAX, _FP16_SAFE_MAX).astype(mx.float16)
 
 
 # ==============================================================================
@@ -1364,14 +1383,26 @@ def cquant_linear_rot(
         return cquant_gemv_raw(x_rot, packed, lut, row_alpha, m, n, bpw)
     if 2 <= b <= 8 and soa is not None:
         return cquant_gemm_small_b_soa(x_rot, soa, lut, row_alpha, m, n, bpw, num_sg=num_sg)
-    # Prefill (B > 8): direct unpack -> BF16 matmul -> FP32 row_alpha
+    if (
+        b > 8
+        and soa is not None
+        and qwen4_fused_prefill_mma_enabled()
+        and round(float(bpw), 2) in (2.0, 3.0)
+        and m % 16 == 0
+        and n % 256 == 0
+    ):
+        return cquant_prefill_mma_soa(x_rot, soa, lut, row_alpha, m, n, bpw)
+    # Prefill (B > 8): native FP16 matmul on Apple G13 (when enabled), else BF16 -> FP32 row_alpha
+    use_fp16 = (b > 8) and qwen4_fp16_prefill_enabled()
+    mm_dtype = mx.float16 if use_fp16 else mx.bfloat16
     if soa is not None:
-        q_mat = unpack_soa_to_dense_mlx(soa, lut, m, n, bpw, out_dtype=mx.bfloat16)
+        q_mat = unpack_soa_to_dense_mlx(soa, lut, m, n, bpw, out_dtype=mm_dtype)
     else:
         assert packed is not None, "Either soa or raw packed tensor required for prefill"
-        q_mat = unpack_cquant_to_dense_mlx(packed, lut, m, n, bpw, out_dtype=mx.bfloat16)
-    x_bf16 = x_rot.reshape(b, n).astype(mx.bfloat16)
-    y_raw = mx.matmul(x_bf16, q_mat.T).astype(mx.float32)
+        q_mat = unpack_cquant_to_dense_mlx(packed, lut, m, n, bpw, out_dtype=mm_dtype)
+    x2 = x_rot.reshape(b, n)
+    x_mm = _safe_fp16_cast(x2) if use_fp16 else (x2 if x2.dtype == mx.bfloat16 else x2.astype(mx.bfloat16))
+    y_raw = mx.matmul(x_mm, q_mat.T).astype(mx.float32)
     y_rot = y_raw * row_alpha.astype(mx.float32)
     return y_rot.reshape(*orig_shape[:-1], m)
 

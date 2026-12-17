@@ -167,6 +167,7 @@ def test_qwen4_gpu_moe_prefill_parity_n512(
     x = mx.array(rng.standard_normal((1, 512, 512)).astype(np.float32)).astype(mx.bfloat16)
     mx.eval(x)
 
+    monkeypatch.setenv("COASTLINE_QWEN4_FUSED_MOE_MMA", "0")
     monkeypatch.setenv("COASTLINE_QWEN4_GPU_MOE_PREFILL", "0")
     y_ref = moe(x)
     mx.eval(y_ref)
@@ -214,6 +215,7 @@ def test_qwen4_gpu_moe_prefill_parity_with_inactive_experts(monkeypatch: pytest.
     x = mx.array(x_np).astype(mx.bfloat16)
     mx.eval(x)
 
+    monkeypatch.setenv("COASTLINE_QWEN4_FUSED_MOE_MMA", "0")
     monkeypatch.setenv("COASTLINE_QWEN4_GPU_MOE_PREFILL", "0")
     y_ref = moe(x)
     monkeypatch.setenv("COASTLINE_QWEN4_GPU_MOE_PREFILL", "1")

@@ -37,6 +37,7 @@ from coastline_mlx.inkling2.aosoa import (
     aosoa_u4_dense_qkvg,
     aosoa_u4_dense_qkvg_rel_sink,
     aosoa_u4_lm_head_argmax,
+    aosoa_u4_unpack_dense_f16,
     aosoa_unpack_moe_selected,
     repack_dense_300_u4,
     repack_moe_arena_aosoa32,
@@ -72,7 +73,13 @@ from coastline_mlx.inkling2.fused import (
     fused_top8_inv2304,
     fused_top8_inv2304_sconv_res,
     gqa_online_decode_rel,
+    resolve_inkling_sparse_global_prefill_budget,
+    sparse_global_prefill_gqa_rel_sink,
     static_short_conv,
+)
+from coastline_mlx.inkling2.prefill_mma import (
+    build_moe_csr_offsets_gpu,
+    var_moe_prefill_mma,
 )
 from coastline_mlx.inkling2.gemv import (
     build_expert_arena_index,
@@ -150,14 +157,56 @@ def _resolve_bool_env(env_name: str, *, default: bool = True) -> bool:
     )
 
 
+def resolve_inkling_loop_cache_mode() -> str:
+    """Resolve `COASTLINE_INKLING_LOOP_CACHE` (`'core'` default on headroom Macs, `'0'`/`'off'`, or `'all'`)."""
+    raw = os.environ.get("COASTLINE_INKLING_LOOP_CACHE")
+    if raw is None:
+        return "core"
+    norm = raw.strip().lower()
+    if norm in ("", "auto", "1", "true", "yes", "on", "core"):
+        return "core"
+    if norm in ("0", "false", "no", "off"):
+        return "off"
+    if norm == "all":
+        return "all"
+    raise ValueError(
+        f"Invalid COASTLINE_INKLING_LOOP_CACHE={raw!r}; expected auto, 0/off, 1/core, or all."
+    )
+
+
+def resolve_prefill_moe_topk() -> int:
+    """Resolve `COASTLINE_PREFILL_MOE_TOPK` (`0` = exact top-8; `1..7` = prefill-only top-K)."""
+    raw = os.environ.get("COASTLINE_PREFILL_MOE_TOPK")
+    if raw is None:
+        return 0
+    norm = raw.strip().lower()
+    if norm in ("", "auto", "0", "false", "no", "off"):
+        return 0
+    try:
+        k = int(norm)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid COASTLINE_PREFILL_MOE_TOPK={raw!r}; expected 0 (exact top-8) or integer in 1..8."
+        ) from exc
+    if k == 0 or k == 8:
+        return 0
+    if 1 <= k <= 7:
+        return k
+    raise ValueError(
+        f"Invalid COASTLINE_PREFILL_MOE_TOPK={raw!r}; expected 0 (exact top-8) or integer in 1..8."
+    )
+
+
 @functools.lru_cache(maxsize=None)
-def _get_inkling_moe_count_sort_kernel(n_experts: int):
+def _get_inkling_moe_count_sort_kernel(n_experts: int, top_k: int = 8):
     """1-TG (256 threads) deterministic stable counting sort for MoE routing assignments.
 
     Replaces 4 GPU launches (including two O(N log N) `mx.argsort` sorts) with 1 single launch
     returning `(sorted_e [N] u32, tok_idx [N] u32, inv_order [N] u32)`.
     """
     e = int(n_experts)
+    k_val = int(top_k)
+    tok_div_expr = "idx >> 3" if k_val == 8 else f"idx / {k_val}u"
     src = f"""
         constexpr uint E = {e}u;
         constexpr uint TPG = 256u;
@@ -205,7 +254,7 @@ def _get_inkling_moe_count_sort_kernel(n_experts: int):
                     pos += (keys[t] == my_key) ? 1u : 0u;
                 }}
                 sorted_e[pos] = raw_e;
-                tok_idx[pos] = idx >> 3;
+                tok_idx[pos] = {tok_div_expr};
                 inv_order[idx] = pos;
             }}
             if (chunk + TPG < n) {{
@@ -215,8 +264,9 @@ def _get_inkling_moe_count_sort_kernel(n_experts: int):
             }}
         }}
     """
+    kname = f"coastline_inkling_moe_count_sort_e{e}" if k_val == 8 else f"coastline_inkling_moe_count_sort_e{e}_k{k_val}"
     return mx.fast.metal_kernel(
-        name=f"coastline_inkling_moe_count_sort_e{e}",
+        name=kname,
         input_names=["flat_e"],
         output_names=["sorted_e", "tok_idx", "inv_order"],
         source=src,
@@ -227,20 +277,25 @@ def _get_inkling_moe_count_sort_kernel(n_experts: int):
 def inkling_moe_count_sort(
     flat_e: mx.array,
     n_experts: int = 128,
+    top_k: int = 8,
 ) -> Tuple[mx.array, mx.array, mx.array]:
-    """Single-launch GPU stable counting sort for Inkling top-8 MoE routing.
+    """Single-launch GPU stable counting sort for Inkling top-K (default 8) MoE routing.
 
     Args:
-        flat_e: `[N]` (or `[T, 8]`) expert indices (`N = T * 8 <= 16384`, values in `0..n_experts-1`).
+        flat_e: `[N]` (or `[T, top_k]`) expert indices (`N = T * top_k <= 16384`, values in `0..n_experts-1`).
         n_experts: Number of routed experts (`1 <= n_experts <= 256`, default `128`).
+        top_k: Number of experts per token (`1 <= top_k <= 64`, default `8`).
 
     Returns:
         `(sorted_e [N] u32, tok_idx [N] u32, inv_order [N] u32)` matching stable `mx.argsort(flat_e)`:
-        `sorted_e = flat_e[order]`, `tok_idx = order // 8`, `inv_order = mx.argsort(order)`.
+        `sorted_e = flat_e[order]`, `tok_idx = order // top_k`, `inv_order = mx.argsort(order)`.
     """
     e = int(n_experts)
+    k_val = int(top_k)
     if e < 1 or e > 256:
         raise ValueError(f"inkling_moe_count_sort requires 1 <= n_experts <= 256, got {n_experts}")
+    if k_val < 1 or k_val > 64:
+        raise ValueError(f"inkling_moe_count_sort requires 1 <= top_k <= 64, got {top_k}")
     flat_u32 = flat_e.reshape(-1)
     if flat_u32.dtype != mx.uint32:
         flat_u32 = flat_u32.astype(mx.uint32)
@@ -250,7 +305,7 @@ def inkling_moe_count_sort(
         return empty, empty, empty
     if n > 16384:
         raise ValueError(f"inkling_moe_count_sort requires N <= 16384, got {n}")
-    k = _get_inkling_moe_count_sort_kernel(e)
+    k = _get_inkling_moe_count_sort_kernel(e, k_val)
     sorted_e, tok_idx, inv_order = k(
         inputs=[flat_u32],
         grid=(256, 1, 1),
@@ -607,7 +662,27 @@ class CoastlineVariableLinear:
         self.row_alpha = row_alpha
         self.out_signs = out_signs
 
-    def __call__(self, x_rot: mx.array, *, softcap_vocab: int = 0) -> mx.array:
+    def unpack_f16(self) -> mx.array:
+        """Unpack `[out_dim, in_dim]` FP16 dense weight matrix from `uint4` AoSoA-32."""
+        return aosoa_u4_unpack_dense_f16(self.bits, self.lut, self.row_alpha, self.out_dim, self.in_dim)
+
+    def __call__(
+        self,
+        x_rot: mx.array,
+        *,
+        softcap_vocab: int = 0,
+        cached_w: Optional[mx.array] = None,
+    ) -> mx.array:
+        if cached_w is not None:
+            orig_shape = x_rot.shape
+            x2 = x_rot.reshape(-1, self.in_dim)
+            out = mx.matmul(x2.astype(mx.float16), cached_w.T).astype(mx.float32)
+            if softcap_vocab > 0:
+                if softcap_vocab < self.out_dim:
+                    idx = mx.arange(self.out_dim, dtype=mx.int32)[None, :]
+                    out = mx.where(idx < softcap_vocab, out, mx.array(-float("inf"), dtype=mx.float32))
+                out = 30.0 * mx.tanh(out * (1.0 / 30.0))
+            return out.reshape(*orig_shape[:-1], self.out_dim)
         return aosoa_u4_dense_gemv(
             x_rot, self.bits, self.lut, self.row_alpha,
             self.out_dim, self.in_dim, softcap_vocab=softcap_vocab,
@@ -884,6 +959,7 @@ class CoastlineInkling2Layer:
         self.router_b = tensors[p + "mlp.gate.e_score_correction_bias"].astype(mx.float32)
         self._all_experts = mx.arange(cfg.n_routed_experts, dtype=mx.uint32)
         self._low_mem_prefill = _phys_mem_gib() < 20.0
+        self._prefill_dense_cache: Optional[Dict[str, mx.array]] = None
 
         # Core rank-64 MessageGates (L6-17): stacked for 40-core row-parallel execution (0 B bloat!)
         if self.is_core:
@@ -933,8 +1009,9 @@ class CoastlineInkling2Layer:
         *,
         persistent_80tg: bool = False,
         low_mem: Optional[bool] = None,
+        force_exact_topk: bool = False,
     ) -> Tuple[mx.array, mx.array]:
-        """Run MoE up to `(dn_rot [T, 8, 2304], rw [T, 8])`."""
+        """Run MoE up to `(dn_rot [T, K, 2304], rw [T, K])` (`K = 8` exact, or `1..7` when prefill top-K opt-in)."""
         t = int(m_raw.shape[0])
         use_low_mem = self._low_mem_prefill if low_mem is None else bool(low_mem)
 
@@ -972,6 +1049,63 @@ class CoastlineInkling2Layer:
 
         idx, rw = fused_sigmoid_topk8_router(m_raw, self.router_w, self.router_b)
 
+        # Opt-in prefill-only MoE top-K reduction (preserves exact top-8 total routing weight mass).
+        prefill_topk = 0 if force_exact_topk else resolve_prefill_moe_topk()
+        k_route = prefill_topk if (1 <= prefill_topk < 8) else 8
+        if k_route < 8:
+            sum_8 = mx.sum(rw, axis=-1, keepdims=True)
+            idx = idx[:, :k_route]
+            rw_k = rw[:, :k_route]
+            sum_k = mx.sum(rw_k, axis=-1, keepdims=True)
+            rw = rw_k * (sum_8 / mx.maximum(sum_k, mx.array(1e-20, dtype=mx.float32)))
+
+        # Opt-in fused grouped variable-rate AoSoA-32 MoE MMA (zero [128, M, N] FP16 unpack, zero CPU sync!)
+        if resolve_inkling_opt_flag("COASTLINE_INKLING_FUSED_MOE_MMA", default_on_g13=False):
+            flat_e = idx.reshape(-1)
+            n_slots = int(flat_e.shape[0])
+            if (
+                _resolve_bool_env("COASTLINE_INKLING_COUNT_SORT", default=False)
+                and n_slots <= 16384
+                and self.cfg.n_routed_experts <= 256
+            ):
+                sorted_e, tok_idx, inv_order = inkling_moe_count_sort(
+                    flat_e, n_experts=self.cfg.n_routed_experts, top_k=k_route
+                )
+            else:
+                order = mx.argsort(flat_e)
+                sorted_e = flat_e[order].astype(mx.uint32)
+                inv_order = mx.argsort(order)
+                tok_idx = order // k_route
+            expert_offsets = build_moe_csr_offsets_gpu(sorted_e, n_experts=self.cfg.n_routed_experts)
+            all_e = self._all_experts
+            xs_h = m_mix.astype(mx.float16)[tok_idx]
+            gc = var_moe_prefill_mma(
+                xs_h, expert_offsets, all_e,
+                self.moe_gate.arena, self.moe_gate.offsets, self.moe_gate.rates,
+                self.moe_gate.cids, self.moe_gate.luts, self.moe_gate.row_alpha,
+                m=self.moe_gate.out_dim, n=self.moe_gate.in_dim,
+                pass_alpha=self.moe_gate._pa(pass_id),
+            )
+            uc = var_moe_prefill_mma(
+                xs_h, expert_offsets, all_e,
+                self.moe_up.arena, self.moe_up.offsets, self.moe_up.rates,
+                self.moe_up.cids, self.moe_up.luts, self.moe_up.row_alpha,
+                m=self.moe_up.out_dim, n=self.moe_up.in_dim,
+                pass_alpha=self.moe_up._pa(pass_id),
+            )
+            del xs_h
+            mid = fused_inv1152_swiglu_fwd1152(gc, uc, self.moe_mid_signs).astype(mx.float16)
+            del gc, uc
+            dc = var_moe_prefill_mma(
+                mid, expert_offsets, all_e,
+                self.moe_down.arena, self.moe_down.offsets, self.moe_down.rates,
+                self.moe_down.cids, self.moe_down.luts, self.moe_down.row_alpha,
+                m=self.moe_down.out_dim, n=self.moe_down.in_dim,
+                pass_alpha=self.moe_down._pa(pass_id),
+            )
+            del mid
+            return dc[inv_order].reshape(t, k_route, self.cfg.hidden_size), rw
+
         g13_prefill = resolve_inkling_opt_flag("COASTLINE_INKLING_G13_PREFILL")
         # Long Prefill (T >= 384): 100% GPU-side zero-sync 128-expert MoE!
         # At T >= 384 (>= 3,072 router slots over 128 experts), virtually all 128 experts are
@@ -986,13 +1120,13 @@ class CoastlineInkling2Layer:
                 and self.cfg.n_routed_experts <= 256
             ):
                 sorted_e, tok_idx, inv_order = inkling_moe_count_sort(
-                    flat_e, n_experts=self.cfg.n_routed_experts
+                    flat_e, n_experts=self.cfg.n_routed_experts, top_k=k_route
                 )
             else:
                 order = mx.argsort(flat_e)
                 sorted_e = flat_e[order].astype(mx.uint32)
                 inv_order = mx.argsort(order)
-                tok_idx = order // 8
+                tok_idx = order // k_route
             xs = m_mix.astype(mx.float16)[tok_idx][:, None, :]
             all_e = self._all_experts
             wg = self.moe_gate.unpack_selected(all_e, pass_id)
@@ -1016,7 +1150,7 @@ class CoastlineInkling2Layer:
                 mid, wd.swapaxes(-1, -2), rhs_indices=sorted_e, sorted_indices=True
             )[:, 0, :].astype(mx.float32)
             del wd, mid
-            return dc[inv_order].reshape(t, 8, self.cfg.hidden_size), rw
+            return dc[inv_order].reshape(t, k_route, self.cfg.hidden_size), rw
 
         # Short/Medium Prefill (8 <= T < 384): direct AoSoA-32 simdgroup_half8x8 MoE (T <= 44)
         # or chunked unpack + gather_mm (45 <= T < 384).
@@ -1032,7 +1166,7 @@ class CoastlineInkling2Layer:
 
         if g13_prefill and t <= 44:
             order_u32 = order.astype(np.uint32)
-            sorted_tok_mx = mx.array(order_u32 >> 3, dtype=mx.uint32)
+            sorted_tok_mx = mx.array(order_u32 // np.uint32(k_route), dtype=mx.uint32)
             sorted_rt_mx = mx.array(order_u32, dtype=mx.uint32)
             exp_ids_mx = mx.array(uniq_e_np.astype(np.uint32), dtype=mx.uint32)
             exp_offs_mx = mx.array(offs_u.astype(np.uint32), dtype=mx.uint32)
@@ -1055,13 +1189,14 @@ class CoastlineInkling2Layer:
                 self.moe_down.cids, self.moe_down.luts, self.moe_down.row_alpha,
                 exp_ids_mx, exp_offs_mx, sorted_rt_mx, t, max_tok,
                 pass_alpha=self.moe_down._pa(pass_id),
+                top_k=k_route,
             )
             return dn_rot, rw
 
         order_mx = mx.array(order.astype(np.uint32))
         inv_order_mx = mx.array(np.argsort(order).astype(np.uint32))
-        tok_mx = order_mx // 8
-        xs = m_mix.astype(mx.float16)[tok_mx][:, None, :]  # [T*8, 1, 2304]
+        tok_mx = order_mx // k_route
+        xs = m_mix.astype(mx.float16)[tok_mx][:, None, :]  # [T*K, 1, 2304]
 
         # Chunk active experts: <=12 (~64 MB) on G13 / low-mem avoids >170 MB Metal heap stalls on T=512
         # and keeps unpacked tiles closer to SLC; stock uses 32.
@@ -1091,7 +1226,7 @@ class CoastlineInkling2Layer:
             dn_parts.append(dc)
 
         dn_sorted = mx.concatenate(dn_parts, axis=0) if len(dn_parts) > 1 else dn_parts[0]
-        dn_rot = dn_sorted[inv_order_mx].reshape(t, 8, self.cfg.hidden_size)
+        dn_rot = dn_sorted[inv_order_mx].reshape(t, k_route, self.cfg.hidden_size)
         return dn_rot, rw
 
     def __call__(
@@ -1308,10 +1443,21 @@ class CoastlineInkling2Layer:
                 if save_hist:
                     snap["attn_hist"][visit_idx] = ah
         else:
-            q_lin = orthogonal_mix_3072(self.q_proj(q_mix), self.q_out_signs, inverse=True, out_dtype=mx.bfloat16)
-            g_lin = orthogonal_mix_3072(self.g_proj(q_mix), self.g_out_signs, inverse=True, out_dtype=mx.bfloat16)
-            k_lin = orthogonal_mix_1024(self.k_proj(k_mix), self.k_out_signs, inverse=True, out_dtype=mx.bfloat16)
-            v_lin = orthogonal_mix_1024(self.v_proj(v_mix), self.v_out_signs, inverse=True, out_dtype=mx.bfloat16)
+            dense_cache = getattr(self, "_prefill_dense_cache", None)
+
+            def _call_dense(name: str, proj: CoastlineVariableLinear, x_in: mx.array) -> mx.array:
+                if dense_cache is not None:
+                    w_c = dense_cache.get(name)
+                    if w_c is None:
+                        w_c = proj.unpack_f16()
+                        dense_cache[name] = w_c
+                    return proj(x_in, cached_w=w_c)
+                return proj(x_in)
+
+            q_lin = orthogonal_mix_3072(_call_dense("q", self.q_proj, q_mix), self.q_out_signs, inverse=True, out_dtype=mx.bfloat16)
+            g_lin = orthogonal_mix_3072(_call_dense("g", self.g_proj, q_mix), self.g_out_signs, inverse=True, out_dtype=mx.bfloat16)
+            k_lin = orthogonal_mix_1024(_call_dense("k", self.k_proj, k_mix), self.k_out_signs, inverse=True, out_dtype=mx.bfloat16)
+            v_lin = orthogonal_mix_1024(_call_dense("v", self.v_proj, v_mix), self.v_out_signs, inverse=True, out_dtype=mx.bfloat16)
 
             if self.is_sliding:
                 k_c, cache.k_conv[visit_idx] = static_short_conv(k_lin, cache.k_conv[visit_idx], self.k_sconv_w, out_bf16=True)
@@ -1344,7 +1490,14 @@ class CoastlineInkling2Layer:
                 # Global visit: append first so FP16 uses zero-copy slices `kv_cache.k[:offset]`
                 # and TQ4 runs tiled Hadamard FlashAttention directly on packed 4-bit buffers.
                 kv_cache.append(k_h, v_h)
-                if hasattr(kv_cache, "prefill_attention"):
+                sparse_budget = resolve_inkling_sparse_global_prefill_budget()
+                if sparse_budget > 0 and kv_cache.offset > sparse_budget:
+                    k_all, v_all = kv_cache.fetch_chronological()
+                    attn_raw = sparse_global_prefill_gqa_rel_sink(
+                        q_h, k_all, v_all, rel_logits, sinks,
+                        q_start_abs, 0, cfg.rel_extent, budget=sparse_budget,
+                    )
+                elif hasattr(kv_cache, "prefill_attention"):
                     attn_raw = kv_cache.prefill_attention(
                         q_h, rel_logits, sinks, q_start_abs=q_start_abs, rel_extent=cfg.rel_extent,
                     )
@@ -1386,7 +1539,7 @@ class CoastlineInkling2Layer:
             attn_gated = (attn_raw.astype(mx.float32) * gate_s).astype(mx.bfloat16)
 
             o_in = orthogonal_mix_3072(attn_gated, self.o_in_signs, inverse=False, out_dtype=mx.float32)
-            o_out = orthogonal_mix_2304_kron(self.o_proj(o_in), self.o_out_signs, inverse=True, out_dtype=mx.bfloat16)
+            o_out = orthogonal_mix_2304_kron(_call_dense("o", self.o_proj, o_in), self.o_out_signs, inverse=True, out_dtype=mx.bfloat16)
 
             if self.is_block_boundary:
                 residual, cache.attn_conv[visit_idx] = static_short_conv(
@@ -1455,7 +1608,12 @@ class CoastlineInkling2Layer:
 
         # 4) MoE + post-MLP 4-tap short-conv + residual
         dn_rot, rw = self._run_moe_down_rot(
-            m_raw, m_mix, pass_id, persistent_80tg=persistent_80tg, low_mem=low_mem
+            m_raw,
+            m_mix,
+            pass_id,
+            persistent_80tg=persistent_80tg,
+            low_mem=low_mem,
+            force_exact_topk=(tail_n > 0),
         )
         if t_mlp <= 7:
             out_x, cache.mlp_conv[visit_idx], mh = fused_top8_inv2304_sconv_res(
@@ -1625,74 +1783,116 @@ class CoastlineInkling2Model:
 
         pressure_low_mem = _is_pressure_low_mem()
         chunk_target = 512 if pressure_low_mem else 1024
-        if t_cur > chunk_target + 64:
-            h_chunks: List[mx.array] = []
-            h_last: Optional[mx.array] = None
-            tap_chunks: List[mx.array] = []
-            last_tap: Optional[mx.array] = None
-            pos0 = 0
-            t_loop0 = time.perf_counter()
-            while pos0 < t_cur:
-                cur_low_mem = _is_pressure_low_mem()
-                cur_target = 512 if cur_low_mem else 1024
-                rem = t_cur - pos0
-                if rem <= cur_target + 64:
-                    step = rem
-                elif rem < 2 * cur_target:
-                    step = (rem + 1) // 2
-                else:
-                    step = cur_target
-                pos1 = pos0 + step
-                is_last_chunk = pos1 >= t_cur
-                hc, tc = self._forward_hidden_chunk(
-                    ids[pos0:pos1],
-                    cache,
-                    capture_taps=capture_taps,
-                    last_only=last_only,
-                    pressure_low_mem=cur_low_mem,
-                    g13_prefill=g13_prefill,
-                )
-                if capture_taps and tc is not None:
-                    mx.eval(hc, tc, *cache.state)
-                    if tap_cb is not None:
-                        tap_cb(tc)
-                        last_tap = mx.contiguous(tc[:, -1:, :])
-                        mx.eval(last_tap)
-                        del tc
-                    else:
-                        tap_chunks.append(tc)
-                else:
-                    mx.eval(hc, *cache.state)
-                if last_only:
-                    if is_last_chunk:
-                        h_last = hc[-1:]
-                else:
-                    h_chunks.append(hc)
-                pos0 = pos1
-                if prefill_progress_cb is not None:
-                    prefill_progress_cb(pos0, t_cur, time.perf_counter() - t_loop0)
-                if not is_last_chunk:
-                    if cur_low_mem:
-                        if hasattr(mx, "clear_cache"):
-                            mx.clear_cache()
-                    elif hasattr(mx, "get_cache_memory") and float(mx.get_cache_memory()) > 1.8e9:
-                        if hasattr(mx, "clear_cache"):
-                            mx.clear_cache()
-            h_all = h_last if (last_only and h_last is not None) else mx.concatenate(h_chunks, axis=0)
-            if capture_taps:
-                if tap_cb is not None:
-                    return h_all, last_tap
-                return h_all, mx.concatenate(tap_chunks, axis=1)
-            return h_all, None
+        is_multi_chunk = t_cur > chunk_target + 64
 
-        return self._forward_hidden_chunk(
-            ids,
-            cache,
-            capture_taps=capture_taps,
-            last_only=last_only,
-            pressure_low_mem=pressure_low_mem,
-            g13_prefill=g13_prefill,
-        )
+        # Opt-in prefill-scoped dense FP16 weight cache for looped core layers (or all 24 on multi-chunk).
+        # Always cleared in `finally` below so permanent RAM overhead is strictly 0 B.
+        loop_cache_mode = resolve_inkling_loop_cache_mode()
+        cached_layers: List[CoastlineInkling2Layer] = []
+        model_layers = getattr(self, "layers", None)
+        if loop_cache_mode != "off" and (not pressure_low_mem) and model_layers is not None:
+            cfg = self.config
+            ram_budget_gb = eff_max_ram_gb - 2.5
+            active_now = _active_mem_gb()
+            core_lids = [lid for lid in range(cfg.core_start, cfg.core_end) if lid < len(model_layers)]
+            est_core_gb = len(core_lids) * 0.052
+            if loop_cache_mode == "all" and is_multi_chunk:
+                est_all_gb = len(model_layers) * 0.052
+                if active_now + est_all_gb <= ram_budget_gb:
+                    target_lids = list(range(len(model_layers)))
+                elif active_now + est_core_gb <= ram_budget_gb:
+                    target_lids = core_lids
+                else:
+                    target_lids = []
+            else:
+                target_lids = core_lids if (active_now + est_core_gb <= ram_budget_gb) else []
+            for lid in target_lids:
+                lyr = model_layers[lid]
+                if isinstance(lyr, CoastlineInkling2Layer):
+                    lyr._prefill_dense_cache = {}
+                    cached_layers.append(lyr)
+
+        def _clear_loop_cache() -> None:
+            for lyr in cached_layers:
+                c = getattr(lyr, "_prefill_dense_cache", None)
+                if isinstance(c, dict):
+                    c.clear()
+                lyr._prefill_dense_cache = None
+            cached_layers.clear()
+
+        try:
+            if is_multi_chunk:
+                h_chunks: List[mx.array] = []
+                h_last: Optional[mx.array] = None
+                tap_chunks: List[mx.array] = []
+                last_tap: Optional[mx.array] = None
+                pos0 = 0
+                t_loop0 = time.perf_counter()
+                while pos0 < t_cur:
+                    cur_low_mem = _is_pressure_low_mem()
+                    if cur_low_mem and cached_layers:
+                        _clear_loop_cache()
+                    cur_target = 512 if cur_low_mem else 1024
+                    rem = t_cur - pos0
+                    if rem <= cur_target + 64:
+                        step = rem
+                    elif rem < 2 * cur_target:
+                        step = (rem + 1) // 2
+                    else:
+                        step = cur_target
+                    pos1 = pos0 + step
+                    is_last_chunk = pos1 >= t_cur
+                    hc, tc = self._forward_hidden_chunk(
+                        ids[pos0:pos1],
+                        cache,
+                        capture_taps=capture_taps,
+                        last_only=last_only,
+                        pressure_low_mem=cur_low_mem,
+                        g13_prefill=g13_prefill,
+                    )
+                    if capture_taps and tc is not None:
+                        mx.eval(hc, tc, *cache.state)
+                        if tap_cb is not None:
+                            tap_cb(tc)
+                            last_tap = mx.contiguous(tc[:, -1:, :])
+                            mx.eval(last_tap)
+                            del tc
+                        else:
+                            tap_chunks.append(tc)
+                    else:
+                        mx.eval(hc, *cache.state)
+                    if last_only:
+                        if is_last_chunk:
+                            h_last = hc[-1:]
+                    else:
+                        h_chunks.append(hc)
+                    pos0 = pos1
+                    if prefill_progress_cb is not None:
+                        prefill_progress_cb(pos0, t_cur, time.perf_counter() - t_loop0)
+                    if not is_last_chunk:
+                        if cur_low_mem:
+                            if hasattr(mx, "clear_cache"):
+                                mx.clear_cache()
+                        elif hasattr(mx, "get_cache_memory") and float(mx.get_cache_memory()) > 1.8e9:
+                            if hasattr(mx, "clear_cache"):
+                                mx.clear_cache()
+                h_all = h_last if (last_only and h_last is not None) else mx.concatenate(h_chunks, axis=0)
+                if capture_taps:
+                    if tap_cb is not None:
+                        return h_all, last_tap
+                    return h_all, mx.concatenate(tap_chunks, axis=1)
+                return h_all, None
+
+            return self._forward_hidden_chunk(
+                ids,
+                cache,
+                capture_taps=capture_taps,
+                last_only=last_only,
+                pressure_low_mem=pressure_low_mem,
+                g13_prefill=g13_prefill,
+            )
+        finally:
+            _clear_loop_cache()
 
     def _forward_hidden_chunk(
         self,
@@ -1934,4 +2134,6 @@ __all__ = [
     "load_coastline_inkling2",
     "resolve_inkling2_weight_path",
     "resolve_inkling_kv_quant",
+    "resolve_inkling_loop_cache_mode",
+    "resolve_prefill_moe_topk",
 ]

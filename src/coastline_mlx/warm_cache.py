@@ -535,6 +535,7 @@ class WarmDiskCache:
         fingerprint: str,
         max_disk_bytes: int = 4 * 1024**3,
         min_tokens: int = 64,
+        max_queue_size: int = 16,
     ) -> None:
         self.root = Path(cache_dir).expanduser().resolve() / str(fingerprint)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -543,13 +544,15 @@ class WarmDiskCache:
         self.min_tokens = max(1, int(min_tokens))
 
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._entries: Dict[str, _DiskEntry] = {}
+        self._pending: Dict[str, Tuple[List[int], float]] = {}
         self._disk_hits: int = 0
         self._disk_writes: int = 0
         self._disk_evictions: int = 0
 
         self._write_q: queue.Queue[Optional[Tuple[str, List[int], str, Dict[str, Any], Dict[str, mx.array]]]] = (
-            queue.Queue(maxsize=4)
+            queue.Queue(maxsize=max(4, int(max_queue_size)))
         )
         self._writer = threading.Thread(
             target=self._writer_loop, name="coastline-warm-disk", daemon=True
@@ -626,7 +629,7 @@ class WarmDiskCache:
                 os.replace(tmp_sp, sp)
                 os.replace(tmp_jp, jp)
                 nbytes = int(sp.stat().st_size) + int(jp.stat().st_size)
-                with self._lock:
+                with self._cond:
                     self._entries[key] = _DiskEntry(
                         key=key,
                         tokens=tokens,
@@ -637,11 +640,15 @@ class WarmDiskCache:
                         nbytes=nbytes,
                         last_used=now,
                     )
+                    self._pending.pop(key, None)
                     self._disk_writes += 1
                     self._evict_lru_locked()
+                    self._cond.notify_all()
             except Exception:
                 # Best-effort disk persistence; never crash inference.
-                pass
+                with self._cond:
+                    self._pending.pop(key, None)
+                    self._cond.notify_all()
             finally:
                 self._write_q.task_done()
 
@@ -655,6 +662,8 @@ class WarmDiskCache:
             if key in self._entries:
                 self._entries[key].last_used = time.time()
                 return False
+            if key in self._pending:
+                return False
         try:
             if snapshot is not None:
                 cache_kind, meta, tensors = serialize_snapshot_to_tensors(cache, snapshot)
@@ -664,11 +673,18 @@ class WarmDiskCache:
                 mx.eval(*tensors.values())
         except Exception:
             return False
-        try:
-            self._write_q.put_nowait((key, tok_list, cache_kind, meta, tensors))
+        with self._lock:
+            if key in self._entries:
+                self._entries[key].last_used = time.time()
+                return False
+            if key in self._pending:
+                return False
+            try:
+                self._write_q.put_nowait((key, tok_list, cache_kind, meta, tensors))
+            except queue.Full:
+                return False
+            self._pending[key] = (tok_list, time.time())
             return True
-        except queue.Full:
-            return False
 
     def find_longest_prefix(
         self,
@@ -676,7 +692,7 @@ class WarmDiskCache:
         *,
         min_prefix_len: int = 1,
     ) -> Optional[Tuple[int, str]]:
-        """Find `(prefix_len, entry_key)` of the longest exact strict prefix on disk."""
+        """Find `(prefix_len, entry_key)` of the longest exact strict prefix on disk or pending write."""
         p_list = [int(t) for t in prompt_ids]
         p_len = len(p_list)
         if p_len <= 1:
@@ -686,14 +702,36 @@ class WarmDiskCache:
         best_ts = -1.0
         with self._lock:
             for key, entry in self._entries.items():
-                e_len = len(entry.tokens)
+                e_toks = entry.tokens
+                e_len = len(e_toks)
                 if e_len <= best_len or e_len >= p_len:
                     continue
-                if p_list[:e_len] == entry.tokens:
+                if (
+                    p_list[0] != e_toks[0]
+                    or p_list[e_len - 1] != e_toks[e_len - 1]
+                    or p_list[e_len // 2] != e_toks[e_len // 2]
+                ):
+                    continue
+                if p_list[:e_len] == e_toks:
                     if e_len > best_len or (e_len == best_len and entry.last_used > best_ts):
                         best_len = e_len
                         best_key = key
                         best_ts = entry.last_used
+            for key, (p_toks, p_ts) in self._pending.items():
+                e_len = len(p_toks)
+                if e_len <= best_len or e_len >= p_len:
+                    continue
+                if (
+                    p_list[0] != p_toks[0]
+                    or p_list[e_len - 1] != p_toks[e_len - 1]
+                    or p_list[e_len // 2] != p_toks[e_len // 2]
+                ):
+                    continue
+                if p_list[:e_len] == p_toks:
+                    if e_len > best_len or (e_len == best_len and p_ts > best_ts):
+                        best_len = e_len
+                        best_key = key
+                        best_ts = p_ts
         if best_key is None:
             return None
         return best_len, best_key
@@ -704,8 +742,16 @@ class WarmDiskCache:
         make_cache_fn: Callable[[], Any],
     ) -> Optional[Tuple[Any, List[int]]]:
         """Load `entry_key` from SSD into a fresh cache allocated by `make_cache_fn`."""
-        with self._lock:
+        with self._cond:
             entry = self._entries.get(entry_key)
+            if entry is None and entry_key in self._pending:
+                deadline = time.monotonic() + 5.0
+                while entry_key not in self._entries and entry_key in self._pending:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    self._cond.wait(timeout=rem)
+                entry = self._entries.get(entry_key)
             if entry is None:
                 return None
             sp = entry.safetensors_path

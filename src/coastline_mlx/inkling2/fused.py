@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from typing import Optional, Tuple
 
 import mlx.core as mx
@@ -411,52 +412,56 @@ def fused_inv1152_swiglu_fwd1152(
 
 
 @functools.lru_cache(maxsize=None)
-def _get_fused_top8_inv2304_kernel():
-    """1-TG (192 threads = 6 SGs, 9 KB TG SRAM) per token: top-8 weighted sum + inv(H_36 x H_64) -> bf16."""
-    src = r"""
+def _get_fused_topk_inv2304_kernel(top_k: int = 8):
+    """1-TG (192 threads = 6 SGs, 9 KB TG SRAM) per token: top-K weighted sum + inv(H_36 x H_64) -> bf16."""
+    k_val = int(top_k)
+    if not (1 <= k_val <= 16):
+        raise ValueError(f"fused_topk_inv2304 requires 1 <= top_k <= 16, got {top_k}")
+    src = f"""
         const uint b = threadgroup_position_in_grid.y;
         const uint sg = simdgroup_index_in_threadgroup; // 0..5
         const uint lane = thread_index_in_simdgroup;    // 0..31
 
-        float w[8];
+        float w[{k_val}];
         MLX_MTL_PRAGMA_UNROLL
-        for (uint s = 0u; s < 8u; ++s) w[s] = weights[b * 8u + s];
+        for (uint s = 0u; s < {k_val}u; ++s) w[s] = weights[b * {k_val}u + s];
 
         threadgroup float tg[2304];
         MLX_MTL_PRAGMA_UNROLL
-        for (uint r = sg; r < 36u; r += 6u) {
+        for (uint r = sg; r < 36u; r += 6u) {{
             uint p0 = r * 64u + lane;
             uint p1 = p0 + 32u;
             float s0 = 0.0f, s1 = 0.0f;
             MLX_MTL_PRAGMA_UNROLL
-            for (uint s = 0u; s < 8u; ++s) {
-                ulong off = ulong(b * 8u + s) * 2304ul;
+            for (uint s = 0u; s < {k_val}u; ++s) {{
+                ulong off = ulong(b * {k_val}u + s) * 2304ul;
                 s0 = metal::fma(w[s], dn_rot[off + ulong(p0)], s0);
                 s1 = metal::fma(w[s], dn_rot[off + ulong(p1)], s1);
-            }
+            }}
             tg[p0] = s0;
             tg[p1] = s1;
-        }
+        }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const ulong out_base = ulong(b) * 2304ul;
         MLX_MTL_PRAGMA_UNROLL
-        for (uint r = sg; r < 36u; r += 6u) {
+        for (uint r = sg; r < 36u; r += 6u) {{
             const device float* ut_row = U36_T + r * 36u;
-            float v[2] = {0.0f, 0.0f};
-            for (uint j = 0u; j < 36u; ++j) {
+            float v[2] = {{0.0f, 0.0f}};
+            for (uint j = 0u; j < 36u; ++j) {{
                 float u = ut_row[j];
                 v[0] = metal::fma(u, tg[j * 64u + lane], v[0]);
                 v[1] = metal::fma(u, tg[j * 64u + lane + 32u], v[1]);
-            }
+            }}
             bfly_64_simd(v, lane);
             uint p0 = r * 64u + lane;
             out[out_base + ulong(p0)]       = bfloat16_t(v[0] * signs[p0]);
             out[out_base + ulong(p0 + 32u)] = bfloat16_t(v[1] * signs[p0 + 32u]);
-        }
+        }}
     """
+    kname = "coastline_fused_top8_inv2304" if k_val == 8 else f"coastline_fused_top{k_val}_inv2304"
     return mx.fast.metal_kernel(
-        name="coastline_fused_top8_inv2304",
+        name=kname,
         input_names=["dn_rot", "weights", "signs", "U36_T"],
         output_names=["out"],
         source=src,
@@ -465,18 +470,31 @@ def _get_fused_top8_inv2304_kernel():
     )
 
 
+def _get_fused_top8_inv2304_kernel():
+    return _get_fused_topk_inv2304_kernel(8)
+
+
 def fused_top8_inv2304(dn_rot: mx.array, weights: mx.array, signs: mx.array) -> mx.array:
-    """Top-8 weighted MoE combine + inv(H_36 x H_64) -> `(B, 2304) bfloat16`."""
+    """Top-K (default 8) weighted MoE combine + inv(H_36 x H_64) -> `(B, 2304) bfloat16`."""
     b = int(weights.shape[0])
-    k = _get_fused_top8_inv2304_kernel()
+    top_k = int(weights.shape[-1])
+    k = _get_fused_topk_inv2304_kernel(top_k)
     u36_t = unitary_small_mx(36, transpose=True)
     return k(
-        inputs=[dn_rot.reshape(b * 8, 2304).astype(mx.float32), weights.reshape(b, 8).astype(mx.float32), signs, u36_t],
+        inputs=[
+            dn_rot.reshape(b * top_k, 2304).astype(mx.float32),
+            weights.reshape(b, top_k).astype(mx.float32),
+            signs,
+            u36_t,
+        ],
         grid=(192, b, 1),
         threadgroup=(192, 1, 1),
         output_shapes=[(b, 2304)],
         output_dtypes=[mx.bfloat16],
     )[0]
+
+
+fused_topk_inv2304 = fused_top8_inv2304
 
 
 # ---------------------------------------------------------------------------
@@ -3307,6 +3325,363 @@ def flash_prefill_gqa_rel_sink(
     return out
 
 
+# ---------------------------------------------------------------------------
+# 11c. Opt-In Block-Sparse Global Prefill GQA (`COASTLINE_INKLING_SPARSE_GLOBAL_PREFILL`)
+#      Per-query-tile (BQ=64): Sink[0..64) + Top-K Middle 64-tok Blocks + Exact 1024-band Local
+#      (0 K/V DRAM gather copy, exact relative distances & per-query zero-value sinks!)
+# ---------------------------------------------------------------------------
+
+
+def resolve_inkling_sparse_global_prefill_budget() -> int:
+    """Resolve `COASTLINE_INKLING_SPARSE_GLOBAL_PREFILL` (`0` = exact, `1` -> 2048, or integer budget >= 128)."""
+    raw = os.environ.get("COASTLINE_INKLING_SPARSE_GLOBAL_PREFILL")
+    if raw is None:
+        return 0
+    norm = raw.strip().lower()
+    if norm in ("", "auto", "0", "false", "no", "off"):
+        return 0
+    if norm in ("1", "true", "yes", "on"):
+        return 2048
+    try:
+        val = int(norm)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid COASTLINE_INKLING_SPARSE_GLOBAL_PREFILL={raw!r}; "
+            "expected 0/off, 1/on (default 2048), or integer budget >= 128."
+        ) from exc
+    if val == 0:
+        return 0
+    if val == 1:
+        return 2048
+    if val >= 128:
+        return val
+    raise ValueError(
+        f"Invalid COASTLINE_INKLING_SPARSE_GLOBAL_PREFILL={raw!r}; "
+        "expected 0 (disabled), 1 (2048), or integer budget >= 128."
+    )
+
+
+_SPARSE_GLOBAL_FLASH_PREFILL_SOURCE = r"""
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr int BQ = 32;
+    constexpr int BK = 16;
+    constexpr int TG = 128;
+    constexpr int D = 128;
+    constexpr int HQ = 24;
+    constexpr int HKV = 8;
+    constexpr int LDK = BK + 8;
+    constexpr int LDV = D + 8;
+
+    const int L = sizes[0];
+    const int S = sizes[1];
+    const int q_minus_k = sizes[2]; // q_start_abs - k_start_abs
+    const int max_mid = sizes[3];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const int head = int(threadgroup_position_in_grid.y);
+    const int kv_head = head / 3;
+    const int q0 = int(threadgroup_position_in_grid.x) * BQ;
+    const int qt = q0 >> 6; // 64-token coarse query tile index
+    const float qscale = 0.08838834764831845f * LOG2E; // (1/sqrt(128)) * log2(e)
+
+    const short fm = ((lane / 4) & 4) + (lane / 2) % 4;
+    const short fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
+    const int row = q0 + int(sg) * 8 + fm;
+    const bool row_ok = row < L;
+    const int diag = q_minus_k + row;
+
+    threadgroup half Ks[D * LDK];
+    threadgroup half Vs[BK * LDV];
+
+    simdgroup_half8x8 q_frag[D / 8];
+    for (int db = 0; db < D / 8; ++db) {
+        half2 qv = half2(0.0h);
+        if (row_ok) {
+            const device bfloat16_t* qp = q + (size_t(row) * HQ + head) * D + db * 8 + fn;
+            qv = half2(float(qp[0]), float(qp[1]));
+        }
+        q_frag[db].thread_elements()[0] = qv.x;
+        q_frag[db].thread_elements()[1] = qv.y;
+    }
+
+    simdgroup_float8x8 acc[D / 8];
+    for (int db = 0; db < D / 8; ++db) {
+        acc[db] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    float row_max = row_ok ? sinks[row * HQ + head] * LOG2E : 0.0f;
+    float row_sum = 1.0f;
+    const int bias_row = row_ok ? row : 0;
+    const device float* bias = rel + (size_t(bias_row) * HQ + head) * R;
+
+    const int sink_end = tile_meta[qt * 4 + 0];
+    const int n_mid = tile_meta[qt * 4 + 1];
+    const int local_start = tile_meta[qt * 4 + 2];
+    const int last_diag = min(S - 1, q_minus_k + min(q0 + BQ, L) - 1);
+
+    const int n_sink_steps = (sink_end > 0 && last_diag >= 0) ? ((min(sink_end - 1, last_diag) / BK) + 1) : 0;
+    const int n_mid_steps = n_mid * 4;
+    const int local_k0_start = (local_start / BK) * BK;
+    const int n_local_steps = (last_diag >= local_start) ? (((last_diag - local_k0_start) / BK) + 1) : 0;
+    const int total_steps = n_sink_steps + n_mid_steps + n_local_steps;
+
+    for (int step = 0; step < total_steps; ++step) {
+        int k0;
+        int k_min_valid;
+        int k_max_valid;
+        if (step < n_sink_steps) {
+            k0 = step * BK;
+            k_min_valid = 0;
+            k_max_valid = sink_end;
+        } else if (step < n_sink_steps + n_mid_steps) {
+            const int ms = step - n_sink_steps;
+            const int m_idx = ms >> 2;
+            const int sub = ms & 3;
+            const int blk = sel_blocks[(qt * HKV + kv_head) * max_mid + m_idx];
+            if (blk < 0) {
+                continue;
+            }
+            k0 = blk * 64 + sub * BK;
+            k_min_valid = blk * 64;
+            k_max_valid = min(S, blk * 64 + 64);
+        } else {
+            const int ls = step - n_sink_steps - n_mid_steps;
+            k0 = local_k0_start + ls * BK;
+            k_min_valid = local_start;
+            k_max_valid = S;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int c = int(tid); c < BK * (D / 8); c += TG) {
+            const int r = c / (D / 8);
+            const int col = (c % (D / 8)) * 8;
+            const int key = k0 + r;
+            half kf[8] = {0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h};
+            half vf[8] = {0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h, 0.0h};
+            if (key >= k_min_valid && key < k_max_valid && key < S) {
+                const device T_KV* krow = k + (size_t(key) * HKV + kv_head) * D + col;
+                const device T_KV* vrow = v + (size_t(key) * HKV + kv_head) * D + col;
+                for (int j = 0; j < 8; ++j) {
+                    kf[j] = half(float(krow[j]));
+                    vf[j] = half(float(vrow[j]));
+                }
+            }
+            for (int j = 0; j < 8; ++j) {
+                Ks[(col + j) * LDK + r] = kf[j];
+                Vs[r * LDV + col + j] = vf[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (q0 + int(sg) * 8 >= L) {
+            continue;
+        }
+
+        simdgroup_float8x8 scores[BK / 8];
+        for (int kb = 0; kb < BK / 8; ++kb) {
+            scores[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (int db = 0; db < D / 8; ++db) {
+                simdgroup_half8x8 k_frag;
+                simdgroup_load(k_frag, Ks + db * 8 * LDK + kb * 8, LDK);
+                simdgroup_multiply_accumulate(scores[kb], q_frag[db], k_frag, scores[kb]);
+            }
+        }
+
+        float tile_max = -INFINITY;
+        for (int kb = 0; kb < BK / 8; ++kb) {
+            for (int e = 0; e < 2; ++e) {
+                const int key = k0 + kb * 8 + fn + e;
+                const int d = diag - key;
+                const bool visible = row_ok && key >= k_min_valid && key < k_max_valid && key < S && d >= 0;
+                float s = -INFINITY;
+                if (visible) {
+                    s = scores[kb].thread_elements()[e] * qscale;
+                    if (d < R) {
+                        s += bias[d] * LOG2E;
+                    }
+                }
+                scores[kb].thread_elements()[e] = s;
+                tile_max = max(tile_max, s);
+            }
+        }
+        tile_max = max(tile_max, metal::simd_shuffle_xor(tile_max, ushort(1)));
+        tile_max = max(tile_max, metal::simd_shuffle_xor(tile_max, ushort(8)));
+        const float new_max = max(row_max, tile_max);
+        const float factor = metal::fast::exp2(row_max - new_max);
+        float tile_sum = 0.0f;
+        simdgroup_half8x8 probs[BK / 8];
+        for (int kb = 0; kb < BK / 8; ++kb) {
+            for (int e = 0; e < 2; ++e) {
+                const float p = metal::fast::exp2(scores[kb].thread_elements()[e] - new_max);
+                probs[kb].thread_elements()[e] = half(p);
+                tile_sum += p;
+            }
+        }
+        tile_sum += metal::simd_shuffle_xor(tile_sum, ushort(1));
+        tile_sum += metal::simd_shuffle_xor(tile_sum, ushort(8));
+        row_sum = row_sum * factor + tile_sum;
+        row_max = new_max;
+
+        for (int db = 0; db < D / 8; ++db) {
+            acc[db].thread_elements()[0] *= factor;
+            acc[db].thread_elements()[1] *= factor;
+            for (int kb = 0; kb < BK / 8; ++kb) {
+                simdgroup_half8x8 v_frag;
+                simdgroup_load(v_frag, Vs + kb * 8 * LDV + db * 8, LDV);
+                simdgroup_multiply_accumulate(acc[db], probs[kb], v_frag, acc[db]);
+            }
+        }
+    }
+
+    if (row_ok) {
+        device bfloat16_t* op = out + (size_t(row) * HQ + head) * D;
+        const float inv_s = 1.0f / row_sum;
+        for (int db = 0; db < D / 8; ++db) {
+            op[db * 8 + fn]     = bfloat16_t(acc[db].thread_elements()[0] * inv_s);
+            op[db * 8 + fn + 1] = bfloat16_t(acc[db].thread_elements()[1] * inv_s);
+        }
+    }
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _get_sparse_global_flash_prefill_kernel():
+    return mx.fast.metal_kernel(
+        name="coastline_sparse_global_flash_prefill_gqa_rel_sink",
+        input_names=["q", "k", "v", "rel", "sinks", "sel_blocks", "tile_meta", "sizes"],
+        output_names=["out"],
+        header="#include <metal_simdgroup_matrix>\n",
+        source=_SPARSE_GLOBAL_FLASH_PREFILL_SOURCE,
+        ensure_row_contiguous=True,
+    )
+
+
+def sparse_global_prefill_gqa_rel_sink(
+    q: mx.array,           # [T, 24, 128] bf16
+    k_all: mx.array,       # [S, 8, 128] fp16 or bf16
+    v_all: mx.array,       # [S, 8, 128] fp16 or bf16
+    rel_logits: mx.array,  # [T, 24, R] fp32
+    sinks: mx.array,       # [T, 24] fp32
+    q_start_abs: int,
+    k_start_abs: int,
+    rel_extent: int = 1024,
+    *,
+    budget: int = 2048,
+    sink_tokens: int = 64,
+    block_size: int = 64,
+) -> mx.array:
+    """Opt-in block-sparse global prefill GQA preserving sinks, exact 1024-band rel_logits & causality.
+
+    Falls back to exact `flash_prefill_gqa_rel_sink` whenever `budget <= 0` or `S <= budget`.
+    For `S > budget`, partitions queries into 64-token tiles and attends each tile to at most
+    `budget` keys: `[0..sink_tokens)` + top-K middle 64-token blocks (per KV head via coarse
+    mean-pooled `Q_tile @ K_block_mean^T`) + exact local 1024-band window, directly in Metal SRAM.
+    """
+    t = int(q.shape[0])
+    s = int(k_all.shape[0])
+    if t == 0:
+        return mx.zeros((0, 3072), dtype=mx.bfloat16)
+
+    budget_i = int(budget)
+    if budget_i <= 0 or s <= budget_i:
+        return flash_prefill_gqa_rel_sink(
+            q, k_all, v_all, rel_logits, sinks,
+            q_start_abs, k_start_abs, False, 0, rel_extent,
+        )
+
+    bq = 64
+    bs = int(block_size)
+    if bs != 64:
+        raise ValueError(f"sparse_global_prefill_gqa_rel_sink requires block_size=64, got {block_size}")
+    sink_tok = min(int(sink_tokens), budget_i)
+    n_qt = (t + bq - 1) // bq
+    n_k_blks = s // bs
+    q_abs_base = int(q_start_abs)
+    k_abs_base = int(k_start_abs)
+    rel_ext = int(rel_extent)
+
+    tile_meta_rows = []
+    for qt in range(n_qt):
+        q0 = qt * bq
+        q1 = min(t, q0 + bq)
+        q_abs_0 = q_abs_base + q0
+        q_abs_last = q_abs_base + q1 - 1
+        n_causal = min(s, max(0, q_abs_last - k_abs_base + 1))
+        if n_causal <= budget_i:
+            tile_meta_rows.append([0, 0, 0, n_causal])
+            continue
+        sink_end_t = min(sink_tok, n_causal)
+        sink_blk_cnt = sink_end_t // bs
+        local_start_exact = max(sink_end_t, (q_abs_0 - (rel_ext - 1)) - k_abs_base)
+        local_start_aligned = (local_start_exact // bs) * bs
+        if local_start_aligned >= sink_end_t and (sink_end_t + (n_causal - local_start_aligned)) <= budget_i:
+            local_start_t = local_start_aligned
+        else:
+            local_start_t = max(sink_end_t, min(local_start_exact, n_causal))
+            if sink_end_t + (n_causal - local_start_t) > budget_i:
+                local_start_t = max(sink_end_t, n_causal - max(0, budget_i - sink_end_t))
+        mid_blk_end_t = min(n_k_blks, local_start_t // bs)
+        n_mid_avail = max(0, mid_blk_end_t - sink_blk_cnt)
+        rem = max(0, budget_i - sink_end_t - (n_causal - local_start_t))
+        n_mid_t = min(n_mid_avail, rem // bs)
+        tile_meta_rows.append([sink_end_t, n_mid_t, local_start_t, n_causal])
+
+    max_mid = max((row[1] for row in tile_meta_rows), default=0)
+    if max_mid == 0 or n_k_blks == 0:
+        max_mid_buf = 1
+        sel_blocks = mx.full((n_qt, 8, max_mid_buf), -1, dtype=mx.int32)
+    else:
+        max_mid_buf = max_mid
+        k_blk_mean = mx.mean(
+            k_all[: n_k_blks * bs].reshape(n_k_blks, bs, 8, 128).astype(mx.float32),
+            axis=1,
+        )  # [n_k_blks, 8, 128]
+        q_f32 = q.astype(mx.float32)
+        pad_q = n_qt * bq - t
+        if pad_q > 0:
+            q_pad = mx.concatenate([q_f32, mx.zeros((pad_q, 24, 128), dtype=mx.float32)], axis=0)
+            q_sum = mx.sum(q_pad.reshape(n_qt, bq, 8, 3, 128), axis=1)
+            q_cnt = mx.array([min(bq, t - qt * bq) for qt in range(n_qt)], dtype=mx.float32)[:, None, None, None]
+            q_tile_mean = q_sum / q_cnt
+        else:
+            q_tile_mean = mx.mean(q_f32.reshape(n_qt, bq, 8, 3, 128), axis=1)
+
+        # Coarse per-KV-head tile-to-block scores: max over the 3 GQA query heads per KV head
+        q_h_m = q_tile_mean.transpose(1, 0, 2, 3).reshape(8, n_qt * 3, 128)
+        k_h_m = k_blk_mean.transpose(1, 2, 0)  # [8, 128, n_k_blks]
+        blk_scores = mx.max(mx.matmul(q_h_m, k_h_m).reshape(8, n_qt, 3, n_k_blks), axis=2).transpose(1, 0, 2)
+
+        blk_idx = mx.arange(n_k_blks, dtype=mx.int32)[None, :]
+        lo_arr = mx.array([row[0] // bs for row in tile_meta_rows], dtype=mx.int32)[:, None]
+        hi_arr = mx.array([min(n_k_blks, row[2] // bs) for row in tile_meta_rows], dtype=mx.int32)[:, None]
+        mid_valid = (blk_idx >= lo_arr) & (blk_idx < hi_arr)
+        neg_inf = mx.array(-float("inf"), dtype=mx.float32)
+        masked_scores = mx.where(mid_valid[:, None, :], blk_scores, neg_inf)
+        top_blks = mx.argsort(-masked_scores, axis=-1)[:, :, :max_mid].astype(mx.int32)
+        slot_idx = mx.arange(max_mid, dtype=mx.int32)[None, None, :]
+        n_mid_arr = mx.array([row[1] for row in tile_meta_rows], dtype=mx.int32)[:, None, None]
+        sel_blocks = mx.where(slot_idx < n_mid_arr, top_blks, mx.array(-1, dtype=mx.int32))
+
+    kv_dtype = k_all.dtype if k_all.dtype in (mx.float16, mx.bfloat16) else mx.float16
+    k_in = k_all if k_all.dtype == kv_dtype else k_all.astype(kv_dtype)
+    v_in = v_all if v_all.dtype == kv_dtype else v_all.astype(kv_dtype)
+    q_in = q if q.dtype == mx.bfloat16 else q.astype(mx.bfloat16)
+    rel_in = rel_logits if rel_logits.dtype == mx.float32 else rel_logits.astype(mx.float32)
+    sinks_in = sinks if sinks.dtype == mx.float32 else sinks.astype(mx.float32)
+    tile_meta = mx.array(tile_meta_rows, dtype=mx.int32)
+    sizes = mx.array([t, s, q_abs_base - k_abs_base, max_mid_buf], dtype=mx.int32)
+
+    kernel = _get_sparse_global_flash_prefill_kernel()
+    return kernel(
+        inputs=[q_in, k_in, v_in, rel_in, sinks_in, sel_blocks, tile_meta, sizes],
+        template=[("T_KV", kv_dtype), ("R", rel_ext)],
+        grid=(((t + 31) // 32) * 128, 24, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(t, 3072)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
 # Heterogeneous 1-Launch QG + KV Post-Proj with Direct FP16 KV Output (-48 launches + -96 fp16 casts!)
 @functools.lru_cache(maxsize=None)
 def _get_fused_qkvg_post_proj_kernel(is_dynamic: bool, save_hist: bool):
@@ -4051,8 +4426,11 @@ __all__ = [
     "fused_sigmoid_topk8_router",
     "fused_top8_inv2304",
     "fused_top8_inv2304_sconv_res",
+    "fused_topk_inv2304",
     "fused_vocab_softcap_argmax_prob",
     "gqa_online_decode",
     "gqa_online_decode_rel",
+    "resolve_inkling_sparse_global_prefill_budget",
+    "sparse_global_prefill_gqa_rel_sink",
     "static_short_conv",
 ]

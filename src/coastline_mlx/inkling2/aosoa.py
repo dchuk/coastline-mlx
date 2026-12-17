@@ -554,13 +554,18 @@ def aosoa_u4_dense_gemv(
             output_dtypes=[mx.float32],
         )[0]
     else:
-        w = aosoa_u4_unpack_dense_f16(packed, lut, row_alpha, m, n)
-        out = mx.matmul(x2.astype(mx.float16), w.T).astype(mx.float32)
-        if softcap_vocab > 0:
-            if softcap_vocab < m:
-                idx = mx.arange(m, dtype=mx.int32)[None, :]
-                out = mx.where(idx < softcap_vocab, out, mx.array(-float("inf"), dtype=mx.float32))
-            out = 30.0 * mx.tanh(out * (1.0 / 30.0))
+        if softcap_vocab == 0 and resolve_inkling_opt_flag("COASTLINE_INKLING_FUSED_PREFILL_MMA", default_on_g13=False):
+            from coastline_mlx.inkling2.prefill_mma import aosoa_u4_dense_mma_prefill
+
+            out = aosoa_u4_dense_mma_prefill(x2, packed, lut, row_alpha, m, n)
+        else:
+            w = aosoa_u4_unpack_dense_f16(packed, lut, row_alpha, m, n)
+            out = mx.matmul(x2.astype(mx.float16), w.T).astype(mx.float32)
+            if softcap_vocab > 0:
+                if softcap_vocab < m:
+                    idx = mx.arange(m, dtype=mx.int32)[None, :]
+                    out = mx.where(idx < softcap_vocab, out, mx.array(-float("inf"), dtype=mx.float32))
+                out = 30.0 * mx.tanh(out * (1.0 / 30.0))
     return out.reshape(*orig_shape[:-1], m)
 
 
@@ -2569,8 +2574,9 @@ def aosoa_moe_down_prefill_sgmm(
     max_tok_per_exp: int,
     *,
     pass_alpha: Optional[mx.array] = None,
+    top_k: int = 8,
 ) -> mx.array:
-    """Fused direct AoSoA-32 `simdgroup_half8x8` MoE down prefill + scatter to `[T, 8, 2304]`."""
+    """Fused direct AoSoA-32 `simdgroup_half8x8` MoE down prefill + scatter to `[T, top_k, 2304]`."""
     has_pa = pass_alpha is not None
     nb4 = 2 if max_tok_per_exp <= 16 else 4
     tile_t = nb4 * 8
@@ -2590,7 +2596,7 @@ def aosoa_moe_down_prefill_sgmm(
         inputs=inps,
         grid=(n_tg_x * nt, n_u, max_tb),
         threadgroup=(nt, 1, 1),
-        output_shapes=[(t_tokens, 8, 2304)],
+        output_shapes=[(t_tokens, int(top_k), 2304)],
         output_dtypes=[mx.float32],
     )[0]
 
