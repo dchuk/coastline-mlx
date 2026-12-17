@@ -230,7 +230,7 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
         type=str,
         default="auto",
         choices=["auto", "bf16", "tq4"],
-        help="Qwen4 QSA KV cache quantization: auto (<=36G tq4, >36G bf16), bf16, or tq4 (Block-H64 4-bit TurboQuant)",
+        help="KV cache quantization (Qwen4 QSA & Inkling global): auto (<=36G tq4, >36G bf16/fp16), bf16, or tq4 (4-bit TurboQuant)",
     )
     p.add_argument(
         "--dflash-dir",

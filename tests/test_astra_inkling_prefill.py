@@ -54,6 +54,7 @@ from coastline_mlx.inkling2.model import (
     CoastlineInkling2Model,
     CoastlineVariableMoEProj,
     VisitKVCache,
+    resolve_inkling_kv_quant,
     resolve_inkling_loop_cache_mode,
     resolve_inkling_moe_panels,
 )
@@ -249,6 +250,17 @@ def test_env_flag_defaults_and_validation(monkeypatch) -> None:
     assert resolve_inkling_loop_cache_mode() == "core"
     monkeypatch.setenv("COASTLINE_INKLING_LOOP_CACHE", "all")
     assert resolve_inkling_loop_cache_mode() == "all"
+
+    # Inkling auto KV quant aligns with Qwen4 (<=36 GiB -> tq4, >36 GiB -> fp16)
+    monkeypatch.delenv("COASTLINE_INKLING_KV_QUANT", raising=False)
+    for ram_gib, expected in ((16.0, "tq4"), (24.0, "tq4"), (32.0, "tq4"), (36.0, "tq4"), (48.0, "fp16"), (64.0, "fp16")):
+        monkeypatch.setattr("coastline_mlx.inkling2.model._phys_mem_gib", lambda v=ram_gib: v)
+        assert resolve_inkling_kv_quant("auto") == expected
+    monkeypatch.setenv("COASTLINE_INKLING_KV_QUANT", "fp16")
+    monkeypatch.setattr("coastline_mlx.inkling2.model._phys_mem_gib", lambda: 32.0)
+    assert resolve_inkling_kv_quant("auto") == "fp16"
+    assert resolve_inkling_kv_quant("tq4") == "tq4"
+    monkeypatch.delenv("COASTLINE_INKLING_KV_QUANT", raising=False)
 
 
 @pytest.mark.parametrize("shape", [(1152, 2304), (2304, 1152)])

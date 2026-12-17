@@ -110,14 +110,14 @@ def _phys_mem_gib() -> float:
 
 
 def resolve_inkling_kv_quant(kv_quant: str = "auto") -> str:
-    """Resolve Inkling-2-Mini global KV format: `'fp16'` or `'tq4'` (3.765x compression on 8 global visits)."""
+    """Resolve Inkling-2-Mini global KV format: `'fp16'` or `'tq4'` (`auto` -> `'tq4'` on <=36 GiB Macs, matching Qwen4)."""
     mode = str(kv_quant or "auto").strip().lower()
     if mode == "auto":
         env_raw = os.environ.get("COASTLINE_INKLING_KV_QUANT", "").strip().lower()
         if env_raw in ("tq4", "fp16", "bf16"):
             mode = env_raw
         else:
-            return "tq4" if _phys_mem_gib() < 20.0 else "fp16"
+            return "tq4" if _phys_mem_gib() <= 36.0 else "fp16"
     if mode == "tq4":
         return "tq4"
     if mode in ("fp16", "bf16"):
