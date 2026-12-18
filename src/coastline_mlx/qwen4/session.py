@@ -16,6 +16,7 @@ Provides:
 from __future__ import annotations
 
 import inspect
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -437,8 +438,148 @@ def rewind_qwen4_cache(cache: Any, snap: Qwen4CacheSnapshot) -> None:
 
 
 # ==============================================================================
-# 3. Multi-Slot LRU HotSessionPool
+# 3. Multi-Slot LRU HotSessionPool (RAM-Tier Budgets, Parked Side, Fork Guard)
 # ==============================================================================
+
+_MIB: int = 1024 * 1024
+_GIB: int = 1024 * 1024 * 1024
+
+EPHEMERAL_SIDE_MAX_TOKENS: int = 2_048
+PROTECTED_HOT_MIN_TOKENS: int = 2_048
+MAX_INPLACE_REWIND_FOR_FORK: int = 4_096
+GDN_STATE_EST_BYTES: int = 72 * _MIB
+EST_BYTES_PER_TOKEN_TQ4: int = 6_400
+EST_BYTES_PER_TOKEN_BF16: int = 25_600
+
+
+def _host_ram_gib() -> float:
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+        if page_size > 0 and phys_pages > 0:
+            return float(page_size * phys_pages) / float(_GIB)
+    except Exception:
+        pass
+    return 0.0
+
+
+def default_hot_pool_limits(ram_gib: Optional[float] = None) -> Dict[str, int]:
+    """Compute RAM-tier `HotSessionPool` limits matching `oxil` `memory.rs` / `hot_pool.rs`.
+
+    Tiers:
+      - `max_slots`: `1` (`<=28G`), `2` (`<=40G`), `3` (`<=56G`), `4` (`>56G`)
+      - `max_checkpoints`: `3` (`<=40G`), `4` (`>40G`)
+      - `max_pool_bytes`: `1.5 GiB` (`<=28G`), `2 GiB` (`<=34G`), `3 GiB` (`<=40G`),
+        `4 GiB` (`<=56G`), `clamp(RAM/10, 6 GiB, 32 GiB)` (`>56G`)
+    """
+    gib = _host_ram_gib() if ram_gib is None else float(ram_gib)
+    if gib <= 0.0:
+        return {
+            "max_slots": 4,
+            "max_checkpoints": 4,
+            "max_pool_bytes": 6 * _GIB,
+        }
+    if gib <= 28.0:
+        max_slots = 1
+    elif gib <= 40.0:
+        max_slots = 2
+    elif gib <= 56.0:
+        max_slots = 3
+    else:
+        max_slots = 4
+
+    max_checkpoints = 3 if gib <= 40.0 else 4
+
+    if gib <= 28.0:
+        max_pool_bytes = 1_536 * _MIB
+    elif gib <= 34.0:
+        max_pool_bytes = 2 * _GIB
+    elif gib <= 40.0:
+        max_pool_bytes = 3 * _GIB
+    elif gib <= 56.0:
+        max_pool_bytes = 4 * _GIB
+    else:
+        tenth = int((gib * _GIB) // 10)
+        max_pool_bytes = max(6 * _GIB, min(32 * _GIB, tenth))
+
+    return {
+        "max_slots": max_slots,
+        "max_checkpoints": max_checkpoints,
+        "max_pool_bytes": max_pool_bytes,
+    }
+
+
+def estimate_slot_bytes(
+    n_tokens: int,
+    kv_quant: str = "tq4",
+    n_checkpoints: int = 0,
+) -> int:
+    """Estimate resident device bytes for a live session slot plus unshared rewind checkpoints."""
+    n_tok = max(0, int(n_tokens))
+    n_cp = max(0, int(n_checkpoints))
+    q = str(kv_quant or "tq4").strip().lower()
+    per_tok = EST_BYTES_PER_TOKEN_TQ4 if q in ("tq4", "4bit", "q4") else EST_BYTES_PER_TOKEN_BF16
+    return n_tok * per_tok + GDN_STATE_EST_BYTES + n_cp * GDN_STATE_EST_BYTES
+
+
+def _cache_tensor_bytes(cache: Any) -> int:
+    """Best-effort sum of materialized MLX array bytes in `cache` without triggering eval."""
+    if cache is None:
+        return 0
+    arrs: List[mx.array] = []
+    if _is_inkling2_cache(cache):
+        for kv in getattr(cache, "kv", ()):
+            for attr in ("k", "v", "k_codes", "k_scales", "v_codes", "v_scales", "k_qjl", "k_qjl_scales"):
+                a = getattr(kv, attr, None)
+                if isinstance(a, mx.array):
+                    arrs.append(a)
+        for cname in ("k_conv", "v_conv", "attn_conv", "mlp_conv"):
+            for a in getattr(cache, cname, ()):
+                if isinstance(a, mx.array):
+                    arrs.append(a)
+    else:
+        layers = cache.layer_caches if hasattr(cache, "layer_caches") else (
+            cache if isinstance(cache, (list, tuple)) else ()
+        )
+        for c in layers:
+            for attr in ("keys", "values", "k_codes", "k_scales", "v_codes", "v_scales"):
+                a = getattr(c, attr, None)
+                if isinstance(a, mx.array):
+                    arrs.append(a)
+            gdn_list = getattr(c, "cache", None)
+            if isinstance(gdn_list, (list, tuple)):
+                for a in gdn_list:
+                    if isinstance(a, mx.array):
+                        arrs.append(a)
+        idx_caches = getattr(cache, "idx_caches", None)
+        if isinstance(idx_caches, dict):
+            for d in idx_caches.values():
+                if not isinstance(d, dict):
+                    continue
+                for k in ("pooled_keys", "partial_keys", "quest_bounds"):
+                    a = d.get(k)
+                    if isinstance(a, mx.array):
+                        arrs.append(a)
+                for ch in d.get("pending_chunks") or ():
+                    if isinstance(ch, mx.array):
+                        arrs.append(ch)
+        ple_cache = getattr(cache, "ple_cache", None)
+        if isinstance(ple_cache, dict):
+            for k in ("conv_state", "ngram_ctx_mx"):
+                a = ple_cache.get(k)
+                if isinstance(a, mx.array):
+                    arrs.append(a)
+    total = 0
+    seen: set[int] = set()
+    for a in arrs:
+        aid = id(a)
+        if aid not in seen:
+            seen.add(aid)
+            try:
+                total += int(a.nbytes)
+            except Exception:
+                pass
+    return total
 
 
 class HotSessionCheckpoint(NamedTuple):
@@ -471,6 +612,21 @@ class HotSessionSlot:
     def dflash_ring(self, value: Optional[Any]) -> None:
         self.ring = value
 
+    def approx_bytes(self, kv_quant: str = "tq4") -> int:
+        """Approximate resident device bytes for this slot (live cache + unshared checkpoints)."""
+        if self.cache is None and not self.tokens:
+            return 0
+        live_len = len(self.tokens)
+        unshared_cps = [cp for cp in self.checkpoints if cp.offset < live_len]
+        actual = _cache_tensor_bytes(self.cache)
+        for cp in unshared_cps:
+            try:
+                actual += int(cp.cache_snap.approx_bytes)
+            except Exception:
+                pass
+        est = estimate_slot_bytes(live_len, kv_quant=kv_quant, n_checkpoints=len(unshared_cps))
+        return max(actual, est)
+
 
 @dataclass
 class AcquiredSession:
@@ -480,9 +636,11 @@ class AcquiredSession:
     cache: Any
     ring: Optional[Any]
     prefix_len: int
-    match_mode: str  # "hot_live" | "checkpoint_rewind" | "cold"
+    match_mode: str  # "hot_live" | "checkpoint_rewind" | "disk_warm" | "parked_side" | "cold"
     pre_turn_snap: Optional[Qwen4CacheSnapshot] = None
     pre_turn_ring_snap: Optional[Any] = None
+    parked_side: bool = False
+    forked_new_slot: bool = False
     _committed: bool = False
 
     @property
@@ -519,7 +677,9 @@ def _materialize_ring(ring: Optional[Any]) -> None:
 
 
 class HotSessionPool:
-    """Thread-safe LRU pool of live Coastline sessions with zero-COW checkpoints, SSD Warm Start, and cancel recovery."""
+    """Thread-safe LRU pool of live Coastline sessions with zero-COW checkpoints, RAM-tier budgets, SSD Warm Start, and cancel recovery."""
+
+    estimate_slot_bytes = staticmethod(estimate_slot_bytes)
 
     def __init__(
         self,
@@ -527,6 +687,8 @@ class HotSessionPool:
         max_checkpoints: int = 6,
         *,
         disk_cache: Optional[Any] = None,
+        max_pool_bytes: Optional[int] = None,
+        kv_quant: str = "tq4",
     ) -> None:
         if int(max_slots) < 1:
             raise ValueError(f"max_slots must be >= 1, got {max_slots}")
@@ -534,6 +696,10 @@ class HotSessionPool:
             raise ValueError(f"max_checkpoints must be >= 0, got {max_checkpoints}")
         self.max_slots = int(max_slots)
         self.max_checkpoints = int(max_checkpoints)
+        self.max_pool_bytes: Optional[int] = (
+            int(max_pool_bytes) if (max_pool_bytes is not None and int(max_pool_bytes) > 0) else None
+        )
+        self.kv_quant = str(kv_quant or "tq4")
         self._disk_cache = disk_cache
 
         self._lock = threading.RLock()
@@ -546,6 +712,171 @@ class HotSessionPool:
         self._disk_hits = 0
         self._misses = 0
         self._cancels_rewound = 0
+        self._parked_side_count = 0
+        self._fork_new_slot_count = 0
+
+    @classmethod
+    def for_host_memory(
+        cls,
+        *,
+        ram_gib: Optional[float] = None,
+        max_slots: Optional[int] = None,
+        max_checkpoints: Optional[int] = None,
+        max_pool_bytes: Optional[int] = None,
+        disk_cache: Optional[Any] = None,
+        kv_quant: str = "tq4",
+    ) -> "HotSessionPool":
+        """Construct a `HotSessionPool` with RAM-tier defaults from `default_hot_pool_limits()`."""
+        limits = default_hot_pool_limits(ram_gib=ram_gib)
+        eff_slots = limits["max_slots"] if max_slots is None else max(1, int(max_slots))
+        eff_cps = limits["max_checkpoints"] if max_checkpoints is None else max(0, int(max_checkpoints))
+        eff_bytes = limits["max_pool_bytes"] if max_pool_bytes is None else int(max_pool_bytes)
+        return cls(
+            max_slots=eff_slots,
+            max_checkpoints=eff_cps,
+            disk_cache=disk_cache,
+            max_pool_bytes=eff_bytes,
+            kv_quant=kv_quant,
+        )
+
+    def _total_bytes_locked(self) -> int:
+        return sum(s.approx_bytes(self.kv_quant) for s in self._slots)
+
+    def total_bytes(self) -> int:
+        """Return total approximate device bytes retained across all resident pool slots."""
+        with self._lock:
+            return self._total_bytes_locked()
+
+    def _evict_for_new_slot_locked(
+        self,
+        incoming_tokens: int,
+        *,
+        kv_quant: Optional[str] = None,
+        exclude_slot: Optional[HotSessionSlot] = None,
+    ) -> int:
+        incoming_est = estimate_slot_bytes(incoming_tokens, kv_quant=kv_quant or self.kv_quant, n_checkpoints=0)
+        evicted = 0
+        while True:
+            over_slots = len(self._slots) >= self.max_slots
+            over_bytes = (
+                self.max_pool_bytes is not None
+                and (self._total_bytes_locked() + incoming_est) > self.max_pool_bytes
+            )
+            if not (over_slots or over_bytes):
+                break
+            idle = [s for s in self._slots if (not s.in_use and s is not exclude_slot)]
+            if not idle:
+                break
+            victim = min(idle, key=lambda s: (s.last_used, s.last_used_seq))
+            self._slots.remove(victim)
+            _release_slot_refs(victim)
+            evicted += 1
+        if evicted > 0:
+            _clear_mlx_cache()
+        return evicted
+
+    def evict_for_new_slot(
+        self,
+        incoming_tokens: int,
+        *,
+        kv_quant: Optional[str] = None,
+    ) -> int:
+        """Evict oldest LRU slots BEFORE prefill allocates when slot count or `max_pool_bytes` would overflow."""
+        with self._lock:
+            return self._evict_for_new_slot_locked(incoming_tokens, kv_quant=kv_quant)
+
+    def should_park_side_request(
+        self,
+        incoming_len: int,
+        *,
+        hot_len: Optional[int] = None,
+    ) -> bool:
+        """Return True when a short ephemeral side call should park instead of evicting a warm session.
+
+        Exact `oxil` guard: `hot_len >= 2048`, `incoming_len <= 2048`, and `2 * incoming_len <= hot_len`.
+        """
+        inc = max(0, int(incoming_len))
+        if hot_len is None:
+            with self._lock:
+                hl = max((len(s.tokens) for s in self._slots), default=0)
+        else:
+            hl = max(0, int(hot_len))
+        return (
+            hl >= PROTECTED_HOT_MIN_TOKENS
+            and inc <= EPHEMERAL_SIDE_MAX_TOKENS
+            and (2 * inc) <= hl
+        )
+
+    def should_fork_new_slot(
+        self,
+        slot_len: int,
+        rewind_prefix_len: int,
+        *,
+        slot: Optional[HotSessionSlot] = None,
+        has_other_slot: Optional[bool] = None,
+    ) -> bool:
+        """Return True when in-place rewind would discard > 4096 tokens and another slot is free/evictable."""
+        discarded = max(0, int(slot_len) - int(rewind_prefix_len))
+        if discarded <= MAX_INPLACE_REWIND_FOR_FORK:
+            return False
+        if has_other_slot is not None:
+            return bool(has_other_slot)
+        with self._lock:
+            if self.max_slots <= 1:
+                return False
+            if len(self._slots) < self.max_slots:
+                return True
+            if slot is not None:
+                return any(
+                    (not s.in_use)
+                    and (s is not slot)
+                    and ((s.last_used, s.last_used_seq) < (slot.last_used, slot.last_used_seq))
+                    for s in self._slots
+                )
+            return len(self._slots) > 1
+
+    def trim_checkpoints_all(self) -> int:
+        """Drop all unshared rewind checkpoints across every slot while keeping live trailing sessions intact."""
+        dropped = 0
+        with self._lock:
+            for slot in self._slots:
+                live_len = len(slot.tokens)
+                before = len(slot.checkpoints)
+                slot.checkpoints = [cp for cp in slot.checkpoints if cp.offset == live_len]
+                dropped += before - len(slot.checkpoints)
+            if dropped > 0:
+                _clear_mlx_cache()
+        return dropped
+
+    def evict_lru_keeping_mru(self) -> int:
+        """Evict all older idle LRU slots while preserving the single MRU active conversation."""
+        dropped = 0
+        with self._lock:
+            if len(self._slots) <= 1:
+                return 0
+            mru = max(self._slots, key=lambda s: (s.last_used, s.last_used_seq))
+            victims = [s for s in self._slots if (not s.in_use and s is not mru)]
+            victims.sort(key=lambda s: (s.last_used, s.last_used_seq))
+            for victim in victims:
+                self._slots.remove(victim)
+                _release_slot_refs(victim)
+                dropped += 1
+            if dropped > 0:
+                _clear_mlx_cache()
+        return dropped
+
+    def evict_all(self) -> int:
+        """Evict every idle resident hot session slot (Hard-pressure last resort)."""
+        dropped = 0
+        with self._lock:
+            victims = [s for s in self._slots if not s.in_use]
+            for victim in victims:
+                self._slots.remove(victim)
+                _release_slot_refs(victim)
+                dropped += 1
+            if dropped > 0:
+                _clear_mlx_cache()
+        return dropped
 
     def persist_prefix(self, tokens: Sequence[int], cache: Any) -> bool:
         """Persist an evaluated prefix state asynchronously to SSD Warm Start cache (if enabled)."""
@@ -717,10 +1048,8 @@ class HotSessionPool:
                     d_cache, d_tokens = restored
                     d_len = len(d_tokens)
                     if 0 < d_len < prompt_len and _get_cache_offset(d_cache) == d_len:
-                        ephemeral = False
-                        if len(self._slots) >= self.max_slots:
-                            if not self._evict_lru_locked():
-                                ephemeral = True
+                        self._evict_for_new_slot_locked(prompt_len)
+                        ephemeral = len(self._slots) >= self.max_slots
                         ring = make_ring_fn() if make_ring_fn is not None else None
                         if ring is not None and hasattr(ring, "advance_skipped_prefix"):
                             ring.advance_skipped_prefix(d_len)
@@ -775,10 +1104,56 @@ class HotSessionPool:
                     pre_turn_ring_snap=pre_turn_ring_snap,
                 )
 
-            # Execute matched checkpoint_rewind reuse
+            # Execute matched checkpoint_rewind reuse (with fork_new_slot guard when SSD holds shared prefix)
             if best_mode == "checkpoint_rewind" and best_slot is not None and best_cp is not None:
                 slot = best_slot
                 cp_len, cp_snap, cp_ring_snap = best_cp
+                if self.should_fork_new_slot(len(slot.tokens), cp_len, slot=slot) and self._disk_cache is not None:
+                    fork_cand = self._disk_cache.find_longest_prefix(
+                        prompt_list,
+                        min_prefix_len=max(1, cp_len - 256),
+                    )
+                    if fork_cand is not None:
+                        _f_len, f_key = fork_cand
+                        restored_fork = self._disk_cache.restore(f_key, make_cache_fn)
+                        if restored_fork is not None:
+                            f_cache, f_tokens = restored_fork
+                            f_tok_len = len(f_tokens)
+                            if 0 < f_tok_len < prompt_len and _get_cache_offset(f_cache) == f_tok_len:
+                                self._evict_for_new_slot_locked(prompt_len, exclude_slot=slot)
+                                ephemeral_fork = len(self._slots) >= self.max_slots
+                                f_ring = make_ring_fn() if make_ring_fn is not None else None
+                                if f_ring is not None and hasattr(f_ring, "advance_skipped_prefix"):
+                                    f_ring.advance_skipped_prefix(f_tok_len)
+                                f_pre_snap = snapshot_qwen4_cache(f_cache)
+                                f_pre_ring = _snapshot_ring(f_ring)
+                                slot_id = self._next_slot_id
+                                self._next_slot_id += 1
+                                f_slot = HotSessionSlot(
+                                    slot_id=slot_id,
+                                    cache=f_cache,
+                                    ring=f_ring,
+                                    tokens=list(f_tokens),
+                                    checkpoints=[],
+                                    in_use=True,
+                                    _ephemeral=ephemeral_fork,
+                                )
+                                self._touch_slot_locked(f_slot)
+                                if not ephemeral_fork:
+                                    self._slots.append(f_slot)
+                                self._disk_hits += 1
+                                self._hits += 1
+                                self._fork_new_slot_count += 1
+                                return AcquiredSession(
+                                    slot=f_slot,
+                                    cache=f_cache,
+                                    ring=f_ring,
+                                    prefix_len=f_tok_len,
+                                    match_mode="disk_warm",
+                                    pre_turn_snap=f_pre_snap,
+                                    pre_turn_ring_snap=f_pre_ring,
+                                    forked_new_slot=True,
+                                )
                 try:
                     rewind_qwen4_cache(slot.cache, cp_snap)
                 except (ValueError, RuntimeError):
@@ -807,11 +1182,13 @@ class HotSessionPool:
                         pre_turn_ring_snap=cp_ring_snap,
                     )
 
-            # 3. Cold miss: evict LRU if full, then allocate fresh cache & optional ring
-            ephemeral = False
-            if len(self._slots) >= self.max_slots:
-                if not self._evict_lru_locked():
-                    ephemeral = True
+            # 3. Cold miss: check parked_side guard so short side calls never evict a warm long session.
+            parked = self.should_park_side_request(prompt_len)
+            if parked:
+                ephemeral = True
+            else:
+                self._evict_for_new_slot_locked(prompt_len)
+                ephemeral = len(self._slots) >= self.max_slots
 
             cache = make_cache_fn()
             ring = make_ring_fn() if make_ring_fn is not None else None
@@ -830,14 +1207,17 @@ class HotSessionPool:
             if not ephemeral:
                 self._slots.append(slot)
             self._misses += 1
+            if parked:
+                self._parked_side_count += 1
             return AcquiredSession(
                 slot=slot,
                 cache=cache,
                 ring=ring,
                 prefix_len=0,
-                match_mode="cold",
+                match_mode="parked_side" if parked else "cold",
                 pre_turn_snap=None,
                 pre_turn_ring_snap=None,
+                parked_side=parked,
             )
 
     def commit(
@@ -937,6 +1317,19 @@ class HotSessionPool:
                         )
             slot.in_use = False
             self._touch_slot_locked(slot)
+            # Enforce max_pool_bytes post-commit while keeping the just-committed MRU slot alive.
+            if self.max_pool_bytes is not None and len(self._slots) > 1:
+                evicted_post = 0
+                while len(self._slots) > 1 and self._total_bytes_locked() > self.max_pool_bytes:
+                    idle_others = [s for s in self._slots if (not s.in_use and s is not slot)]
+                    if not idle_others:
+                        break
+                    victim = min(idle_others, key=lambda s: (s.last_used, s.last_used_seq))
+                    self._slots.remove(victim)
+                    _release_slot_refs(victim)
+                    evicted_post += 1
+                if evicted_post > 0:
+                    _clear_mlx_cache()
 
     def clear(self, *, reset_stats: bool = False) -> None:
         """Evict all resident sessions and release MLX cached buffers."""
@@ -950,6 +1343,8 @@ class HotSessionPool:
                 self._disk_hits = 0
                 self._misses = 0
                 self._cancels_rewound = 0
+                self._parked_side_count = 0
+                self._fork_new_slot_count = 0
             _clear_mlx_cache()
 
     def stats(self) -> Dict[str, Any]:
@@ -964,6 +1359,13 @@ class HotSessionPool:
                 "max_slots": self.max_slots,
                 "cached_tokens_total": sum(len(s.tokens) for s in self._slots),
             }
+            if self.max_pool_bytes is not None:
+                out["max_pool_bytes"] = self.max_pool_bytes
+                out["approx_bytes"] = self._total_bytes_locked()
+            if self._parked_side_count > 0:
+                out["parked_side"] = self._parked_side_count
+            if self._fork_new_slot_count > 0:
+                out["forked_new_slots"] = self._fork_new_slot_count
             if self._disk_cache is not None:
                 out["disk_hits"] = self._disk_hits
                 out["disk"] = self._disk_cache.stats()
@@ -1231,6 +1633,12 @@ def warmup_qwen4_engine(
 
 
 __all__ = [
+    "EPHEMERAL_SIDE_MAX_TOKENS",
+    "PROTECTED_HOT_MIN_TOKENS",
+    "MAX_INPLACE_REWIND_FOR_FORK",
+    "GDN_STATE_EST_BYTES",
+    "default_hot_pool_limits",
+    "estimate_slot_bytes",
     "eval_qwen4_cache",
     "Qwen4CacheSnapshot",
     "snapshot_qwen4_cache",

@@ -16,11 +16,25 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Callable, Dict, Generator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
+from coastline_mlx.reclaim import (
+    MemoryBudget,
+    MemoryPressureError,
+    MemoryPressureLevel,
+    MemoryPressureManager,
+    configure_mlx_cb_env,
+    configure_mlx_memory_limits,
+    current_footprint_bytes,
+)
+
+# Tune MLX Metal command-buffer env vars strictly before MLX initializes Metal.
+configure_mlx_cb_env()
+
 import mlx.core as mx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from coastline_mlx.inkling2 import (
     CoastlineInkling2Drafter,
@@ -57,13 +71,16 @@ from coastline_mlx.tool_parsing import (
     Inkling2StreamParser,
     ParsedToolCall,
     QwenStreamParser,
+    apply_preserve_thinking,
     extract_message_text,
     extract_tool_param_types,
     normalize_qwen4_reasoning_controls,
     normalize_template_messages,
     normalize_tool_schemas,
+    reorder_consecutive_tool_results,
 )
 from coastline_mlx.warm_cache import (
+    TurnTokenCache,
     WarmDiskCache,
     compute_model_fingerprint,
     find_turn_boundary_checkpoints,
@@ -238,8 +255,172 @@ def _materialize_all_arrays(root: Any) -> None:
 
 
 # ==============================================================================
-# OpenAI Request Schemas
+# OpenAI & Anthropic Request Schemas + Normalization Helpers
 # ==============================================================================
+
+_VALID_OPENAI_ROLES = frozenset({"system", "developer", "user", "assistant", "tool", "function"})
+_VALID_ANTHROPIC_ROLES = frozenset({"user", "assistant", "system", "developer"})
+_VALID_EFFORT_LABELS = frozenset({"off", "none", "disabled", "0", "false", "minimal", "low", "medium", "high", "xhigh", "max"})
+
+
+def _normalize_effort_label(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower()
+    return s if s in _VALID_EFFORT_LABELS else None
+
+
+def _extract_openai_thinking_controls(
+    thinking: Any,
+) -> Optional[Tuple[Optional[bool], Optional[str], Optional[int]]]:
+    """Parse Anthropic-style `thinking` forwarded on OpenAI endpoints (bool or `{type, budget_tokens}`)."""
+    if thinking is None:
+        return None
+    if isinstance(thinking, bool):
+        return (thinking, None, None)
+    if isinstance(thinking, Mapping):
+        raw_bt = thinking.get("budget_tokens")
+        if isinstance(raw_bt, int) and not isinstance(raw_bt, bool) and raw_bt == 0:
+            return (False, "off", None)
+        t_type = str(thinking.get("type") or "").strip().lower()
+        if t_type in ("enabled", "adaptive"):
+            budget = (
+                int(raw_bt)
+                if isinstance(raw_bt, int) and not isinstance(raw_bt, bool) and raw_bt > 0
+                else None
+            )
+            return (True, None, budget)
+        if t_type in ("disabled", "off", "none"):
+            return (False, "off", None)
+    return None
+
+
+def _extract_openai_reasoning_controls(
+    reasoning: Any,
+) -> Optional[Tuple[Optional[bool], Optional[str], Optional[int]]]:
+    """Parse OpenRouter / Responses-style `reasoning` (`bool`, effort string, or `{effort, enabled, max_tokens}`)."""
+    if reasoning is None:
+        return None
+    if isinstance(reasoning, bool):
+        return (reasoning, None, None)
+    if isinstance(reasoning, str):
+        eff = _normalize_effort_label(reasoning)
+        if eff is not None:
+            return (False if eff in ("off", "none", "disabled", "0", "false") else None, eff, None)
+        return None
+    if isinstance(reasoning, Mapping):
+        eff = _normalize_effort_label(reasoning.get("effort"))
+        enabled_raw = reasoning.get("enabled")
+        toggle: Optional[bool] = enabled_raw if isinstance(enabled_raw, bool) else None
+        max_toks_raw = reasoning.get("max_tokens")
+        budget: Optional[int] = None
+        if isinstance(max_toks_raw, int) and not isinstance(max_toks_raw, bool):
+            if max_toks_raw == 0:
+                if toggle is None:
+                    toggle = False
+            elif max_toks_raw > 0:
+                budget = int(max_toks_raw)
+                if toggle is None:
+                    toggle = True
+        if toggle is not None or eff is not None:
+            return (toggle, eff, budget)
+    return None
+
+
+def _tier_reasoning_controls(
+    toggle: Any,
+    raw_effort: Any,
+    budget: Optional[int] = None,
+) -> Optional[Tuple[Optional[bool], Optional[str], Optional[int]]]:
+    eff_toggle = toggle if isinstance(toggle, bool) else None
+    eff_effort = _normalize_effort_label(raw_effort)
+    if eff_toggle is not None or eff_effort is not None:
+        return (eff_toggle, eff_effort, budget)
+    return None
+
+
+def _extract_ctk_reasoning_controls(
+    ctk: Optional[Mapping[str, Any]],
+) -> Optional[Tuple[Optional[bool], Optional[str], Optional[int]]]:
+    if not isinstance(ctk, Mapping):
+        return None
+    th_ctrl = _extract_openai_thinking_controls(ctk.get("thinking"))
+    toggle = ctk.get("enable_thinking")
+    budget = th_ctrl[2] if th_ctrl is not None else None
+    if not isinstance(toggle, bool) and th_ctrl is not None:
+        toggle = th_ctrl[0]
+    effort = ctk.get("reasoning_effort")
+    if effort is None and th_ctrl is not None:
+        effort = th_ctrl[1]
+    return _tier_reasoning_controls(toggle, effort, budget)
+
+
+def _resolve_chat_reasoning_controls(
+    enable_thinking: Optional[bool] = None,
+    reasoning_effort: Optional[str] = None,
+    chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+    reasoning: Any = None,
+    thinking: Any = None,
+    extra_body: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Optional[bool], Optional[str], Optional[int]]:
+    """Resolve `(enable_thinking, reasoning_effort, budget)` with strict oxil tier precedence:
+
+    top-level > `chat_template_kwargs` > `reasoning` > `thinking` > `extra_body`.
+    """
+    hit = (
+        _tier_reasoning_controls(enable_thinking, reasoning_effort)
+        or _extract_ctk_reasoning_controls(chat_template_kwargs)
+        or _extract_openai_reasoning_controls(reasoning)
+        or _extract_openai_thinking_controls(thinking)
+    )
+    if hit is not None:
+        return hit
+    if isinstance(extra_body, Mapping):
+        eb_hit = (
+            _tier_reasoning_controls(extra_body.get("enable_thinking"), extra_body.get("reasoning_effort"))
+            or _extract_ctk_reasoning_controls(extra_body.get("chat_template_kwargs"))
+            or _extract_openai_reasoning_controls(extra_body.get("reasoning"))
+            or _extract_openai_thinking_controls(extra_body.get("thinking"))
+        )
+        if eb_hit is not None:
+            return eb_hit
+    return (None, None, None)
+
+
+def _resolve_preserve_thinking(
+    preserve_thinking: Optional[bool] = None,
+    chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+    extra_body: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Resolve `preserve_thinking` using strict precedence:
+
+    top-level > `chat_template_kwargs` > `extra_body` > `extra_body.chat_template_kwargs` > `True`.
+    """
+    if isinstance(preserve_thinking, bool):
+        return preserve_thinking
+    if isinstance(chat_template_kwargs, Mapping):
+        ctk_val = chat_template_kwargs.get("preserve_thinking")
+        if isinstance(ctk_val, bool):
+            return ctk_val
+    if isinstance(extra_body, Mapping):
+        eb_val = extra_body.get("preserve_thinking")
+        if isinstance(eb_val, bool):
+            return eb_val
+        eb_ctk = extra_body.get("chat_template_kwargs")
+        if isinstance(eb_ctk, Mapping):
+            eb_ctk_val = eb_ctk.get("preserve_thinking")
+            if isinstance(eb_ctk_val, bool):
+                return eb_ctk_val
+    return True
+
+
+def _validate_openai_messages(messages: Sequence[ChatMessage]) -> None:
+    if not messages:
+        raise HTTPException(status_code=400, detail="`messages` must contain at least one message")
+    for m in messages:
+        role = str(m.role or "").strip().lower()
+        if role not in _VALID_OPENAI_ROLES:
+            raise HTTPException(status_code=400, detail=f"Unsupported chat role: '{m.role}'")
 
 
 class ChatMessage(BaseModel):
@@ -276,8 +457,65 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: Optional[str] = None
     preserve_thinking: Optional[bool] = None
     chat_template_kwargs: Optional[Dict[str, Any]] = None
+    reasoning: Optional[Union[bool, str, Dict[str, Any]]] = None
+    thinking: Optional[Union[bool, Dict[str, Any]]] = None
+    extra_body: Optional[Dict[str, Any]] = None
     thinking_budget_tokens: Optional[int] = Field(default=None, ge=0)
     answer_room_tokens: Optional[int] = Field(default=None, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_nulls_and_sentinels(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        d = dict(data)
+        extra = d.get("extra_body") if isinstance(d.get("extra_body"), Mapping) else {}
+        if d.get("temperature") is None:
+            d["temperature"] = 0.0
+        if d.get("top_p") is None:
+            d["top_p"] = 0.95
+        if d.get("stream") is None:
+            d["stream"] = False
+        if d.get("presence_penalty") is None:
+            eb_pp = extra.get("presence_penalty")
+            d["presence_penalty"] = 0.0 if eb_pp is None else eb_pp
+        raw_top_k = d.get("top_k")
+        if raw_top_k is None:
+            eb_tk = extra.get("top_k")
+            raw_top_k = 20 if eb_tk is None else eb_tk
+        if isinstance(raw_top_k, int) and not isinstance(raw_top_k, bool) and raw_top_k < 0:
+            d["top_k"] = 0
+        else:
+            d["top_k"] = raw_top_k
+        raw_seed = d.get("seed")
+        if raw_seed is None and "seed" in extra:
+            raw_seed = extra.get("seed")
+        if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) and raw_seed < 0:
+            d["seed"] = None
+        else:
+            d["seed"] = raw_seed
+        if d.get("thinking_budget_tokens") is None and extra.get("thinking_budget_tokens") is not None:
+            d["thinking_budget_tokens"] = extra.get("thinking_budget_tokens")
+        if d.get("answer_room_tokens") is None and extra.get("answer_room_tokens") is not None:
+            d["answer_room_tokens"] = extra.get("answer_room_tokens")
+        return d
+
+    def resolve_reasoning_controls(self) -> Tuple[Optional[bool], Optional[str], Optional[int]]:
+        return _resolve_chat_reasoning_controls(
+            enable_thinking=self.enable_thinking,
+            reasoning_effort=self.reasoning_effort,
+            chat_template_kwargs=self.chat_template_kwargs,
+            reasoning=self.reasoning,
+            thinking=self.thinking,
+            extra_body=self.extra_body,
+        )
+
+    def resolve_preserve_thinking(self) -> bool:
+        return _resolve_preserve_thinking(
+            preserve_thinking=self.preserve_thinking,
+            chat_template_kwargs=self.chat_template_kwargs,
+            extra_body=self.extra_body,
+        )
 
 
 class CompletionRequest(BaseModel):
@@ -295,6 +533,32 @@ class CompletionRequest(BaseModel):
     enable_thinking: Optional[bool] = None
     reasoning_effort: Optional[str] = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_nulls_and_sentinels(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        d = dict(data)
+        if d.get("temperature") is None:
+            d["temperature"] = 0.0
+        if d.get("top_p") is None:
+            d["top_p"] = 0.95
+        if d.get("stream") is None:
+            d["stream"] = False
+        if d.get("presence_penalty") is None:
+            d["presence_penalty"] = 0.0
+        if d.get("max_tokens") is None:
+            d["max_tokens"] = 512
+        raw_top_k = d.get("top_k")
+        if raw_top_k is None:
+            d["top_k"] = 20
+        elif isinstance(raw_top_k, int) and not isinstance(raw_top_k, bool) and raw_top_k < 0:
+            d["top_k"] = 0
+        raw_seed = d.get("seed")
+        if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) and raw_seed < 0:
+            d["seed"] = None
+        return d
+
 
 class PrefillRequest(BaseModel):
     """Zero-Wait prefill-only request that warms HotSessionPool & SSD Warm Start without decoding."""
@@ -308,6 +572,9 @@ class PrefillRequest(BaseModel):
     reasoning_effort: Optional[str] = None
     preserve_thinking: Optional[bool] = None
     chat_template_kwargs: Optional[Dict[str, Any]] = None
+    reasoning: Optional[Union[bool, str, Dict[str, Any]]] = None
+    thinking: Optional[Union[bool, Dict[str, Any]]] = None
+    extra_body: Optional[Dict[str, Any]] = None
     complete: bool = True
 
 
@@ -326,7 +593,25 @@ class AnthropicMessagesRequest(BaseModel):
     stop_sequences: Optional[List[str]] = None
     stream: bool = False
     thinking: Optional[Dict[str, Any]] = None
+    output_config: Optional[Dict[str, Any]] = None
+    preserve_thinking: Optional[bool] = None
+    extra_body: Optional[Dict[str, Any]] = None
     metadata: Optional[Dict[str, Any]] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_nulls_and_sentinels(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        d = dict(data)
+        if d.get("max_tokens") is None:
+            d["max_tokens"] = 1024
+        if d.get("stream") is None:
+            d["stream"] = False
+        raw_top_k = d.get("top_k")
+        if isinstance(raw_top_k, int) and not isinstance(raw_top_k, bool) and raw_top_k < 0:
+            d["top_k"] = 0
+        return d
 
 
 class AnthropicCountTokensRequest(BaseModel):
@@ -338,6 +623,9 @@ class AnthropicCountTokensRequest(BaseModel):
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Dict[str, Any]] = None
     thinking: Optional[Dict[str, Any]] = None
+    output_config: Optional[Dict[str, Any]] = None
+    preserve_thinking: Optional[bool] = None
+    extra_body: Optional[Dict[str, Any]] = None
 
 
 # ==============================================================================
@@ -494,6 +782,8 @@ class CoastlineEngine:
     _session_index: Optional[CrossRequestSessionIndex] = None
     _disk_cache: Optional[WarmDiskCache] = None
     _session_pool: Optional[HotSessionPool] = None
+    _memory_manager: Optional[MemoryPressureManager] = None
+    _token_cache: Optional[TurnTokenCache] = None
     prefix_cache_hits: int = 0
     prefix_cache_misses: int = 0
     prefix_tokens_saved: int = 0
@@ -518,12 +808,13 @@ class CoastlineEngine:
         default_max_tokens: int = 512,
         default_thinking_budget: Optional[int] = None,
         session_cache: bool = True,
-        session_max_slots: int = 2,
+        session_max_slots: Optional[int] = None,
         session_max_checkpoints: Optional[int] = None,
         disk_cache_dir: Optional[str] = None,
         max_disk_gb: float = 4.0,
         max_cache_gb: Optional[float] = None,
         enable_rad1: bool = True,
+        memory_manager: Optional[MemoryPressureManager] = None,
         _executor: Optional[ThreadPoolExecutor] = None,
     ) -> None:
         self.model = model
@@ -572,9 +863,13 @@ class CoastlineEngine:
         else:
             self._executor = _executor
 
-        eff_max_cache_gb = _resolve_max_cache_gb(max_cache_gb, is_inkling2=self.is_inkling2)
-        self.max_cache_gb = eff_max_cache_gb
-        _apply_mlx_cache_limit(eff_max_cache_gb)
+        model_family = (
+            "inkling2"
+            if self.is_inkling2
+            else ("qwen4" if self.is_qwen4 else ("loyal" if self.is_loyal else ("qwen38" if self.is_qwen38 else None)))
+        )
+        limit_bytes = configure_mlx_memory_limits(max_cache_gb, model_family=model_family)
+        self.max_cache_gb = (float(limit_bytes) / float(1024**3)) if limit_bytes is not None else None
 
         self._session_index: Optional[CrossRequestSessionIndex] = (
             CrossRequestSessionIndex() if self.enable_rad1 else None
@@ -589,27 +884,111 @@ class CoastlineEngine:
                 max_disk_bytes=int(max(0.1, float(max_disk_gb)) * (1024**3)),
             )
         # Inkling-2-Mini local-ring checkpoints hold ~168 MB via COW; default to 2 in RAM
-        # (earliest system+tools root + latest post-prefill) while SSD holds older checkpoints.
-        eff_max_checkpoints = (
-            (2 if self.is_inkling2 else 6)
+        # while Qwen4/Loyal/Qwen3.8 scale slots, checkpoints, and RAM byte budget by host RAM tier.
+        eff_max_checkpoints: Optional[int] = (
+            (2 if self.is_inkling2 else None)
             if session_max_checkpoints is None
             else max(0, int(session_max_checkpoints))
         )
         self._session_pool: Optional[HotSessionPool] = (
-            HotSessionPool(
-                max_slots=max(1, int(session_max_slots)),
+            HotSessionPool.for_host_memory(
+                max_slots=session_max_slots,
                 max_checkpoints=eff_max_checkpoints,
                 disk_cache=self._disk_cache,
+                kv_quant=str(getattr(self.model, "kv_quant", "tq4") or "tq4"),
             )
             if (session_cache and supports_session)
             else None
         )
+        self._memory_manager: MemoryPressureManager = (
+            memory_manager if memory_manager is not None else MemoryPressureManager()
+        )
+        self._token_cache: TurnTokenCache = TurnTokenCache()
         self._telemetry_lock = threading.Lock()
         self.prefix_cache_hits = 0
         self.prefix_cache_misses = 0
         self.prefix_tokens_saved = 0
         self.prefix_ram_hits = 0
         self.prefix_ssd_hits = 0
+
+    def _get_memory_manager(self) -> MemoryPressureManager:
+        mgr = self.__dict__.get("_memory_manager")
+        if mgr is None:
+            mgr = MemoryPressureManager()
+            self._memory_manager = mgr
+        return mgr
+
+    @property
+    def memory_manager(self) -> MemoryPressureManager:
+        return self._get_memory_manager()
+
+    @memory_manager.setter
+    def memory_manager(self, value: MemoryPressureManager) -> None:
+        self._memory_manager = value
+
+    def _get_token_cache(self) -> TurnTokenCache:
+        tc = self.__dict__.get("_token_cache")
+        if tc is None:
+            tc = TurnTokenCache()
+            self._token_cache = tc
+        return tc
+
+    async def check_memory_admission(self) -> MemoryPressureLevel:
+        """Enforce Soft (85% -> admit + flag reclaim) and Hard (95% -> idle reclaim or HTTP 503) admission."""
+        mgr = self._get_memory_manager()
+        level = mgr.evaluate()
+        if level == MemoryPressureLevel.OK:
+            return level
+        if level == MemoryPressureLevel.SOFT:
+            mgr.reclaim_pending = True
+            with mgr._lock:
+                mgr.soft_admissions += 1
+            return level
+
+        # Hard pressure (>= 95%): reject immediately if busy; if idle, run sync hard reclaim first.
+        if self._gpu_lock.locked():
+            mgr.reclaim_pending = True
+            with mgr._lock:
+                mgr.hard_rejections += 1
+            _, _, obs = mgr.measure()
+            raise MemoryPressureError(
+                f"Server under hard memory pressure ({obs / (1024**3):.2f} GiB / "
+                f"{mgr.budget.ceiling_gb:.2f} GiB ceiling); retry shortly.",
+                observed_bytes=obs,
+                ceiling_bytes=mgr.budget.ceiling_bytes,
+                retry_after_secs=mgr.retry_after_secs,
+            )
+
+        loop = asyncio.get_running_loop()
+        async with self._gpu_lock:
+            await loop.run_in_executor(
+                self._executor,
+                lambda: mgr.reclaim(
+                    hot_pool=self._session_pool,
+                    disk_cache=self._disk_cache,
+                    token_cache=self.__dict__.get("_token_cache"),
+                    hard=True,
+                ),
+            )
+        after_level = mgr.evaluate()
+        if after_level == MemoryPressureLevel.OK:
+            return after_level
+        if after_level == MemoryPressureLevel.SOFT:
+            mgr.reclaim_pending = True
+            with mgr._lock:
+                mgr.soft_admissions += 1
+            return after_level
+
+        with mgr._lock:
+            mgr.hard_rejections += 1
+        _, _, obs_after = mgr.measure()
+        raise MemoryPressureError(
+            f"Server memory pressure remains above hard ceiling after reclaim "
+            f"({obs_after / (1024**3):.2f} GiB / {mgr.budget.ceiling_gb:.2f} GiB); retry shortly.",
+            observed_bytes=obs_after,
+            ceiling_bytes=mgr.budget.ceiling_bytes,
+            retry_after_secs=mgr.retry_after_secs,
+        )
 
     def _get_telemetry_lock(self) -> threading.Lock:
         lock = self.__dict__.get("_telemetry_lock")
@@ -836,19 +1215,31 @@ class CoastlineEngine:
         reasoning_effort: Optional[str] = None,
         preserve_thinking: Optional[bool] = None,
         chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+        reasoning: Any = None,
+        thinking: Any = None,
+        extra_body: Optional[Mapping[str, Any]] = None,
     ) -> str:
-        ctk = chat_template_kwargs or {}
-        if enable_thinking is None and "enable_thinking" in ctk:
-            enable_thinking = ctk.get("enable_thinking")
-        if reasoning_effort is None and "reasoning_effort" in ctk:
-            reasoning_effort = ctk.get("reasoning_effort")
-        if preserve_thinking is None and "preserve_thinking" in ctk:
-            preserve_thinking = ctk.get("preserve_thinking")
+        eff_enable_thinking, eff_reasoning_effort, _ = _resolve_chat_reasoning_controls(
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            chat_template_kwargs=chat_template_kwargs,
+            reasoning=reasoning,
+            thinking=thinking,
+            extra_body=extra_body,
+        )
+        eff_preserve_thinking = _resolve_preserve_thinking(
+            preserve_thinking=preserve_thinking,
+            chat_template_kwargs=chat_template_kwargs,
+            extra_body=extra_body,
+        )
 
         norm = normalize_template_messages(
             messages,
             map_developer_to_system=self.is_inkling2,
         )
+        norm = reorder_consecutive_tool_results(norm)
+        norm = apply_preserve_thinking(norm, eff_preserve_thinking)
+
         eff_tools: Optional[List[Dict[str, Any]]] = None
         if not (isinstance(tool_choice, str) and tool_choice.strip().lower() == "none"):
             eff_tools = normalize_tool_schemas(tools)
@@ -860,39 +1251,58 @@ class CoastlineEngine:
             if eff_tools:
                 kwargs["tools"] = eff_tools
             if self.is_inkling2:
-                eff = _normalize_reasoning_effort(reasoning_effort, enable_thinking)
+                eff = _normalize_reasoning_effort(eff_reasoning_effort, eff_enable_thinking)
                 if eff is not None:
                     kwargs["reasoning_effort"] = eff
             elif self.is_qwen4:
                 eff_think, eff_effort = normalize_qwen4_reasoning_controls(
-                    reasoning_effort, enable_thinking
+                    eff_reasoning_effort, eff_enable_thinking
                 )
                 if eff_think is not None:
                     kwargs["enable_thinking"] = eff_think
                 if eff_effort is not None:
                     kwargs["reasoning_effort"] = eff_effort
-                if preserve_thinking is not None:
-                    kwargs["preserve_thinking"] = bool(preserve_thinking)
-            elif enable_thinking is not None:
-                kwargs["enable_thinking"] = bool(enable_thinking)
+            elif eff_enable_thinking is not None:
+                kwargs["enable_thinking"] = bool(eff_enable_thinking)
+
+            # Never pass `preserve_thinking` as a Jinja kwarg (already applied directly on `norm`);
+            # on TypeError, fall back incrementally without blindly stripping valid reasoning kwargs.
             try:
                 return self.tokenizer.apply_chat_template(norm, **kwargs)
             except TypeError:
-                kwargs.pop("enable_thinking", None)
-                kwargs.pop("reasoning_effort", None)
-                kwargs.pop("preserve_thinking", None)
+                pass
+            if "tools" in kwargs:
+                no_tools = dict(kwargs)
+                no_tools.pop("tools", None)
                 try:
-                    return self.tokenizer.apply_chat_template(norm, **kwargs)
+                    return self.tokenizer.apply_chat_template(norm, **no_tools)
                 except TypeError:
-                    kwargs.pop("tools", None)
-                    return self.tokenizer.apply_chat_template(norm, **kwargs)
+                    pass
+            if "reasoning_effort" in kwargs:
+                no_eff = dict(kwargs)
+                no_eff.pop("reasoning_effort", None)
+                try:
+                    return self.tokenizer.apply_chat_template(norm, **no_eff)
+                except TypeError:
+                    pass
+            if "enable_thinking" in kwargs:
+                no_th = dict(kwargs)
+                no_th.pop("enable_thinking", None)
+                try:
+                    return self.tokenizer.apply_chat_template(norm, **no_th)
+                except TypeError:
+                    pass
+            base_kwargs = {"tokenize": False, "add_generation_prompt": True}
+            return self.tokenizer.apply_chat_template(norm, **base_kwargs)
         # Clean fallback for custom/minimal tokenizers without a chat template
         lines = [f"{m['role']}: {m['content']}" for m in norm]
         lines.append("assistant:")
         return "\n".join(lines)
 
     def encode_prompt(self, prompt_text: str) -> List[int]:
-        ids = self.tokenizer.encode(prompt_text, add_special_tokens=False)
+        ids = self._get_token_cache().encode_prompt(
+            prompt_text, self.tokenizer, namespace=self.model_id
+        )
         if not ids:
             bos = getattr(self.tokenizer, "bos_token_id", None)
             if isinstance(bos, int):
@@ -957,6 +1367,9 @@ class CoastlineEngine:
                         slot.checkpoints.clear()
                         slot.in_use = False
                 remaining_slots = len(pool._slots)
+        tc = self.__dict__.get("_token_cache")
+        if tc is not None:
+            tc.clear()
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
         return {
@@ -993,6 +1406,9 @@ class CoastlineEngine:
         if self._session_pool is not None and hasattr(self._session_pool, "_disk_cache"):
             self._session_pool._disk_cache = None
         self._disk_cache = None
+        tc = self.__dict__.get("_token_cache")
+        if tc is not None:
+            tc.clear()
         self.model = None
         self.drafter = None
         self._session_index = None
@@ -1083,6 +1499,9 @@ class CoastlineEngine:
         reasoning_effort: Optional[str] = None,
         preserve_thinking: Optional[bool] = None,
         chat_template_kwargs: Optional[Mapping[str, Any]] = None,
+        reasoning: Any = None,
+        thinking: Any = None,
+        extra_body: Optional[Mapping[str, Any]] = None,
         periodic_interval: Optional[int] = None,
     ) -> List[int]:
         """Compute high-value Warm Start prefix checkpoint offsets for `prompt_ids`.
@@ -1143,6 +1562,9 @@ class CoastlineEngine:
                         reasoning_effort=reasoning_effort,
                         preserve_thinking=preserve_thinking,
                         chat_template_kwargs=chat_template_kwargs,
+                        reasoning=reasoning,
+                        thinking=thinking,
+                        extra_body=extra_body,
                     )
                     probe_ids = self.encode_prompt(probe_text)
                     lcp = 0
@@ -1177,6 +1599,9 @@ class CoastlineEngine:
                             reasoning_effort=reasoning_effort,
                             preserve_thinking=preserve_thinking,
                             chat_template_kwargs=chat_template_kwargs,
+                            reasoning=reasoning,
+                            thinking=thinking,
+                            extra_body=extra_body,
                         )
                         dyn_ids = self.encode_prompt(dyn_text)
                         dyn_lcp = 0
@@ -1418,7 +1843,11 @@ class CoastlineEngine:
             )
             if not aborted and self._session_index is not None:
                 self._session_index.ingest(target_ids)
-            mx.clear_cache()
+            self._get_memory_manager().post_turn_housekeeping(
+                hot_pool=self._session_pool,
+                disk_cache=self._disk_cache,
+                token_cache=self.__dict__.get("_token_cache"),
+            )
             get_shared_cpu_preramp().notify_work_done()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -1551,31 +1980,10 @@ class CoastlineEngine:
             )
         eff_presence = float(presence_penalty or 0.0)
         if isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
-            if eff_presence == 0.0:
-                dstats = DFlashSpecStats()
-                return speculative_stream_generate_qwen4_dflash(
-                    self.model,
-                    self.drafter,
-                    prompt_ids,
-                    max_tokens=max_tokens,
-                    temp=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    eos_token_ids=self.eos_token_ids,
-                    adaptive_l1=(self.speculative_mode == "auto"),
-                    enable_rad1=self.enable_rad1,
-                    session_index=self._session_index,
-                    cache=acquired.cache if acquired is not None else None,
-                    ring=acquired.ring if acquired is not None else None,
-                    prefix_len=acquired.prefix_len if acquired is not None else 0,
-                    checkpoint_offsets=checkpoint_offsets,
-                    cache_state_out=state_out,
-                    prefill_progress_cb=progress_cb,
-                    stats_out=dstats,
-                )
-            # DFlash2 does not support presence_penalty; route cleanly to standalone generation.
-            return stream_generate_tokens(
+            dstats = DFlashSpecStats()
+            return speculative_stream_generate_qwen4_dflash(
                 self.model,
+                self.drafter,
                 prompt_ids,
                 max_tokens=max_tokens,
                 temp=temperature,
@@ -1583,11 +1991,16 @@ class CoastlineEngine:
                 top_k=top_k,
                 presence_penalty=eff_presence,
                 eos_token_ids=self.eos_token_ids,
+                adaptive_l1=(self.speculative_mode == "auto"),
+                enable_rad1=self.enable_rad1,
+                session_index=self._session_index,
                 cache=acquired.cache if acquired is not None else None,
+                ring=acquired.ring if acquired is not None else None,
                 prefix_len=acquired.prefix_len if acquired is not None else 0,
                 checkpoint_offsets=checkpoint_offsets,
                 cache_state_out=state_out,
                 prefill_progress_cb=progress_cb,
+                stats_out=dstats,
             )
         if self.drafter is not None:
             stats = SpeculativeStats()
@@ -2052,7 +2465,11 @@ class CoastlineEngine:
                 )
             if self._session_index is not None and not was_cancelled:
                 self._session_index.ingest(list(prompt_ids) + generated_ids)
-            mx.clear_cache()
+            self._get_memory_manager().post_turn_housekeeping(
+                hot_pool=self._session_pool,
+                disk_cache=self._disk_cache,
+                token_cache=self.__dict__.get("_token_cache"),
+            )
             get_shared_cpu_preramp().notify_work_done()
 
     async def _generate_complete_details(
@@ -2393,18 +2810,73 @@ class ModelRegistry:
                 return None
             return next(reversed(self._loaded.values()))
 
+    @staticmethod
+    def _extract_context_length(
+        eng: Optional[CoastlineEngine],
+        spec: _RegisteredModelSpec,
+    ) -> int:
+        if eng is not None:
+            cfg = getattr(eng.model, "config", None)
+            if cfg is not None:
+                for attr in ("max_position_embeddings", "max_seq_len", "context_length", "seq_length"):
+                    val = getattr(cfg, attr, None)
+                    if isinstance(val, int) and val > 0:
+                        return int(val)
+            tok_max = getattr(eng.tokenizer, "model_max_length", None)
+            if isinstance(tok_max, int) and 0 < tok_max < 10_000_000:
+                return int(tok_max)
+        for key in ("context_length", "max_model_len", "context_window"):
+            val = spec.engine_kwargs.get(key)
+            if isinstance(val, int) and val > 0:
+                return int(val)
+        low = spec.model_id.lower()
+        if "qwen4" in low or (eng is not None and eng.is_qwen4):
+            return 262_144
+        return 131_072
+
+    def _build_model_record_locked(self, spec: _RegisteredModelSpec) -> Dict[str, Any]:
+        eng = self._loaded.get(spec.model_id)
+        ctx_len = self._extract_context_length(eng, spec)
+        return {
+            "id": spec.model_id,
+            "object": "model",
+            "created": spec.created_ts,
+            "owned_by": "inductive.ml",
+            "loaded": eng is not None,
+            "context_length": ctx_len,
+            "max_model_len": ctx_len,
+            "context_window": ctx_len,
+        }
+
     def list_model_records(self) -> List[Dict[str, Any]]:
         with self._lock:
-            return [
-                {
-                    "id": spec.model_id,
-                    "object": "model",
-                    "created": spec.created_ts,
-                    "owned_by": "inductive.ml",
-                    "loaded": spec.model_id in self._loaded,
-                }
-                for spec in self._specs.values()
-            ]
+            return [self._build_model_record_locked(spec) for spec in self._specs.values()]
+
+    def get_model_record(self, requested_id: str) -> Optional[Dict[str, Any]]:
+        """Look up a registered model by exact ID, stripped trailing `/`, or single `org/model` basename."""
+        req = str(requested_id or "").strip().strip("/")
+        if not req:
+            return None
+        with self._lock:
+            if req in self._specs:
+                return self._build_model_record_locked(self._specs[req])
+            # Single-segment alias or exact basename match
+            if "/" not in req:
+                canon = self._aliases.get(req.lower())
+                if canon is not None and canon in self._specs:
+                    return self._build_model_record_locked(self._specs[canon])
+                for spec in self._specs.values():
+                    if spec.model_id.split("/")[-1] == req:
+                        return self._build_model_record_locked(spec)
+                return None
+            # Single `org/model` basename match (reject deep multi-slash paths like `a/b/c/model`)
+            parts = req.split("/")
+            if len(parts) == 2 and parts[0] and parts[1]:
+                basename = parts[1]
+                for spec in self._specs.values():
+                    if spec.model_id == basename or spec.model_id.split("/")[-1] == basename:
+                        return self._build_model_record_locked(spec)
+            return None
 
     def resolve_model_id(self, requested_model: Optional[str]) -> str:
         with self._lock:
@@ -2552,7 +3024,7 @@ class ModelRegistry:
 # ==============================================================================
 
 
-def _anthropic_blocks_to_text(content: Any) -> str:
+def _anthropic_blocks_to_text(content: Any, *, joiner: str = "") -> str:
     if content is None:
         return ""
     if isinstance(content, str):
@@ -2562,11 +3034,17 @@ def _anthropic_blocks_to_text(content: Any) -> str:
         for blk in content:
             if isinstance(blk, str):
                 parts.append(blk)
-            elif isinstance(blk, Mapping) and blk.get("type") in (None, "text"):
-                txt = blk.get("text")
-                if txt is not None:
-                    parts.append(str(txt))
-        return "".join(parts)
+            elif isinstance(blk, Mapping):
+                btype = str(blk.get("type") or "").strip().lower()
+                if btype in ("", "text"):
+                    txt = blk.get("text")
+                    if txt is not None:
+                        parts.append(str(txt))
+                elif btype == "tool_reference" or blk.get("tool_name") is not None:
+                    tname = blk.get("tool_name") or blk.get("name")
+                    if tname:
+                        parts.append(f"Loaded tool: {tname}")
+        return joiner.join(parts)
     return str(content)
 
 
@@ -2574,7 +3052,7 @@ def _anthropic_to_chat_messages(
     system: Optional[Union[str, List[Dict[str, Any]]]],
     messages: Sequence[Mapping[str, Any]],
 ) -> List[ChatMessage]:
-    """Convert Anthropic `system` + `messages` (including `thinking`, `tool_use`, `tool_result`) to `ChatMessage`s."""
+    """Convert Anthropic `system` + `messages` (including `thinking`, `tool_use`, `tool_result`, `tool_reference`) to `ChatMessage`s."""
     out: List[ChatMessage] = []
     if system is not None:
         sys_txt = _anthropic_blocks_to_text(system)
@@ -2582,7 +3060,11 @@ def _anthropic_to_chat_messages(
             out.append(ChatMessage(role="system", content=sys_txt))
 
     for m in messages:
-        role = str(m.get("role", "user")).strip().lower()
+        if not isinstance(m, Mapping):
+            raise HTTPException(status_code=400, detail="Each message must be a JSON object")
+        role = str(m.get("role") or "").strip().lower()
+        if role not in _VALID_ANTHROPIC_ROLES:
+            raise HTTPException(status_code=400, detail=f"Unsupported Anthropic role: '{m.get('role')}'")
         content = m.get("content")
         if isinstance(content, str) or content is None:
             out.append(ChatMessage(role=role, content=content or ""))
@@ -2643,7 +3125,7 @@ def _anthropic_to_chat_messages(
                 btype = str(blk.get("type", "")).strip().lower()
                 if btype == "tool_result":
                     tool_use_id = str(blk.get("tool_use_id") or "")
-                    res_txt = _anthropic_blocks_to_text(blk.get("content"))
+                    res_txt = _anthropic_blocks_to_text(blk.get("content"), joiner="\n")
                     out.append(
                         ChatMessage(
                             role="tool",
@@ -2661,17 +3143,39 @@ def _anthropic_to_chat_messages(
 
 def _parse_anthropic_thinking(
     thinking: Optional[Mapping[str, Any]],
-) -> Tuple[Optional[bool], Optional[int]]:
+    output_config: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Optional[bool], Optional[str], Optional[int]]:
+    """Resolve Anthropic `(enable_thinking, reasoning_effort, budget_tokens)` from `thinking` and `output_config`.
+
+    Matches `oxil` `anthropic.rs`:
+      - `thinking: {"type": "enabled", "budget_tokens": 0}` -> DISABLES thinking (`(False, "off", None)`).
+      - `output_config: {"effort": "low"|"medium"|"high"|"max"|"off"}` controls adaptive reasoning effort.
+    """
+    explicit_effort: Optional[str] = None
+    if isinstance(output_config, Mapping):
+        explicit_effort = _normalize_effort_label(output_config.get("effort"))
+
     if not thinking:
-        return None, None
-    t_type = str(thinking.get("type", "")).strip().lower()
-    if t_type == "disabled":
-        return False, None
-    if t_type in ("enabled", "adaptive"):
-        bt = thinking.get("budget_tokens")
-        budget = int(bt) if isinstance(bt, int) and bt >= 0 else None
-        return True, budget
-    return None, None
+        if explicit_effort is not None:
+            if explicit_effort in ("off", "none", "disabled", "0", "false"):
+                return False, "off", None
+            return True, explicit_effort, None
+        return None, None, None
+
+    t_type = str(thinking.get("type") or "").strip().lower()
+    raw_bt = thinking.get("budget_tokens")
+    if (isinstance(raw_bt, int) and not isinstance(raw_bt, bool) and raw_bt == 0) or (
+        t_type not in ("enabled", "adaptive")
+    ):
+        return False, "off", None
+
+    budget = (
+        int(raw_bt)
+        if isinstance(raw_bt, int) and not isinstance(raw_bt, bool) and raw_bt > 0
+        else None
+    )
+    eff = explicit_effort if (explicit_effort is not None and explicit_effort not in ("off", "none", "disabled", "0", "false")) else "high"
+    return True, eff, budget
 
 
 def _map_anthropic_stop_reason(
@@ -2849,6 +3353,12 @@ def create_app(
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[
+            "Retry-After",
+            "X-Coastline-TPS",
+            "X-Coastline-Mode",
+            "X-Coastline-Thinking-Forced-Close",
+        ],
     )
 
     if not allow_all_hosts:
@@ -2862,13 +3372,90 @@ def create_app(
                     return JSONResponse(
                         status_code=403,
                         content={
+                            "type": "error",
                             "error": {
-                                "message": f"Forbidden: disallowed Host header '{host_hdr}'",
                                 "type": "invalid_request_error",
-                            }
+                                "message": f"Forbidden: disallowed Host header '{host_hdr}'",
+                                "param": None,
+                                "code": "forbidden_host",
+                            },
                         },
                     )
             return await call_next(request)
+
+    def _error_envelope(
+        status_code: int,
+        message: str,
+        *,
+        error_type: str,
+        code: str,
+        param: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status_code,
+            content={
+                "type": "error",
+                "error": {
+                    "type": error_type,
+                    "message": str(message),
+                    "param": param,
+                    "code": code,
+                },
+            },
+            headers=dict(headers) if headers else None,
+        )
+
+    @app.exception_handler(MemoryPressureError)
+    async def _memory_pressure_handler(_request: Request, exc: MemoryPressureError):
+        return _error_envelope(
+            503,
+            str(exc),
+            error_type="overloaded_error",
+            code="overloaded",
+            headers={"Retry-After": str(exc.retry_after_secs)},
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(_request: Request, exc: RequestValidationError):
+        errs = exc.errors()
+        if errs:
+            first = errs[0]
+            loc = ".".join(str(p) for p in first.get("loc", ()) if p != "body")
+            msg = str(first.get("msg", "Invalid request payload"))
+            param = loc or None
+            full_msg = f"{loc}: {msg}" if loc else msg
+        else:
+            param = None
+            full_msg = "Invalid request payload"
+        return _error_envelope(
+            400,
+            full_msg,
+            error_type="invalid_request_error",
+            code="invalid_request",
+            param=param,
+        )
+
+    @app.exception_handler(HTTPException)
+    async def _http_exception_handler(_request: Request, exc: HTTPException):
+        status = int(exc.status_code)
+        detail = exc.detail
+        if isinstance(detail, Mapping) and "error" in detail:
+            return JSONResponse(status_code=status, content=dict(detail), headers=exc.headers)
+        msg = str(detail) if detail is not None else f"HTTP {status}"
+        if status == 404:
+            etype, code = "not_found_error", "model_not_found"
+        elif status == 400:
+            etype, code = "invalid_request_error", "invalid_request"
+        elif status == 401:
+            etype, code = "authentication_error", "unauthorized"
+        elif status == 403:
+            etype, code = "permission_error", "forbidden"
+        elif status == 503:
+            etype, code = "overloaded_error", "overloaded"
+        else:
+            etype, code = "api_error", "api_error"
+        return _error_envelope(status, msg, error_type=etype, code=code, headers=exc.headers)
 
     async def _resolve_engine(requested_model: Optional[str]) -> CoastlineEngine:
         try:
@@ -2879,8 +3466,11 @@ def create_app(
     @app.get("/health")
     async def health() -> Dict[str, Any]:
         eng = registry.active_engine()
+        mem_mgr = eng._get_memory_manager() if eng is not None else MemoryPressureManager()
+        mem_tel = mem_mgr.telemetry()
+        pressure_label = str(mem_tel["pressure"])
         payload: Dict[str, Any] = {
-            "status": "ok",
+            "status": "degraded" if pressure_label == MemoryPressureLevel.HARD.value else "ok",
             "model": eng.model_id if eng is not None else (registry.list_models()[0] if registry.list_models() else None),
             "mtp_enabled": (eng.drafter is not None) if eng is not None else False,
             "dflash_enabled": eng.is_dflash if eng is not None else False,
@@ -2889,6 +3479,11 @@ def create_app(
             "kv_quant": getattr(eng.model, "kv_quant", "bf16") if eng is not None else "bf16",
             "active_memory_gb": round(_get_active_memory_gb(), 3),
             "peak_memory_gb": round(_get_peak_memory_gb(), 3),
+            "phys_footprint_bytes": mem_tel["phys_footprint_bytes"],
+            "gpu_active_bytes": mem_tel["gpu_active_bytes"],
+            "memory_ceiling_bytes": mem_tel["ceiling_bytes"],
+            "memory_pressure": pressure_label,
+            "memory": mem_tel,
             "loaded_models": registry.loaded_models(),
             "registered_models": registry.list_models(),
         }
@@ -2902,6 +3497,20 @@ def create_app(
             "object": "list",
             "data": registry.list_model_records(),
         }
+
+    @app.get("/v1/models/{model_id:path}")
+    async def get_model(model_id: str):
+        rec = registry.get_model_record(model_id)
+        if rec is None:
+            requested = str(model_id or "").strip().strip("/")
+            return _error_envelope(
+                404,
+                f"Model '{requested}' not found",
+                error_type="not_found_error",
+                code="model_not_found",
+                param="model",
+            )
+        return JSONResponse(content=rec)
 
     @app.post("/v1/cancel")
     async def cancel_generation() -> Dict[str, Any]:
@@ -2946,15 +3555,19 @@ def create_app(
                 "hit_rate": 0.0,
             }
         )
+        mem_tel = eng._get_memory_manager().telemetry() if eng is not None else MemoryPressureManager().telemetry()
+        tok_cache_stats = eng._get_token_cache().stats() if eng is not None else None
         macos_stats = get_macos_memory_stats()
         return {
-            "status": "ok",
+            "status": "degraded" if mem_tel["pressure"] == MemoryPressureLevel.HARD.value else "ok",
             "model": eng.model_id if eng is not None else None,
             "loaded_models": registry.loaded_models(),
             "registered_models": registry.list_models(),
             "active_memory_gb": active_gb,
             "peak_memory_gb": peak_gb,
             "cache_memory_gb": cache_gb,
+            "memory_pressure": mem_tel["pressure"],
+            "memory": mem_tel,
             "prefix_cache_hits": prefix_stats["prefix_cache_hits"],
             "prefix_cache_misses": prefix_stats["prefix_cache_misses"],
             "prefix_tokens_saved": prefix_stats["prefix_tokens_saved"],
@@ -2969,6 +3582,7 @@ def create_app(
             },
             "session_cache": session_stats,
             "disk_cache": disk_stats,
+            "turn_token_cache": tok_cache_stats,
             "macos": macos_stats,
         }
 
@@ -2977,7 +3591,9 @@ def create_app(
         """Zero-Wait prefill endpoint: warms HotSessionPool + SSD cache before client submits."""
         cpu_preramp.notify_work_start()
         eng = await _resolve_engine(req.model)
+        await eng.check_memory_admission()
         if req.messages:
+            _validate_openai_messages(req.messages)
             tools_disabled = isinstance(req.tool_choice, str) and req.tool_choice.strip().lower() == "none"
             eff_tools = None if tools_disabled else normalize_tool_schemas(req.tools)
             prompt_text = eng.format_chat_prompt(
@@ -2988,6 +3604,9 @@ def create_app(
                 reasoning_effort=req.reasoning_effort,
                 preserve_thinking=req.preserve_thinking,
                 chat_template_kwargs=req.chat_template_kwargs,
+                reasoning=req.reasoning,
+                thinking=req.thinking,
+                extra_body=req.extra_body,
             )
             prompt_ids = eng.encode_prompt(prompt_text)
             checkpoint_offsets = eng.compute_checkpoint_offsets(
@@ -2999,6 +3618,9 @@ def create_app(
                 reasoning_effort=req.reasoning_effort,
                 preserve_thinking=req.preserve_thinking,
                 chat_template_kwargs=req.chat_template_kwargs,
+                reasoning=req.reasoning,
+                thinking=req.thinking,
+                extra_body=req.extra_body,
             )
         elif req.prompt is not None:
             prompt_text = req.prompt[0] if isinstance(req.prompt, list) else req.prompt
@@ -3018,24 +3640,35 @@ def create_app(
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest, request: Request):
-        if not req.messages:
-            raise HTTPException(status_code=400, detail="messages must be non-empty")
+        _validate_openai_messages(req.messages)
         cpu_preramp.notify_work_start()
 
         eng = await _resolve_engine(req.model)
+        await eng.check_memory_admission()
         tools_disabled = isinstance(req.tool_choice, str) and req.tool_choice.strip().lower() == "none"
         eff_tools = None if tools_disabled else normalize_tool_schemas(req.tools)
         parse_tools = bool(eff_tools)
         param_types_by_tool = extract_tool_param_types(eff_tools) if parse_tools else None
 
+        eff_enable_thinking, eff_reasoning_effort, resolved_budget = req.resolve_reasoning_controls()
+        eff_preserve_thinking = req.resolve_preserve_thinking()
+        eff_thinking_budget = (
+            req.thinking_budget_tokens
+            if req.thinking_budget_tokens is not None
+            else resolved_budget
+        )
+
         prompt_text = eng.format_chat_prompt(
             req.messages,
             tools=eff_tools,
             tool_choice=req.tool_choice,
-            enable_thinking=req.enable_thinking,
-            reasoning_effort=req.reasoning_effort,
-            preserve_thinking=req.preserve_thinking,
+            enable_thinking=eff_enable_thinking,
+            reasoning_effort=eff_reasoning_effort,
+            preserve_thinking=eff_preserve_thinking,
             chat_template_kwargs=req.chat_template_kwargs,
+            reasoning=req.reasoning,
+            thinking=req.thinking,
+            extra_body=req.extra_body,
         )
         starts_in_thinking = prompt_text.rstrip(" \t\r\n").endswith("<think>")
         prompt_ids = eng.encode_prompt(prompt_text)
@@ -3044,10 +3677,13 @@ def create_app(
             messages=req.messages,
             tools=eff_tools,
             tool_choice=req.tool_choice,
-            enable_thinking=req.enable_thinking,
-            reasoning_effort=req.reasoning_effort,
-            preserve_thinking=req.preserve_thinking,
+            enable_thinking=eff_enable_thinking,
+            reasoning_effort=eff_reasoning_effort,
+            preserve_thinking=eff_preserve_thinking,
             chat_template_kwargs=req.chat_template_kwargs,
+            reasoning=req.reasoning,
+            thinking=req.thinking,
+            extra_body=req.extra_body,
         )
         max_tokens = (
             req.max_completion_tokens
@@ -3059,7 +3695,7 @@ def create_app(
         created = int(time.time())
         model_name = req.model or eng.model_id
         budget_active = (
-            req.thinking_budget_tokens is not None
+            eff_thinking_budget is not None
             or req.answer_room_tokens is not None
             or eng.default_thinking_budget is not None
         )
@@ -3078,7 +3714,7 @@ def create_app(
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
                 checkpoint_offsets=checkpoint_offsets,
-                thinking_budget_tokens=req.thinking_budget_tokens,
+                thinking_budget_tokens=eff_thinking_budget,
                 answer_room_tokens=req.answer_room_tokens,
             )
             msg_out: Dict[str, Any] = {
@@ -3140,7 +3776,7 @@ def create_app(
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
                 checkpoint_offsets=checkpoint_offsets,
-                thinking_budget_tokens=req.thinking_budget_tokens,
+                thinking_budget_tokens=eff_thinking_budget,
                 answer_room_tokens=req.answer_room_tokens,
                 cancel_event=cancel_event,
             )
@@ -3279,6 +3915,7 @@ def create_app(
         cpu_preramp.notify_work_start()
 
         eng = await _resolve_engine(req.model)
+        await eng.check_memory_admission()
         prompt_ids = eng.encode_prompt(prompt_text)
         checkpoint_offsets = eng.compute_checkpoint_offsets(prompt_ids)
         stop_strings = _normalize_stop_list(req.stop)
@@ -3410,12 +4047,20 @@ def create_app(
             else ""
         )
         eff_tools = None if tc_type == "none" else normalize_tool_schemas(req.tools)
-        enable_thinking, _ = _parse_anthropic_thinking(req.thinking)
+        enable_thinking, reasoning_effort, _ = _parse_anthropic_thinking(
+            req.thinking, req.output_config
+        )
+        eff_preserve = _resolve_preserve_thinking(
+            preserve_thinking=req.preserve_thinking,
+            extra_body=req.extra_body,
+        )
         prompt_text = eng.format_chat_prompt(
             chat_msgs,
             tools=eff_tools,
             tool_choice="none" if tc_type == "none" else None,
             enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=eff_preserve,
         )
         prompt_ids = eng.encode_prompt(prompt_text)
         return JSONResponse(content={"input_tokens": len(prompt_ids)})
@@ -3429,6 +4074,7 @@ def create_app(
 
         eng = await _resolve_engine(req.model)
         chat_msgs = _anthropic_to_chat_messages(req.system, req.messages)
+        await eng.check_memory_admission()
         tc_type = (
             str(req.tool_choice.get("type", "")).strip().lower()
             if isinstance(req.tool_choice, Mapping)
@@ -3437,13 +4083,21 @@ def create_app(
         eff_tools = None if tc_type == "none" else normalize_tool_schemas(req.tools)
         parse_tools = bool(eff_tools)
         param_types_by_tool = extract_tool_param_types(eff_tools) if parse_tools else None
-        enable_thinking, thinking_budget = _parse_anthropic_thinking(req.thinking)
+        enable_thinking, reasoning_effort, thinking_budget = _parse_anthropic_thinking(
+            req.thinking, req.output_config
+        )
+        eff_preserve = _resolve_preserve_thinking(
+            preserve_thinking=req.preserve_thinking,
+            extra_body=req.extra_body,
+        )
 
         prompt_text = eng.format_chat_prompt(
             chat_msgs,
             tools=eff_tools,
             tool_choice="none" if tc_type == "none" else None,
             enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=eff_preserve,
         )
         starts_in_thinking = prompt_text.rstrip(" \t\r\n").endswith("<think>")
         prompt_ids = eng.encode_prompt(prompt_text)
@@ -3453,6 +4107,8 @@ def create_app(
             tools=eff_tools,
             tool_choice="none" if tc_type == "none" else None,
             enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
+            preserve_thinking=eff_preserve,
         )
 
         temperature = 0.0 if req.temperature is None else float(req.temperature)
@@ -3479,7 +4135,7 @@ def create_app(
             )
             content_blocks: List[Dict[str, Any]] = []
             if res.reasoning:
-                content_blocks.append({"type": "thinking", "thinking": res.reasoning})
+                content_blocks.append({"type": "thinking", "thinking": res.reasoning, "signature": ""})
             if res.content or (not res.tool_calls and not res.reasoning):
                 content_blocks.append({"type": "text", "text": res.content})
             for tc in res.tool_calls:

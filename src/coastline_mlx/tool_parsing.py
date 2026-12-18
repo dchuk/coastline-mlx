@@ -243,6 +243,93 @@ def normalize_template_messages(
     return out
 
 
+def _msg_field(msg: Any, key: str, default: Any = None) -> Any:
+    if isinstance(msg, Mapping):
+        return msg.get(key, default)
+    return getattr(msg, key, default)
+
+
+def reorder_consecutive_tool_results(messages: Sequence[Any]) -> List[Any]:
+    """Reorder consecutive `role == 'tool'` messages by `tool_call_id` to match the preceding assistant's `tool_calls`.
+
+    Unmatched tool results (missing or unknown `tool_call_id`) retain their original relative order
+    after matched tool results. Non-tool messages pass through untouched.
+    """
+    msgs = list(messages)
+    n = len(msgs)
+    out: List[Any] = []
+    id_pos: Dict[str, int] = {}
+    i = 0
+
+    while i < n:
+        msg = msgs[i]
+        role = str(_msg_field(msg, "role", "")).strip().lower()
+        if role == "assistant":
+            id_pos = {}
+            raw_tcs = _msg_field(msg, "tool_calls") or ()
+            for pos, tc in enumerate(raw_tcs):
+                tc_id = (
+                    tc.get("id")
+                    if isinstance(tc, Mapping)
+                    else getattr(tc, "id", None)
+                )
+                if tc_id:
+                    id_pos.setdefault(str(tc_id), pos)
+            out.append(msg)
+            i += 1
+            continue
+
+        if role != "tool":
+            id_pos = {}
+            out.append(msg)
+            i += 1
+            continue
+
+        start = i
+        while i < n and str(_msg_field(msgs[i], "role", "")).strip().lower() == "tool":
+            i += 1
+        run = msgs[start:i]
+        if len(run) <= 1 or not id_pos:
+            out.extend(run)
+            continue
+
+        indexed = []
+        for off, tm in enumerate(run):
+            cid = _msg_field(tm, "tool_call_id")
+            cid_s = str(cid) if cid is not None and str(cid) != "" else ""
+            if cid_s in id_pos:
+                indexed.append((0, id_pos[cid_s], off, tm))
+            else:
+                indexed.append((1, 0, off, tm))
+        indexed.sort(key=lambda item: (item[0], item[1], item[2]))
+        out.extend(item[3] for item in indexed)
+
+    return out
+
+
+def apply_preserve_thinking(
+    messages: Sequence[Dict[str, Any]],
+    preserve_thinking: bool = True,
+) -> List[Dict[str, Any]]:
+    """Strip `reasoning_content` on normalized assistant turns strictly before the last `user` turn when `preserve_thinking=False`."""
+    if preserve_thinking:
+        return [dict(m) for m in messages]
+    last_user: Optional[int] = None
+    for idx, m in enumerate(messages):
+        if str(m.get("role", "")).strip().lower() == "user":
+            last_user = idx
+    if last_user is None:
+        return [dict(m) for m in messages]
+    out: List[Dict[str, Any]] = []
+    for idx, m in enumerate(messages):
+        copy = dict(m)
+        if idx < last_user and str(copy.get("role", "")).strip().lower() == "assistant":
+            copy.pop("reasoning_content", None)
+            copy.pop("reasoning", None)
+        out.append(copy)
+    return out
+
+
 def normalize_qwen4_reasoning_controls(
     effort: Optional[str],
     enable_thinking: Optional[bool],
@@ -258,6 +345,7 @@ def normalize_qwen4_reasoning_controls(
         effort_aliases = {
             "off": "off",
             "none": "off",
+            "disabled": "off",
             "0": "off",
             "false": "off",
             "minimal": "low",
@@ -288,13 +376,21 @@ def _coerce_xml_param_value(raw_val: str, schema_type: Optional[str]) -> Any:
     """Parse one `<parameter=k>raw_val</parameter>` body with schema-aware type safety.
 
     If the tool schema declares `type: "string"`, preserve `raw_val` verbatim so file contents
-    like `"42"`, `"true"`, or `"{}"` are never coerced into non-strings.
+    like `"42"`, `"true"`, `"True"`, or `"{}"` are never coerced into non-strings.
+    Otherwise try JSON first (preserving quoted `"\"True\""` as the string `"True"`), and if
+    JSON decoding fails, coerce Python capitalized `"True"` / `"False"` literals to booleans.
     """
     if schema_type == "string":
         return raw_val
     try:
         parsed = json.loads(raw_val)
     except Exception:
+        if schema_type != "integer":
+            stripped = raw_val.strip()
+            if stripped == "True":
+                return True
+            if stripped == "False":
+                return False
         return raw_val
     if schema_type == "integer" and isinstance(parsed, bool):
         return raw_val
@@ -869,6 +965,8 @@ __all__ = [
     "parse_arguments_to_dict",
     "extract_message_text",
     "normalize_template_messages",
+    "reorder_consecutive_tool_results",
+    "apply_preserve_thinking",
     "normalize_qwen4_reasoning_controls",
     "parse_qwen4_tool_call",
     "parse_inkling2_tool_call",

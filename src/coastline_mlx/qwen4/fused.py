@@ -28,6 +28,11 @@ from coastline_mlx.kernels.gdn_deferred import (
     fused_gated_delta_deferred_step,
     replay_gated_delta_state,
 )
+from coastline_mlx.kernels.gdn_prefill_opt import (
+    fused_gdn_commit_4row,
+    fused_gdn_verify_4row,
+    gdn_verify_4row_enabled,
+)
 from coastline_mlx.qwen4.basis import _FWHT_POW2_HEADER
 
 
@@ -555,9 +560,23 @@ def flush_qwen4_gdn_layer(layer_cache: Any) -> bool:
     if pending is None:
         return False
     k_rep, v_rep, g_rep, beta_rep = pending
-    layer_cache[1] = replay_gated_delta_state(
-        k_rep, v_rep, g_rep, beta_rep, state_in=layer_cache[1]
-    )
+    b_p, t_p, hk_p, dk_p = (int(x) for x in k_rep.shape)
+    hv_p, dv_p = int(v_rep.shape[2]), int(v_rep.shape[3])
+    if (
+        b_p == 1
+        and 1 <= t_p <= 16
+        and dk_p == 128
+        and dv_p == 128
+        and hv_p % hk_p == 0
+        and gdn_verify_4row_enabled()
+    ):
+        layer_cache[1] = fused_gdn_commit_4row(
+            k_rep, v_rep, g_rep, beta_rep, state_in=layer_cache[1]
+        )
+    else:
+        layer_cache[1] = replay_gated_delta_state(
+            k_rep, v_rep, g_rep, beta_rep, state_in=layer_cache[1]
+        )
     layer_cache._pending_replay = None
     return True
 
@@ -583,7 +602,8 @@ def qwen4_gdn_step_or_deferred(
     layer_cache: Any,
     *,
     t1_f4_fn: Optional[Callable[..., Tuple[mx.array, mx.array]]] = None,
-) -> Tuple[mx.array, mx.array, mx.array, Optional[Tuple[mx.array, mx.array, mx.array, mx.array]]]:
+    write_state: bool = True,
+) -> Tuple[mx.array, Optional[mx.array], mx.array, Optional[Tuple[mx.array, mx.array, mx.array, mx.array]]]:
     """Run Qwen4 GDN recurrence, fusing any pending deferred replay in registers.
 
     Matches `fused_gated_delta_t1_f4` and `mlx_lm.models.gated_delta.gated_delta_kernel`
@@ -592,11 +612,12 @@ def qwen4_gdn_step_or_deferred(
     Returns:
         `(out, new_state, base_ssm, pending_prefix)` where `(base_ssm, pending_prefix)`
         can be stored directly in `snap_out["pre_ssm"]` / `snap_out["pending_prefix"]`.
+        `new_state` may be `None` when `write_state=False` and the 4-row verify kernel runs.
     """
     state, pending = get_qwen4_gdn_ssm_and_pending(layer_cache)
+    B, L, Hk, Dk = (int(x) for x in q_in.shape)
+    Hv, Dv = int(v.shape[2]), int(v.shape[3])
     if state is None:
-        B, _, _, Dk = q_in.shape
-        Hv, Dv = v.shape[2:]
         state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
 
     if pending is not None:
@@ -605,6 +626,17 @@ def qwen4_gdn_step_or_deferred(
         )
     elif t1_f4_fn is not None:
         out, new_state = t1_f4_fn(q_in, k_in, v, g, beta, state)
+    elif (
+        B == 1
+        and 2 <= L <= 16
+        and Dk == 128
+        and Dv == 128
+        and Hv % Hk == 0
+        and gdn_verify_4row_enabled()
+    ):
+        out, new_state = fused_gdn_verify_4row(
+            q_in, k_in, v, g, beta, state, write_state=bool(write_state)
+        )
     else:
         out, new_state = _mlx_lm_gated_delta_kernel(q_in, k_in, v, g, beta, state, mask=None)
 
@@ -623,10 +655,11 @@ def qwen4_gdn_rollback_layer(
     On `0 < keep < verify_len` (and `total_keep <= MAX_DEFERRED_REPLAY`), leaves the
     base SSM untouched at `snap["pre_ssm"]` (0 DRAM state write!) and stashes only
     the tiny pending replay inputs on `layer_cache._pending_replay`.
+    When `snap.get("state_written") is False`, commits or defers even when `keep == verify_len`.
     """
     keep = int(keep)
     verify_len = int(verify_len)
-    if keep >= verify_len:
+    if keep >= verify_len and snap.get("state_written", True):
         if hasattr(layer_cache, "set_ssm_state"):
             layer_cache.set_ssm_state(layer_cache.raw_ssm_state, clear_pending=True)
         else:
@@ -642,7 +675,18 @@ def qwen4_gdn_rollback_layer(
                 set_qwen4_gdn_ssm_state(layer_cache, pre_ssm, clear_pending=False)
                 layer_cache._pending_replay = pending_prefix
             else:
-                rewound = replay_gated_delta_state(*pending_prefix, state_in=pre_ssm)
+                kp, vp, gp, bp = pending_prefix
+                if (
+                    int(kp.shape[0]) == 1
+                    and 1 <= int(kp.shape[1]) <= 16
+                    and int(kp.shape[-1]) == 128
+                    and int(vp.shape[-1]) == 128
+                    and int(vp.shape[2]) % int(kp.shape[2]) == 0
+                    and gdn_verify_4row_enabled()
+                ):
+                    rewound = fused_gdn_commit_4row(kp, vp, gp, bp, state_in=pre_ssm)
+                else:
+                    rewound = replay_gated_delta_state(kp, vp, gp, bp, state_in=pre_ssm)
                 set_qwen4_gdn_ssm_state(layer_cache, rewound, clear_pending=True)
         else:
             set_qwen4_gdn_ssm_state(layer_cache, pre_ssm, clear_pending=True)
@@ -681,6 +725,16 @@ def qwen4_gdn_rollback_layer(
                 mx.contiguous(g_tot),
                 mx.contiguous(b_tot),
             )
+        elif (
+            int(k_tot.shape[0]) == 1
+            and 1 <= total_keep <= 16
+            and head_k_dim == 128
+            and int(v_tot.shape[-1]) == 128
+            and int(v_tot.shape[2]) % int(k_tot.shape[2]) == 0
+            and gdn_verify_4row_enabled()
+        ):
+            rewound = fused_gdn_commit_4row(k_tot, v_tot, g_tot, b_tot, state_in=pre_ssm)
+            set_qwen4_gdn_ssm_state(layer_cache, rewound, clear_pending=True)
         else:
             rewound = replay_gated_delta_state(k_tot, v_tot, g_tot, b_tot, state_in=pre_ssm)
             set_qwen4_gdn_ssm_state(layer_cache, rewound, clear_pending=True)

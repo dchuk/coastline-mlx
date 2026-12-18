@@ -43,6 +43,33 @@ import numpy as np
 # ==============================================================================
 
 SPARSE_TOPK_MAX: int = 256
+DEFAULT_RAD1_MAX_INDEX_TOKENS: int = 65536
+
+
+def rad1_max_index_tokens() -> int:
+    """Return max trailing prompt tokens indexed by `StatefulPromptLookup`.
+
+    Controlled by `COASTLINE_RAD1_MAX_INDEX_TOKENS` (default `"65536"`, `<= 0` disables cap).
+    Prevents 128K+ prompts from paying excessive Python dict construction in TTFT.
+    """
+    raw = os.environ.get("COASTLINE_RAD1_MAX_INDEX_TOKENS", str(DEFAULT_RAD1_MAX_INDEX_TOKENS)).strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return DEFAULT_RAD1_MAX_INDEX_TOKENS
+
+
+def rad1_match_gate_enabled() -> bool:
+    """Return whether match-length + EWMA/cooldown gating for lookup drafts is enabled.
+
+    Controlled by `COASTLINE_RAD1_MATCH_GATE` (default `"1"`, disable with `"0"` for A/B).
+    """
+    return os.environ.get("COASTLINE_RAD1_MATCH_GATE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def sparse_sample_enabled() -> bool:
@@ -152,6 +179,7 @@ class StatefulPromptLookup:
         resume_near: int = 8,
         max_hits_per_ngram: int = 32,
         max_backward_match: int = 64,
+        max_index_tokens: Optional[int] = None,
     ) -> None:
         self.min_ngram = max(1, int(min_ngram))
         self.max_ngram = max(self.min_ngram, int(max_ngram))
@@ -159,10 +187,14 @@ class StatefulPromptLookup:
         self.resume_near = max(1, int(resume_near))
         self.max_hits_per_ngram = max(1, int(max_hits_per_ngram))
         self.max_backward_match = max(3, int(max_backward_match))
+        self._max_index_tokens: Optional[int] = (
+            None if max_index_tokens is None else int(max_index_tokens)
+        )
 
         self._copy: Optional[Tuple[int, int]] = None  # (ctx_len_at_proposal, src_start)
         self._copy_misses: int = 0
         self._indexed_end: int = 0  # exclusive end of already-indexed prefix
+        self._indexed_start: int = 0  # first indexed end position (for trailing-window diagnostics)
         self._tables: Dict[int, Dict[Tuple[int, ...], Any]] = {
             g: {} for g in range(self.min_ngram, self.max_ngram + 1)
         }
@@ -172,6 +204,11 @@ class StatefulPromptLookup:
         self._short_misses: int = 0
         self._short_quiet: int = 0
         self._last_proposal_kind: str = ""
+        # Match-length + EWMA/cooldown gate state (v0.1.8 greedy/stochastic gating).
+        self._gate_cooldown: int = 0
+        self._gate_ewma_accept: float = 4.5
+        self._gate_attempts: int = 0
+        self._last_match_len: int = 0
 
     @property
     def long_paused(self) -> bool:
@@ -185,11 +222,16 @@ class StatefulPromptLookup:
         self._copy = None
         self._copy_misses = 0
         self._indexed_end = 0
+        self._indexed_start = 0
         self._long_misses = 0
         self._long_quiet = 0
         self._short_misses = 0
         self._short_quiet = 0
         self._last_proposal_kind = ""
+        self._gate_cooldown = 0
+        self._gate_ewma_accept = 4.5
+        self._gate_attempts = 0
+        self._last_match_len = 0
         for tbl in self._tables.values():
             tbl.clear()
 
@@ -198,6 +240,8 @@ class StatefulPromptLookup:
 
         Stopping at `len(context) - 1` guarantees every indexed occurrence has at
         least one following token in `context` and never self-matches the live tail.
+        Caps trailing indexed tokens per sync at `COASTLINE_RAD1_MAX_INDEX_TOKENS`
+        (default `65536`) so 128K+ prompts do not stall TTFT on Python dict construction.
         When `COASTLINE_RAD1_MULTI_HIT=1` (default), `g == 3` keeps up to
         `max_hits_per_ngram` (32) newest ending positions per 3-gram for longest
         backward match scoring up to 64 tokens.
@@ -206,7 +250,16 @@ class StatefulPromptLookup:
         if target_end <= self._indexed_end:
             return
         multi_hit = rad1_multi_hit_enabled()
+        max_idx = (
+            self._max_index_tokens
+            if self._max_index_tokens is not None
+            else rad1_max_index_tokens()
+        )
         start_end = max(self._indexed_end + 1, self.min_ngram)
+        if max_idx > 0 and (target_end - start_end + 1) > max_idx:
+            start_end = max(start_end, target_end - max_idx + 1)
+        if self._indexed_end == 0:
+            self._indexed_start = start_end
         for end in range(start_end, target_end + 1):
             for g in range(self.min_ngram, self.max_ngram + 1):
                 if end >= g:
@@ -567,6 +620,88 @@ class StatefulPromptLookup:
         self._copy_misses = 0
         end = min(start + int(limit), ctx_len)
         return [int(t) for t in context[start:end]], continuing
+
+    def propose_with_match_len_gate(
+        self,
+        context: Sequence[int],
+        limit: int,
+        *,
+        stochastic: bool = False,
+        min_match_greedy: int = 6,
+        min_match_stochastic: int = 8,
+        min_avail: int = 4,
+    ) -> Tuple[List[int], bool]:
+        """Propose context-copy drafts gated by backward match length, EWMA accept, and cooldown.
+
+        Reuses `_best_backward_match` to enforce strong suffix matches:
+          - Greedy (`stochastic=False`): requires `>= min_match_greedy` (default `6`),
+            tightening to `>= 8` when `attempts >= 2` and `ewma_accept < 4.5`.
+          - Stochastic (`stochastic=True`): requires `>= min_match_stochastic` (default `8`),
+            tightening to `>= 10` when `attempts >= 2` and `ewma_accept < 5.0`.
+        Gated dynamically by `COASTLINE_RAD1_MATCH_GATE` (default `"1"`). When disabled,
+        falls back to `propose(..., fresh_min_ngram=4)`.
+        """
+        lim = int(limit)
+        ctx_len = len(context)
+        if lim <= 0 or ctx_len < 4:
+            self._last_match_len = 0
+            return [], False
+        if not rad1_match_gate_enabled():
+            return self.propose(context, lim, fresh_min_ngram=4)
+
+        self._sync_index(context)
+        if self._gate_cooldown > 0:
+            self._gate_cooldown -= 1
+            self._last_match_len = 0
+            return [], False
+
+        if stochastic:
+            base_req = max(3, int(min_match_stochastic))
+            tight_req = max(base_req + 2, 10)
+            min_req = (
+                tight_req
+                if (self._gate_attempts >= 2 and self._gate_ewma_accept < 5.0)
+                else base_req
+            )
+        else:
+            base_req = max(3, int(min_match_greedy))
+            tight_req = max(base_req + 2, 8)
+            min_req = (
+                tight_req
+                if (self._gate_attempts >= 2 and self._gate_ewma_accept < 4.5)
+                else base_req
+            )
+
+        best_end, best_len = self._best_backward_match(context, min_match=min_req)
+        if best_end is None or best_len < min_req or best_end >= ctx_len:
+            self._last_match_len = 0
+            return [], False
+
+        avail = ctx_len - best_end
+        req_avail = min(lim, max(1, int(min_avail)))
+        if avail < req_avail:
+            self._last_match_len = 0
+            return [], False
+
+        follow_start = self._follow(context)
+        continuing = follow_start is not None and follow_start == best_end
+        self._copy = (ctx_len, best_end)
+        self._copy_misses = 0
+        self._last_match_len = int(best_len)
+        end = min(best_end + lim, ctx_len)
+        return [int(t) for t in context[best_end:end]], continuing
+
+    def observe_match_gate_outcome(self, accepted: int, *, stochastic: bool = False) -> None:
+        """Update EWMA acceptance and apply cooldown (`2` greedy / `4` stochastic) on weak accepts."""
+        acc = max(0, int(accepted))
+        self._gate_attempts += 1
+        self._gate_ewma_accept = 0.7 * self._gate_ewma_accept + 0.3 * float(acc)
+        if stochastic:
+            if acc < 3:
+                self._gate_cooldown = 4
+        else:
+            if acc < 2:
+                self._gate_cooldown = 2
 
 
 # ==============================================================================
@@ -1407,11 +1542,46 @@ def propose_free_lookup(
     limit: int,
     *,
     fresh_min_ngram: int = 3,
+    use_match_gate: bool = False,
+    stochastic: bool = False,
+    min_match_greedy: int = 6,
+    min_match_stochastic: int = 8,
 ) -> Tuple[List[int], bool]:
     """Query `StatefulPromptLookup` first, then `CrossRequestSessionIndex` if empty.
 
+    When `use_match_gate=True` and `COASTLINE_RAD1_MATCH_GATE=1`, enforces backward
+    match-length + EWMA/cooldown gating (`propose_with_match_len_gate`) to avoid
+    low-acceptance false positives under greedy/stochastic DFlash2 decoding.
+
     Returns `(draft_tokens, is_continuing_copy)`.
     """
+    if use_match_gate and rad1_match_gate_enabled():
+        was_cooling = prompt_lookup._gate_cooldown > 0
+        draft, continuing = prompt_lookup.propose_with_match_len_gate(
+            context,
+            limit,
+            stochastic=stochastic,
+            min_match_greedy=min_match_greedy,
+            min_match_stochastic=min_match_stochastic,
+        )
+        if draft:
+            return draft, continuing
+        if (
+            not was_cooling
+            and not stochastic
+            and session_index is not None
+            and session_index.max_ngram >= int(min_match_greedy)
+            and len(context) >= int(min_match_greedy)
+        ):
+            s_draft = session_index.propose(
+                context[-session_index.max_ngram :],
+                limit,
+                min_ngram=int(min_match_greedy),
+            )
+            if s_draft:
+                return s_draft, False
+        return [], False
+
     draft, continuing = prompt_lookup.propose(
         context, limit, fresh_min_ngram=fresh_min_ngram
     )
@@ -1870,6 +2040,9 @@ def verify_point_mass_drafts_sampled(
 
 __all__ = [
     "SPARSE_TOPK_MAX",
+    "DEFAULT_RAD1_MAX_INDEX_TOKENS",
+    "rad1_max_index_tokens",
+    "rad1_match_gate_enabled",
     "sparse_sample_enabled",
     "rad1_chain_enabled",
     "rad1_margin_cap_enabled",

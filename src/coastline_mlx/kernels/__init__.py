@@ -45,6 +45,7 @@ from coastline_mlx.kernels.gemv import (
     shortlist_argmax_and_confidence,
 )
 from coastline_mlx.kernels.parallel_argmax import (
+    logits_tail_pruned,
     parallel_argmax,
     parallel_argmax_top2,
     parallel_topk,
@@ -118,6 +119,7 @@ __all__ = [
     "cquant_shortlist_argmax_conf",
     "shortlist_argmax_and_confidence",
     "cquant_unpack_soa_v5_to_dense",
+    "logits_tail_pruned",
     "parallel_argmax",
     "parallel_argmax_top2",
     "parallel_topk",

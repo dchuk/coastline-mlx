@@ -764,26 +764,26 @@ def test_qwen4_dflash_presence_penalty_routes_to_standalone() -> None:
             assert len(standalone_calls) == 0
             assert len(mtp_calls) == 0
 
-            # 2. presence_penalty != 0.0 -> bypasses DFlash2 and routes cleanly to standalone with penalty!
+            # 2. Wave 4 (P0.3): presence_penalty != 0.0 stays on DFlash2 with lossless penalty forwarding!
             r1 = client.post(
                 "/v1/chat/completions",
                 json={"messages": [{"role": "user", "content": "hi"}], "presence_penalty": 1.5},
             )
             assert r1.status_code == 200
-            assert len(dflash_calls) == 1
-            assert len(standalone_calls) == 1
-            assert standalone_calls[0]["presence_penalty"] == pytest.approx(1.5)
+            assert len(dflash_calls) == 2
+            assert dflash_calls[1]["presence_penalty"] == pytest.approx(1.5)
+            assert len(standalone_calls) == 0
             assert len(mtp_calls) == 0
 
-            # 3. Negative presence_penalty != 0.0 also routes to standalone
+            # 3. Negative presence_penalty != 0.0 also stays on DFlash2 with penalty forwarded
             r2 = client.post(
                 "/v1/chat/completions",
                 json={"messages": [{"role": "user", "content": "hi"}], "presence_penalty": -0.5},
             )
             assert r2.status_code == 200
-            assert len(dflash_calls) == 1
-            assert len(standalone_calls) == 2
-            assert standalone_calls[1]["presence_penalty"] == pytest.approx(-0.5)
+            assert len(dflash_calls) == 3
+            assert dflash_calls[2]["presence_penalty"] == pytest.approx(-0.5)
+            assert len(standalone_calls) == 0
             assert len(mtp_calls) == 0
     finally:
         eng.close()

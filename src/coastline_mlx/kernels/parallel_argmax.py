@@ -29,10 +29,12 @@ Controlled dynamically by:
 from __future__ import annotations
 
 import functools
+import math
 import os
 from typing import Optional, Tuple, Union
 
 import mlx.core as mx
+import numpy as np
 
 _ELEMS_PER_TG: int = 8192
 _SHORTLIST_ELEMS_PER_TG: int = 1024
@@ -40,6 +42,8 @@ _TPB: int = 256
 _TOPK_ELEMS_PER_TG: int = 4096
 _TOPK_MAX_K: int = 32
 _MAX_GRID_ROWS: int = 65535
+_TAIL_PRUNE_SPLITS: int = 8
+_TAIL_PRUNE_DEFAULT_MAX_CANDS: int = 4096
 
 QWEN4_VOCAB_SIZE: int = 248320
 QWEN4_VALID_VOCAB: int = 248077
@@ -1305,6 +1309,475 @@ def parallel_topk(
     return out_vals.reshape(out_shape), out_idx.reshape(out_shape)
 
 
+# ==============================================================================
+# 4. 3-Stage Multi-TG GPU Histogram Tail Pruner (`logits_tail_pruned`)
+# ==============================================================================
+
+_TAIL_PRUNE_HEADER = r"""
+#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _get_logits_max_split_kernel():
+    """Stage 1: `SPLITS=8` TGs/row x 256 threads compute partial finite row max over `0 ..< limit`."""
+    source = r"""
+        const uint sp = threadgroup_position_in_grid.x;
+        const uint row = threadgroup_position_in_grid.y;
+        const uint t = thread_index_in_threadgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+
+        const uint V = uint(logits_shape[1]);
+        const uint limit = ip[0];
+        const uint j_start = uint((ulong(sp) * ulong(limit)) / ulong(SPLITS));
+        const uint j_end = uint((ulong(sp + 1u) * ulong(limit)) / ulong(SPLITS));
+        const ulong x_base = ulong(row) * ulong(V);
+
+        threadgroup float sg_max[8];
+        float loc = -INFINITY;
+        for (uint j = j_start + t; j < j_end; j += 256u) {
+            float v = float(logits[x_base + ulong(j)]);
+            if (isfinite(v) && v > loc) {
+                loc = v;
+            }
+        }
+        loc = metal::simd_max(loc);
+        if (lane == 0u) {
+            sg_max[sg] = loc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            float m = (lane < 8u) ? sg_max[lane] : -INFINITY;
+            m = metal::max(m, metal::simd_shuffle_down(m, 4));
+            m = metal::max(m, metal::simd_shuffle_down(m, 2));
+            m = metal::max(m, metal::simd_shuffle_down(m, 1));
+            if (lane == 0u) {
+                part_max[ulong(row) * ulong(SPLITS) + ulong(sp)] = m;
+            }
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="coastline_logits_max_split",
+        input_names=["logits", "ip"],
+        output_names=["part_max"],
+        source=source,
+        header=_TAIL_PRUNE_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _get_logits_hist_split_kernel():
+    """Stage 2: Each split loads the 8 partial maxes -> exact `rmax` and builds a 64-bin histogram."""
+    source = r"""
+        const uint sp = threadgroup_position_in_grid.x;
+        const uint row = threadgroup_position_in_grid.y;
+        const uint t = thread_index_in_threadgroup;
+
+        const uint V = uint(logits_shape[1]);
+        const uint limit = ip[0];
+        const float cutoff = fp[0];
+        const uint j_start = uint((ulong(sp) * ulong(limit)) / ulong(SPLITS));
+        const uint j_end = uint((ulong(sp + 1u) * ulong(limit)) / ulong(SPLITS));
+        const ulong x_base = ulong(row) * ulong(V);
+
+        threadgroup atomic_uint hist[64];
+        if (t < 64u) {
+            atomic_store_explicit(&hist[t], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float rmax = -INFINITY;
+        for (uint s = 0u; s < uint(SPLITS); ++s) {
+            float mv = part_max[ulong(row) * ulong(SPLITS) + ulong(s)];
+            if (mv > rmax) {
+                rmax = mv;
+            }
+        }
+        if (isfinite(rmax)) {
+            const float bw = metal::max(cutoff * (1.0f / 64.0f), 1e-6f);
+            const float inv_bw = 1.0f / bw;
+            const float coarse_thresh = rmax - cutoff;
+            for (uint j = j_start + t; j < j_end; j += 256u) {
+                float v = float(logits[x_base + ulong(j)]);
+                if (isfinite(v) && v >= coarse_thresh) {
+                    float d = metal::max(0.0f, rmax - v);
+                    uint b = metal::min(63u, uint(d * inv_bw));
+                    atomic_fetch_add_explicit(&hist[b], 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t < 64u) {
+            part_hist[(ulong(row) * ulong(SPLITS) + ulong(sp)) * 64ul + ulong(t)] =
+                atomic_load_explicit(&hist[t], memory_order_relaxed);
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="coastline_logits_hist_split",
+        input_names=["logits", "part_max", "ip", "fp"],
+        output_names=["part_hist"],
+        source=source,
+        header=_TAIL_PRUNE_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _get_logits_gather_split_kernel():
+    """Stage 3: Reduces `part_hist` into `eff_thresh` and gathers surviving candidates atomically."""
+    source = r"""
+        const uint sp = threadgroup_position_in_grid.x;
+        const uint row = threadgroup_position_in_grid.y;
+        const uint t = thread_index_in_threadgroup;
+
+        const uint V = uint(logits_shape[1]);
+        const uint limit = ip[0];
+        const uint eff_k = ip[1];
+        const float cutoff = fp[0];
+        const uint j_start = uint((ulong(sp) * ulong(limit)) / ulong(SPLITS));
+        const uint j_end = uint((ulong(sp + 1u) * ulong(limit)) / ulong(SPLITS));
+        const ulong x_base = ulong(row) * ulong(V);
+        const ulong o_base = ulong(row) * ulong(MAX_CANDS);
+
+        threadgroup uint hsum[64];
+        threadgroup float eff_thresh;
+        threadgroup float row_rmax;
+        if (t < 64u) {
+            uint s = 0u;
+            for (uint k = 0u; k < uint(SPLITS); ++k) {
+                s += part_hist[(ulong(row) * ulong(SPLITS) + ulong(k)) * 64ul + ulong(t)];
+            }
+            hsum[t] = s;
+        }
+        if (t == 0u) {
+            float rm = -INFINITY;
+            for (uint k = 0u; k < uint(SPLITS); ++k) {
+                float mv = part_max[ulong(row) * ulong(SPLITS) + ulong(k)];
+                if (mv > rm) {
+                    rm = mv;
+                }
+            }
+            row_rmax = rm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float rmax = row_rmax;
+        if (!isfinite(rmax)) {
+            return;
+        }
+
+        if (t == 0u) {
+            const float bw = metal::max(cutoff * (1.0f / 64.0f), 1e-6f);
+            const float coarse_thresh = rmax - cutoff;
+            uint cum = 0u;
+            float chosen = coarse_thresh;
+            if (eff_k > 0u) {
+                for (uint b = 0u; b < 64u; ++b) {
+                    cum += hsum[b];
+                    if (cum >= eff_k) {
+                        chosen = (b == 63u) ? coarse_thresh : (rmax - float(b + 1u) * bw - 1e-4f);
+                        break;
+                    }
+                }
+            } else {
+                uint prev_cum = 0u;
+                for (uint b = 0u; b < 64u; ++b) {
+                    uint next_cum = prev_cum + hsum[b];
+                    if (next_cum > uint(MAX_CANDS)) {
+                        chosen = (b == 0u) ? (rmax - bw - 1e-4f) : (rmax - float(b) * bw - 1e-4f);
+                        break;
+                    }
+                    prev_cum = next_cum;
+                }
+            }
+            eff_thresh = chosen;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float thresh = eff_thresh;
+        device atomic_uint* row_cnt = (device atomic_uint*)(out_counts + row);
+        for (uint j = j_start + t; j < j_end; j += 256u) {
+            float v = float(logits[x_base + ulong(j)]);
+            if (isfinite(v) && v >= thresh) {
+                uint pos = atomic_fetch_add_explicit(row_cnt, 1u, memory_order_relaxed);
+                if (pos < uint(MAX_CANDS)) {
+                    out_ids[o_base + ulong(pos)] = int(j);
+                    out_vals[o_base + ulong(pos)] = v;
+                }
+            }
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="coastline_logits_gather_split",
+        input_names=["logits", "part_max", "part_hist", "ip", "fp"],
+        output_names=["out_ids", "out_vals", "out_counts"],
+        source=source,
+        header=_TAIL_PRUNE_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def _resolve_tail_prune_params(
+    *,
+    scan_v: int,
+    top_k: int,
+    temp: float,
+    presence_penalty: float,
+    seen_len: int,
+    max_cands: int,
+) -> Tuple[float, int, bool]:
+    """Compute exact `(cutoff, eff_k, eligible)` for `logits_tail_pruned`.
+
+    Bounds:
+      - `penalty == 0`: `cutoff = 14.0 * max(temp, 1e-5)`, `eff_k = min(top_k, scan_v)` (or `1` if greedy).
+      - `penalty > 0, temp <= 0`: `cutoff = penalty + 1e-3`, `eff_k = min(1 + seen_len, scan_v)`.
+      - `penalty > 0, temp > 0, top_k > 0`: `cutoff = 14.0 * max(temp, 1e-5) + penalty`,
+        `eff_k = min(top_k + seen_len, scan_v)`.
+      - `penalty < 0`, non-finite penalty, `eff_k > max_cands`, or `(penalty > 0, seen_len > 0,
+        temp > 0, top_k <= 0)`: returns `eligible = False` so caller falls back cleanly.
+    """
+    pen = float(presence_penalty or 0.0)
+    t = float(temp)
+    tk = max(0, int(top_k))
+    sl = max(0, int(seen_len))
+    mc = int(max_cands)
+
+    if not math.isfinite(pen) or pen < 0.0:
+        return 0.0, 0, False
+
+    if pen == 0.0:
+        cutoff = 14.0 * max(t, 1e-5)
+        if t <= 0.0:
+            eff_k = min(tk if tk > 0 else 1, scan_v)
+        else:
+            eff_k = min(tk, scan_v) if tk > 0 else 0
+        if eff_k > mc:
+            return cutoff, eff_k, False
+        return cutoff, eff_k, True
+
+    # pen > 0.0
+    if t <= 0.0:
+        cutoff = pen + 1e-3
+        padded = 1 + sl
+        if padded > mc:
+            return cutoff, padded, False
+        return cutoff, min(padded, scan_v), True
+
+    # pen > 0.0 and t > 0.0
+    if tk > 0:
+        cutoff = 14.0 * max(t, 1e-5) + pen
+        padded = tk + sl
+        if padded > mc:
+            return cutoff, padded, False
+        return cutoff, min(padded, scan_v), True
+
+    # pen > 0.0, t > 0.0, top_k == 0
+    if sl == 0:
+        return 14.0 * max(t, 1e-5), 0, True
+    # Tightening the histogram at `max_cands` when `eff_k == 0` could drop unseen tokens
+    # whose post-penalty logits outrank penalized bin-0 tokens -> signal fallback.
+    return 14.0 * max(t, 1e-5) + pen, 0, False
+
+
+def _fallback_logits_tail_pruned(
+    logits_2d: mx.array,
+    *,
+    scan_v: int,
+    cutoff: float,
+    eff_k: int,
+    max_cands: int,
+) -> Tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Exact CPU/NumPy reference mirror of the 3-stage 64-bin histogram tail pruner."""
+    arr = np.asarray(logits_2d[:, :scan_v].astype(mx.float32), dtype=np.float32)
+    rows = int(arr.shape[0])
+    out_ids = np.zeros((rows, max_cands), dtype=np.int32)
+    out_vals = np.zeros((rows, max_cands), dtype=np.float32)
+    out_counts = np.zeros((rows,), dtype=np.int32)
+
+    bw = max(float(cutoff) * (1.0 / 64.0), 1e-6)
+    inv_bw = 1.0 / bw
+    overflow = False
+
+    for r in range(rows):
+        row = arr[r]
+        finite_mask = np.isfinite(row)
+        if not np.any(finite_mask):
+            out_counts[r] = 0
+            continue
+        rmax = float(np.max(row[finite_mask]))
+        coarse_thresh = rmax - float(cutoff)
+        coarse_mask = finite_mask & (row >= coarse_thresh)
+        coarse_idx = np.flatnonzero(coarse_mask)
+        if coarse_idx.size == 0:
+            out_counts[r] = 0
+            continue
+
+        coarse_vals = row[coarse_idx]
+        d = np.maximum(0.0, rmax - coarse_vals)
+        bins = np.minimum(63, (d * inv_bw).astype(np.int64))
+        hsum = np.bincount(bins, minlength=64)
+
+        chosen = coarse_thresh
+        if eff_k > 0:
+            cum = 0
+            for b in range(64):
+                cum += int(hsum[b])
+                if cum >= eff_k:
+                    chosen = coarse_thresh if b == 63 else (rmax - float(b + 1) * bw - 1e-4)
+                    break
+        else:
+            prev_cum = 0
+            for b in range(64):
+                next_cum = prev_cum + int(hsum[b])
+                if next_cum > max_cands:
+                    chosen = (rmax - bw - 1e-4) if b == 0 else (rmax - float(b) * bw - 1e-4)
+                    break
+                prev_cum = next_cum
+
+        keep_mask = finite_mask & (row >= chosen)
+        keep_idx = np.flatnonzero(keep_mask)
+        cnt = int(keep_idx.size)
+        out_counts[r] = cnt
+        if cnt > max_cands:
+            overflow = True
+        take = min(cnt, max_cands)
+        if take > 0:
+            out_ids[r, :take] = keep_idx[:take].astype(np.int32)
+            out_vals[r, :take] = row[keep_idx[:take]]
+
+    return (
+        mx.array(out_ids, dtype=mx.int32),
+        mx.array(out_vals, dtype=mx.float32),
+        mx.array(out_counts, dtype=mx.int32),
+        mx.array(overflow, dtype=mx.bool_),
+    )
+
+
+def logits_tail_pruned(
+    logits: mx.array,
+    *,
+    top_k: int = 0,
+    temp: float = 1.0,
+    presence_penalty: float = 0.0,
+    seen_len: int = 0,
+    valid_vocab: Optional[int] = None,
+    max_cands: int = _TAIL_PRUNE_DEFAULT_MAX_CANDS,
+) -> Tuple[mx.array, mx.array, mx.array, mx.array]:
+    """3-stage multi-TG GPU histogram tail pruner returning `(cand_ids, cand_vals, cand_counts, overflow)`.
+
+    Port of `oxil`'s `op_logits_tail_pruned` (`SPLITS=8` TGs/row, 256 threads/TG, 64-bin
+    histogram, `MAX_CANDS=4096`) with zero-copy `valid_vocab` bounds check.
+
+    Returns lazy MLX arrays so callers can batch `mx.eval(...)` with verify taps in ONE sync:
+      - `cand_ids`: `[R, max_cands]` `int32`
+      - `cand_vals`: `[R, max_cands]` `float32`
+      - `cand_counts`: `[R]` `int32` (exact gathered candidate count; `> max_cands` indicates overflow)
+      - `overflow`: `()` `bool` (`True` if any row exceeded `max_cands` OR if pruning is ineligible,
+        such as `presence_penalty < 0`, `eff_k > max_cands`, or `penalty > 0, seen_len > 0,
+        temp > 0, top_k <= 0`).
+    """
+    if logits.ndim < 1:
+        raise ValueError("logits_tail_pruned requires an array with ndim >= 1")
+    mc = int(max_cands)
+    if mc <= 0:
+        raise ValueError(f"logits_tail_pruned requires max_cands > 0, got {mc}")
+
+    orig_shape: Tuple[int, ...] = tuple(int(s) for s in logits.shape)
+    vocab = orig_shape[-1]
+    if vocab <= 0:
+        raise ValueError(f"logits_tail_pruned requires vocab > 0, got {vocab}")
+    scan_v = _resolve_valid_vocab(vocab, valid_vocab)
+    rows = 1
+    for s in orig_shape[:-1]:
+        rows *= s
+    if rows <= 0:
+        return (
+            mx.zeros((0, mc), dtype=mx.int32),
+            mx.zeros((0, mc), dtype=mx.float32),
+            mx.zeros((0,), dtype=mx.int32),
+            mx.array(False, dtype=mx.bool_),
+        )
+
+    cutoff, eff_k, eligible = _resolve_tail_prune_params(
+        scan_v=scan_v,
+        top_k=top_k,
+        temp=temp,
+        presence_penalty=presence_penalty,
+        seen_len=seen_len,
+        max_cands=mc,
+    )
+    if not eligible:
+        return (
+            mx.zeros((rows, mc), dtype=mx.int32),
+            mx.zeros((rows, mc), dtype=mx.float32),
+            mx.full((rows,), mc + 1, dtype=mx.int32),
+            mx.array(True, dtype=mx.bool_),
+        )
+
+    logits_2d = logits.reshape(rows, vocab)
+    can_use_metal = (
+        logits.dtype in (mx.float32, mx.bfloat16, mx.float16)
+        and rows <= _MAX_GRID_ROWS
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+    )
+    if not can_use_metal:
+        return _fallback_logits_tail_pruned(
+            logits_2d,
+            scan_v=scan_v,
+            cutoff=cutoff,
+            eff_k=eff_k,
+            max_cands=mc,
+        )
+
+    ip = mx.array([int(scan_v), int(eff_k)], dtype=mx.uint32)
+    fp = mx.array([float(cutoff)], dtype=mx.float32)
+
+    k_max = _get_logits_max_split_kernel()
+    k_hist = _get_logits_hist_split_kernel()
+    k_gather = _get_logits_gather_split_kernel()
+
+    splits = _TAIL_PRUNE_SPLITS
+    grid = (256 * splits, rows, 1)
+    tg = (256, 1, 1)
+
+    part_max = k_max(
+        inputs=[logits_2d, ip],
+        template=[("SPLITS", splits)],
+        grid=grid,
+        threadgroup=tg,
+        output_shapes=[(rows, splits)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+    part_hist = k_hist(
+        inputs=[logits_2d, part_max, ip, fp],
+        template=[("SPLITS", splits)],
+        grid=grid,
+        threadgroup=tg,
+        output_shapes=[(rows, splits, 64)],
+        output_dtypes=[mx.uint32],
+    )[0]
+
+    out_ids, out_vals, out_counts_u32 = k_gather(
+        inputs=[logits_2d, part_max, part_hist, ip, fp],
+        template=[("SPLITS", splits), ("MAX_CANDS", mc)],
+        grid=grid,
+        threadgroup=tg,
+        output_shapes=[(rows, mc), (rows, mc), (rows,)],
+        output_dtypes=[mx.int32, mx.float32, mx.uint32],
+        init_value=0.0,
+    )
+    out_counts = out_counts_u32.astype(mx.int32)
+    overflow = mx.any(out_counts > mx.array(mc, dtype=mx.int32))
+    return out_ids, out_vals, out_counts, overflow
+
+
 __all__ = [
     "QWEN4_VOCAB_SIZE",
     "QWEN4_VALID_VOCAB",
@@ -1315,4 +1788,5 @@ __all__ = [
     "qwen4_mask_reserved_enabled",
     "qwen4_valid_vocab",
     "parallel_topk",
+    "logits_tail_pruned",
 ]

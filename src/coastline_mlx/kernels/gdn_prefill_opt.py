@@ -154,6 +154,24 @@ def gdn_packed_window_verify_enabled() -> bool:
     )
 
 
+def gdn_verify_4row_enabled() -> bool:
+    """Wave 4 (K2): `COASTLINE_GDN_VERIFY_4ROW` (default `"1"`, 256-TG 4.4 KB-SRAM 4-row GDN verify)."""
+    return resolve_g13_bool_flag(
+        "COASTLINE_GDN_VERIFY_4ROW",
+        default_on_g13=True,
+        detector=_always_true,
+    )
+
+
+def gdn_verify_no_state_write_enabled() -> bool:
+    """Wave 4 (K2): `COASTLINE_GDN_VERIFY_NO_STATE_WRITE` (default `"1"`, validated `+7.7%` kernel / `+1.2..2.9%` bit-exact verify win by skipping 60 MiB/step dead state writes)."""
+    return resolve_g13_bool_flag(
+        "COASTLINE_GDN_VERIFY_NO_STATE_WRITE",
+        default_on_g13=True,
+        detector=_always_true,
+    )
+
+
 # ==============================================================================
 # Common Metal Headers (Vectorized I/O + Shared Lane-Sum Butterflies)
 # ==============================================================================
@@ -346,17 +364,56 @@ def get_shared_cold_zero_gdn_states(
 # ==============================================================================
 
 
-@functools.lru_cache(maxsize=1)
-def _get_gdn_prefill_prework_slide4_kernel():
-    """1-launch sliding-4-row vectorized GDN prework (`D=128, K=4`) + `g`/`beta` + `new_conv_state`.
+@functools.lru_cache(maxsize=8)
+def _get_gdn_prefill_prework_slide4_kernel(
+    fp32_silu: bool = False,
+    write_conv_state: bool = True,
+):
+    """1-launch sliding-4-row vectorized GDN prework (`D=128, K=4`) + `g`/`beta` (+ optional `new_conv_state`).
 
     Grid: `(32, ceil(L / 4), B * (2 * HK + HV))`, Threadgroup: `(32, 1, 1)`.
     Each 32-lane SIMD group handles up to 4 consecutive time rows for one 128-dim head
     (4 channels/lane), loading up to 7 input rows + 4 conv taps once into registers via
     `packed_ushort4` / `vec<T, 4>` loads, computing causal conv1d + SiLU + FP32 L2-norm
-    (with `1/sqrt(128)` scale on `q`), emitting `new_conv_state [B, 3, C]` on the final
-    tile (handling `L < 3` seamlessly), and computing FP32 `g` and `beta` on V-head TGs.
+    (with `1/sqrt(128)` scale on `q`), optionally emitting `new_conv_state [B, 3, C]` on
+    the final tile (handling `L < 3` seamlessly), and computing FP32 `g` and `beta` on V-head TGs.
+
+    When `fp32_silu=True`, keeps conv1d output and SiLU in FP32 without intermediate `InT`
+    rounding, matching `L=1` `fused_gdn_pre_delta_noab_t1` / `fused_gdn_pre_delta_multi`.
     """
+    if write_conv_state:
+        last_tile_decl = "const bool is_last_tile = (t0 + 4u >= L);"
+        conv_state_emit = """
+        // Final tile directly emits new_conv_state[b, 0..2, c0..c0+3] with constant indices.
+        if (is_last_tile) {
+            V cs0, cs1, cs2;
+            if (u_cnt == 4u) {
+                cs0 = raw_rows[4]; cs1 = raw_rows[5]; cs2 = raw_rows[6];
+            } else if (u_cnt == 3u) {
+                cs0 = raw_rows[3]; cs1 = raw_rows[4]; cs2 = raw_rows[5];
+            } else if (u_cnt == 2u) {
+                cs0 = raw_rows[2]; cs1 = raw_rows[3]; cs2 = raw_rows[4];
+            } else {
+                cs0 = raw_rows[1]; cs1 = raw_rows[2]; cs2 = raw_rows[3];
+            }
+            gdn_store4_vec<InT>(new_conv_state + cs_b_off + 0ul * ulong(C) + ulong(c0), cs0);
+            gdn_store4_vec<InT>(new_conv_state + cs_b_off + 1ul * ulong(C) + ulong(c0), cs1);
+            gdn_store4_vec<InT>(new_conv_state + cs_b_off + 2ul * ulong(C) + ulong(c0), cs2);
+        }"""
+        output_names = ["q_out", "k_out", "v_out", "g_out", "beta_out", "new_conv_state"]
+    else:
+        last_tile_decl = ""
+        conv_state_emit = ""
+        output_names = ["q_out", "k_out", "v_out", "g_out", "beta_out"]
+
+    if fp32_silu:
+        silu_stmt = "xv[i] = coastline_silu_f32(acc);"
+    else:
+        silu_stmt = (
+            "const float conv_f = float(static_cast<InT>(acc));\n"
+            "                xv[i] = float(static_cast<InT>(coastline_silu_f32(conv_f)));"
+        )
+
     source = f"""
         constexpr uint D = 128u;
         constexpr uint NUM_HEADS = uint(2 * HK + HV);
@@ -375,7 +432,7 @@ def _get_gdn_prefill_prework_slide4_kernel():
             return;
         }}
         const uint u_cnt = (t0 + 4u <= L) ? 4u : (L - t0);
-        const bool is_last_tile = (t0 + 4u >= L);
+        {last_tile_decl}
 
         const uint c0 = head * D + lane * 4u;
         const ulong qkv_b_off = ulong(b_idx) * ulong(L) * ulong(C);
@@ -411,23 +468,7 @@ def _get_gdn_prefill_prework_slide4_kernel():
                 }}
             }}
         }}
-
-        // Final tile directly emits new_conv_state[b, 0..2, c0..c0+3] with constant indices.
-        if (is_last_tile) {{
-            V cs0, cs1, cs2;
-            if (u_cnt == 4u) {{
-                cs0 = raw_rows[4]; cs1 = raw_rows[5]; cs2 = raw_rows[6];
-            }} else if (u_cnt == 3u) {{
-                cs0 = raw_rows[3]; cs1 = raw_rows[4]; cs2 = raw_rows[5];
-            }} else if (u_cnt == 2u) {{
-                cs0 = raw_rows[2]; cs1 = raw_rows[3]; cs2 = raw_rows[4];
-            }} else {{
-                cs0 = raw_rows[1]; cs1 = raw_rows[2]; cs2 = raw_rows[3];
-            }}
-            gdn_store4_vec<InT>(new_conv_state + cs_b_off + 0ul * ulong(C) + ulong(c0), cs0);
-            gdn_store4_vec<InT>(new_conv_state + cs_b_off + 1ul * ulong(C) + ulong(c0), cs1);
-            gdn_store4_vec<InT>(new_conv_state + cs_b_off + 2ul * ulong(C) + ulong(c0), cs2);
-        }}
+        {conv_state_emit}
 
         const bool is_v = (head >= uint(2 * HK));
         const bool is_q = (head < uint(HK));
@@ -444,8 +485,7 @@ def _get_gdn_prefill_prework_slide4_kernel():
                 acc = metal::fma(float(raw_rows[u + 1u][i]), taps[i].y, acc);
                 acc = metal::fma(float(raw_rows[u + 2u][i]), taps[i].z, acc);
                 acc = metal::fma(float(raw_rows[u + 3u][i]), taps[i].w, acc);
-                const float conv_f = float(static_cast<InT>(acc));
-                xv[i] = float(static_cast<InT>(coastline_silu_f32(conv_f)));
+                {silu_stmt}
             }}
 
             const ulong bt = ulong(b_idx) * ulong(L) + ulong(t0 + u);
@@ -497,10 +537,15 @@ def _get_gdn_prefill_prework_slide4_kernel():
             beta_out[ab_off] = coastline_sigmoid_f32(float(b_in[ab_off]));
         }}
     """
+    kname = (
+        "coastline_gdn_prefill_prework_slide4"
+        + ("_fp32silu" if fp32_silu else "")
+        + ("" if write_conv_state else "_nocs")
+    )
     return mx.fast.metal_kernel(
-        name="coastline_gdn_prefill_prework_slide4",
+        name=kname,
         input_names=["qkv", "conv_state", "conv_w", "a_in", "b_in", "A_log", "dt_bias"],
-        output_names=["q_out", "k_out", "v_out", "g_out", "beta_out", "new_conv_state"],
+        output_names=output_names,
         source=source,
         header=_GDN_OPT_HEADER,
         ensure_row_contiguous=True,
@@ -519,25 +564,34 @@ def _reference_gdn_prefill_prework(
     num_v_heads: int,
     head_k_dim: int,
     head_v_dim: int,
-) -> Tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
-    """Exact pure-MLX fallback matching `Qwen4GatedDeltaNet.__call__` lines 2897-2913."""
+    *,
+    fp32_silu: bool = False,
+    write_conv_state: bool = True,
+) -> Tuple[mx.array, mx.array, mx.array, mx.array, mx.array, Optional[mx.array]]:
+    """Exact pure-MLX fallback matching `Qwen4GatedDeltaNet.__call__` (and optional `fp32_silu`)."""
     B, L, C = qkv.shape
     key_dim = num_k_heads * head_k_dim
     conv_input = mx.concatenate([conv_state.astype(qkv.dtype), qkv], axis=1)
-    new_conv_state = mx.contiguous(conv_input[:, -3:, :])
-    conv_w_3d = conv_w_2d.astype(qkv.dtype)[:, :, None]
-    conv_out = nn.silu(mx.conv1d(conv_input, conv_w_3d, groups=C))
-    q_flat, k_flat, v_flat = mx.split(conv_out, [key_dim, 2 * key_dim], axis=-1)
-    q_raw = q_flat.reshape(B, L, num_k_heads, head_k_dim)
-    k_raw = k_flat.reshape(B, L, num_k_heads, head_k_dim)
-    v = v_flat.reshape(B, L, num_v_heads, head_v_dim)
+    new_conv_state = mx.contiguous(conv_input[:, -3:, :]) if write_conv_state else None
+    if fp32_silu:
+        conv_w_3d = conv_w_2d.astype(mx.float32)[:, :, None]
+        conv_out = nn.silu(mx.conv1d(conv_input.astype(mx.float32), conv_w_3d, groups=C))
+        q_flat, k_flat, v_flat = mx.split(conv_out, [key_dim, 2 * key_dim], axis=-1)
+        q_f = q_flat.reshape(B, L, num_k_heads, head_k_dim)
+        k_f = k_flat.reshape(B, L, num_k_heads, head_k_dim)
+        v = v_flat.reshape(B, L, num_v_heads, head_v_dim).astype(qkv.dtype)
+    else:
+        conv_w_3d = conv_w_2d.astype(qkv.dtype)[:, :, None]
+        conv_out = nn.silu(mx.conv1d(conv_input, conv_w_3d, groups=C))
+        q_flat, k_flat, v_flat = mx.split(conv_out, [key_dim, 2 * key_dim], axis=-1)
+        q_f = q_flat.reshape(B, L, num_k_heads, head_k_dim).astype(mx.float32)
+        k_f = k_flat.reshape(B, L, num_k_heads, head_k_dim).astype(mx.float32)
+        v = v_flat.reshape(B, L, num_v_heads, head_v_dim)
 
-    q_f = q_raw.astype(mx.float32)
     q = (
         (q_f * mx.rsqrt(mx.sum(q_f * q_f, axis=-1, keepdims=True) + 1e-6))
         * (head_k_dim ** -0.5)
     ).astype(v.dtype)
-    k_f = k_raw.astype(mx.float32)
     k = (k_f * mx.rsqrt(mx.sum(k_f * k_f, axis=-1, keepdims=True) + 1e-6)).astype(v.dtype)
 
     g = mx.exp(
@@ -559,8 +613,11 @@ def fused_gdn_prefill_prework_slide4(
     num_v_heads: int = 32,
     head_k_dim: int = 128,
     head_v_dim: int = 128,
-) -> Tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
-    """Single-launch sliding-4-row GDN prefill prework + FP32 gates + `new_conv_state`.
+    *,
+    fp32_silu: bool = False,
+    write_conv_state: bool = True,
+) -> Tuple[mx.array, mx.array, mx.array, mx.array, mx.array, Optional[mx.array]]:
+    """Single-launch sliding-4-row GDN prefill prework + FP32 gates + optional `new_conv_state`.
 
     Args:
         qkv: `[B, L, C]` (`bf16`/`f16`/`f32`), `C = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim`.
@@ -574,6 +631,11 @@ def fused_gdn_prefill_prework_slide4(
         num_v_heads: Number of value heads (default `32`).
         head_k_dim: Key/query head dimension (default `128`).
         head_v_dim: Value head dimension (default `128`).
+        fp32_silu: When `True`, compute conv1d + SiLU + Q/K L2-norm in FP32 without
+            intermediate `InT` rounding, matching `L=1` `fused_gdn_pre_delta_noab_t1` /
+            `fused_gdn_pre_delta_multi` (default `False`).
+        write_conv_state: When `False`, skip allocating/writing `new_conv_state` to DRAM
+            and return `None` as the 6th tuple element (default `True`).
 
     Returns:
         `(q, k, v, g, beta, new_conv_state)` with shapes:
@@ -582,7 +644,7 @@ def fused_gdn_prefill_prework_slide4(
           - `v`: `[B, L, num_v_heads, head_v_dim]` (`qkv.dtype`)
           - `g`: `[B, L, num_v_heads]` (`float32`)
           - `beta`: `[B, L, num_v_heads]` (`float32`)
-          - `new_conv_state`: `[B, 3, C]` (`qkv.dtype`)
+          - `new_conv_state`: `[B, 3, C]` (`qkv.dtype`), or `None` when `write_conv_state=False`.
     """
     hk = int(num_k_heads)
     hv = int(num_v_heads)
@@ -613,12 +675,26 @@ def fused_gdn_prefill_prework_slide4(
             mx.zeros((B, L, hv, dv), dtype=io_dtype),
             mx.zeros((B, L, hv), dtype=mx.float32),
             mx.zeros((B, L, hv), dtype=mx.float32),
-            conv_state if conv_state.dtype == io_dtype else conv_state.astype(io_dtype),
+            (conv_state if conv_state.dtype == io_dtype else conv_state.astype(io_dtype))
+            if write_conv_state
+            else None,
         )
 
     if dk != 128 or dv != 128 or not _is_metal_gpu():
         return _reference_gdn_prefill_prework(
-            qkv, conv_state, conv_w_2d, a, b, A_log, dt_bias, hk, hv, dk, dv
+            qkv,
+            conv_state,
+            conv_w_2d,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            hk,
+            hv,
+            dk,
+            dv,
+            fp32_silu=fp32_silu,
+            write_conv_state=write_conv_state,
         )
 
     cs_in = conv_state if conv_state.dtype == io_dtype else conv_state.astype(io_dtype)
@@ -628,8 +704,22 @@ def fused_gdn_prefill_prework_slide4(
 
     n_tiles = (L + 3) // 4
     num_heads = 2 * hk + hv
-    kern = _get_gdn_prefill_prework_slide4_kernel()
-    q_out, k_out, v_out, g_out, beta_out, new_cs = kern(
+    kern = _get_gdn_prefill_prework_slide4_kernel(
+        fp32_silu=bool(fp32_silu),
+        write_conv_state=bool(write_conv_state),
+    )
+    out_shapes = [
+        (B, L, hk, 128),
+        (B, L, hk, 128),
+        (B, L, hv, 128),
+        (B, L, hv),
+        (B, L, hv),
+    ]
+    out_dtypes = [io_dtype, io_dtype, io_dtype, mx.float32, mx.float32]
+    if write_conv_state:
+        out_shapes.append((B, 3, conv_dim))
+        out_dtypes.append(io_dtype)
+    res = kern(
         inputs=[qkv, cs_in, conv_w_2d, a, b_in, a_log_f, dt_bias_f],
         template=[
             ("InT", io_dtype),
@@ -639,17 +729,12 @@ def fused_gdn_prefill_prework_slide4(
         ],
         grid=(32, n_tiles, B * num_heads),
         threadgroup=(32, 1, 1),
-        output_shapes=[
-            (B, L, hk, 128),
-            (B, L, hk, 128),
-            (B, L, hv, 128),
-            (B, L, hv),
-            (B, L, hv),
-            (B, 3, conv_dim),
-        ],
-        output_dtypes=[io_dtype, io_dtype, io_dtype, mx.float32, mx.float32, io_dtype],
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
     )
-    return q_out, k_out, v_out, g_out, beta_out, new_cs
+    if write_conv_state:
+        return res[0], res[1], res[2], res[3], res[4], res[5]
+    return res[0], res[1], res[2], res[3], res[4], None
 
 
 # ==============================================================================
@@ -657,8 +742,8 @@ def fused_gdn_prefill_prework_slide4(
 # ==============================================================================
 
 
-@functools.lru_cache(maxsize=1)
-def _get_gdn_norm_sigmoid_rht4096_multi_kernel():
+@functools.lru_cache(maxsize=4)
+def _get_gdn_norm_sigmoid_rht4096_multi_kernel(match_t1_round: bool = False):
     """Multi-row 16-SG (512-thread, 16 KB TG SRAM) raw gated RMSNorm + fwd_Basis_4096.
 
     Grid: `(512, B * L, 1)`, Threadgroup: `(512, 1, 1)`.
@@ -666,7 +751,31 @@ def _get_gdn_norm_sigmoid_rht4096_multi_kernel():
     (NO `+1.0`, matching `Qwen4RMSNormGated`), multiplies `signs_4096`, runs 2-stage
     `FWHT_4096` (`FWHT_256` in registers -> 16 KB TG transpose -> `FWHT_16` in registers),
     scales by `1 / 64`, and stores to `OutT in {bfloat16, float16, float32}`.
+
+    When `match_t1_round=True`, matches `L=1` `qwen4/fused.py:fused_gdn_norm_sigmoid_rht4096`
+    (no intermediate `InT` round on `normed * norm_w` before `* g`).
     """
+    if match_t1_round:
+        head_a_body = """
+            const float nv = float(static_cast<InT>(v[i] * rrms_a)) * float(norm_w[c]);
+            const float g = coastline_sigmoid_f32(float(z[row_off + ulong(col)]));
+            v[i] = float(static_cast<InT>(nv * g)) * signs_4096[col];"""
+        head_b_body = """
+            const float nv = float(static_cast<InT>(v[i] * rrms_b)) * float(norm_w[c - 128u]);
+            const float g = coastline_sigmoid_f32(float(z[row_off + ulong(col)]));
+            v[i] = float(static_cast<InT>(nv * g)) * signs_4096[col];"""
+    else:
+        head_a_body = """
+            const InT n0 = static_cast<InT>(v[i] * rrms_a);
+            const InT n1 = static_cast<InT>(float(n0) * float(static_cast<InT>(norm_w[c])));
+            const float g = coastline_sigmoid_f32(float(z[row_off + ulong(col)]));
+            v[i] = float(static_cast<InT>(float(n1) * g)) * signs_4096[col];"""
+        head_b_body = """
+            const InT n0 = static_cast<InT>(v[i] * rrms_b);
+            const InT n1 = static_cast<InT>(float(n0) * float(static_cast<InT>(norm_w[c - 128u])));
+            const float g = coastline_sigmoid_f32(float(z[row_off + ulong(col)]));
+            v[i] = float(static_cast<InT>(float(n1) * g)) * signs_4096[col];"""
+
     source = f"""
         const uint tid = thread_position_in_threadgroup.x; // 0..511
         const uint sg = tid >> 5;                          // 0..15 (2 heads of 128 per SG)
@@ -702,19 +811,13 @@ def _get_gdn_norm_sigmoid_rht4096_multi_kernel():
         for (uint i = 0u; i < 4u; ++i) {{
             const uint c = i * 32u + lane;
             const uint col = block_off + c;
-            const InT n0 = static_cast<InT>(v[i] * rrms_a);
-            const InT n1 = static_cast<InT>(float(n0) * float(static_cast<InT>(norm_w[c])));
-            const float g = coastline_sigmoid_f32(float(z[row_off + ulong(col)]));
-            v[i] = float(static_cast<InT>(float(n1) * g)) * signs_4096[col];
+            {head_a_body}
         }}
         MLX_MTL_PRAGMA_UNROLL
         for (uint i = 4u; i < 8u; ++i) {{
             const uint c = i * 32u + lane;
             const uint col = block_off + c;
-            const InT n0 = static_cast<InT>(v[i] * rrms_b);
-            const InT n1 = static_cast<InT>(float(n0) * float(static_cast<InT>(norm_w[c - 128u])));
-            const float g = coastline_sigmoid_f32(float(z[row_off + ulong(col)]));
-            v[i] = float(static_cast<InT>(float(n1) * g)) * signs_4096[col];
+            {head_b_body}
         }}
 
         fwht_256_unscaled(v, lane);
@@ -739,7 +842,7 @@ def _get_gdn_norm_sigmoid_rht4096_multi_kernel():
         }}
     """
     return mx.fast.metal_kernel(
-        name="coastline_gdn_norm_sig_rht4096_multi",
+        name="coastline_gdn_norm_sig_rht4096_multi_t1" if match_t1_round else "coastline_gdn_norm_sig_rht4096_multi",
         input_names=["x", "z", "norm_w", "signs_4096", "eps"],
         output_names=["out_rot"],
         source=source,
@@ -770,6 +873,8 @@ def fused_gdn_norm_sigmoid_rht4096_multi(
     signs_4096: mx.array,
     eps: float = 1e-6,
     out_dtype: Optional[mx.Dtype] = None,
+    *,
+    match_t1_round: bool = False,
 ) -> mx.array:
     """Multi-row fused GDN raw sigmoid-gated RMSNorm (`32 x 128`) + forward `Basis_4096`.
 
@@ -783,6 +888,9 @@ def fused_gdn_norm_sigmoid_rht4096_multi(
         signs_4096: `[4096]` SignVector `+/-1.0` array from `basis_out_in.signs`.
         eps: RMSNorm epsilon (default `1e-6`).
         out_dtype: Output dtype (`mx.bfloat16`, `mx.float16`, `mx.float32`, or `None` -> `x.dtype`).
+        match_t1_round: When `True`, skips intermediate `InT` rounding on `normed * weight`
+            before `* sigmoid(z)`, matching `L=1` `qwen4/fused.py:fused_gdn_norm_sigmoid_rht4096`
+            bit-for-bit (default `False` to preserve existing `Qwen4RMSNormGated` parity tests).
 
     Returns:
         Rotated tensor of shape `(*lead, 4096)` (e.g., `[B, L, 4096]`) and dtype `out_dtype`.
@@ -817,9 +925,13 @@ def fused_gdn_norm_sigmoid_rht4096_multi(
         in_dt = x.dtype
         xh = x.reshape(rows, 32, 128)
         zh = z.reshape(rows, 32, 128)
-        normed = mx.fast.rms_norm(xh.astype(mx.float32), None, float(eps)).astype(in_dt)
-        normed = normed * weight.astype(in_dt)
-        gated = (normed.astype(mx.float32) * mx.sigmoid(zh.astype(mx.float32))).astype(in_dt)
+        n0 = mx.fast.rms_norm(xh.astype(mx.float32), None, float(eps)).astype(in_dt)
+        if match_t1_round:
+            normed_f = n0.astype(mx.float32) * weight.astype(mx.float32)
+            gated = (normed_f * mx.sigmoid(zh.astype(mx.float32))).astype(in_dt)
+        else:
+            normed = n0 * weight.astype(in_dt)
+            gated = (normed.astype(mx.float32) * mx.sigmoid(zh.astype(mx.float32))).astype(in_dt)
         signed = gated.reshape(rows, 4096).astype(mx.float32) * _ensure_fp32(signs_4096)
         return _reference_fwht_last(signed).astype(dt).reshape(out_shape)
 
@@ -827,7 +939,7 @@ def fused_gdn_norm_sigmoid_rht4096_multi(
     signs_f = _ensure_fp32(signs_4096)
     eps_arr = _get_f32_scalar(eps)
 
-    kern = _get_gdn_norm_sigmoid_rht4096_multi_kernel()
+    kern = _get_gdn_norm_sigmoid_rht4096_multi_kernel(match_t1_round=bool(match_t1_round))
     return kern(
         inputs=[x.reshape(rows, 4096), z_in.reshape(rows, 4096), weight, signs_f, eps_arr],
         template=[("InT", x.dtype), ("OutT", dt)],
@@ -1700,18 +1812,496 @@ def fused_gdn_packed_window_verify(
     return y_normed, new_cs, new_ssm, k_out, v_out, g_out, beta_out
 
 
+# ==============================================================================
+# 7. Wave 4 (K2): 256-TG (8x32) 4-Row Interleaved 4.4 KB-SRAM GDN Verify & Commit
+# ==============================================================================
+
+
+_DUMMY_ZERO_F32_1: Optional[mx.array] = None
+_DUMMY_ZERO_LOCK = threading.Lock()
+
+
+def _get_dummy_zero_f32_1() -> mx.array:
+    global _DUMMY_ZERO_F32_1
+    with _DUMMY_ZERO_LOCK:
+        if _DUMMY_ZERO_F32_1 is None:
+            _DUMMY_ZERO_F32_1 = mx.zeros((1,), dtype=mx.float32)
+        return _DUMMY_ZERO_F32_1
+
+
+@functools.lru_cache(maxsize=4)
+def _get_gdn_verify_4row_kernel(write_state: bool = True, has_state: bool = True):
+    """256-TG (`8 x HV`) 4-row interleaved 4,416 B-SRAM GDN verify kernel (`B=1, 1 <= L <= 16, D=128`).
+
+    Ported from `oxil_q4_gdn_verify_l8` (`qwen4_gdn.hpp`) with 8-token chunked staging so
+    BOTH `L <= 8` AND `9 <= L <= 16` fit strictly inside 4,416 B TG SRAM (16-bit `InT`):
+      - `tg_q[8 * 32]` (`vec<InT, 4>`): 2,048 B
+      - `tg_k[8 * 32]` (`vec<InT, 4>`): 2,048 B
+      - `tg_v[8 * 16]` (`InT`):           256 B
+      - `tg_g[8]` + `tg_b[8]` (`float`):   64 B
+      - Total: 4,416 B -> max occupancy on Apple G13 (M1 Pro).
+    Grid: `(8 * 128, HV, 1)`, Threadgroup: `(128, 1, 1)` (4 SGs x 4 rows/SG = 16 rows/TG).
+    When `write_state=False`, omits allocating/writing the 2 MiB/layer `state_out` buffer.
+    When `has_state=False`, omits binding `state_in` (avoids MLX `constant` cast on dummy buffers).
+    """
+    if has_state:
+        state_load = """
+        const device float4* st_in4 = reinterpret_cast<const device float4*>(state_in) + s_head;
+        float4 s0 = st_in4[r0];
+        float4 s1 = st_in4[r1];
+        float4 s2 = st_in4[r2];
+        float4 s3 = st_in4[r3];
+        """
+        input_names = ["q", "k", "v", "g", "beta", "state_in"]
+        st_tag = "s1"
+    else:
+        state_load = """
+        float4 s0 = float4(0.0f);
+        float4 s1 = float4(0.0f);
+        float4 s2 = float4(0.0f);
+        float4 s3 = float4(0.0f);
+        """
+        input_names = ["q", "k", "v", "g", "beta"]
+        st_tag = "s0"
+
+    if write_state:
+        state_store = """
+        device float4* st_out4 = reinterpret_cast<device float4*>(state_out) + s_head;
+        st_out4[r0] = s0;
+        st_out4[r1] = s1;
+        st_out4[r2] = s2;
+        st_out4[r3] = s3;
+        """
+        output_names = ["y", "state_out"]
+        kname = f"coastline_gdn_verify_4row_ws_{st_tag}"
+    else:
+        state_store = ""
+        output_names = ["y"]
+        kname = f"coastline_gdn_verify_4row_nows_{st_tag}"
+
+    source = f"""
+        constexpr uint D = 128u;
+        constexpr uint DK4 = 32u;
+        using V = metal::vec<InT, 4>;
+
+        const uint tile = threadgroup_position_in_grid.x;   // 0..7
+        const uint hv = threadgroup_position_in_grid.y;     // 0..HV-1
+        const uint tid = thread_position_in_threadgroup.x;  // 0..127
+        const uint sg = tid >> 5;                           // 0..3
+        const uint lane = tid & 31u;                        // 0..31
+        const uint steps = uint(q_shape[1]);
+        const uint dv_base = tile * 16u + sg * 4u;
+        const uint dv_loc0 = sg * 4u;
+        const uint hk = hv / uint(HV / HK);
+
+        // Native 16-bit Q/K/V staging in 8-token chunks: exact 4,416 B for BF16/FP16.
+        alignas(16) threadgroup V tg_q[8 * 32];
+        alignas(16) threadgroup V tg_k[8 * 32];
+        threadgroup InT tg_v[8 * 16];
+        threadgroup float tg_g[8];
+        threadgroup float tg_b[8];
+
+        const ulong s_head = ulong(hv) * ulong(D) * ulong(DK4);
+        const ulong r0 = ulong(dv_base + 0u) * ulong(DK4) + ulong(lane);
+        const ulong r1 = ulong(dv_base + 1u) * ulong(DK4) + ulong(lane);
+        const ulong r2 = ulong(dv_base + 2u) * ulong(DK4) + ulong(lane);
+        const ulong r3 = ulong(dv_base + 3u) * ulong(DK4) + ulong(lane);
+        {state_load}
+
+        for (uint t_base = 0u; t_base < steps; t_base += 8u) {{
+            if (t_base > 0u) {{
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+            const uint chunk = (t_base + 8u <= steps) ? 8u : (steps - t_base);
+
+            if (sg == 0u) {{
+                for (uint t = 0u; t < chunk; ++t) {{
+                    const ulong qk = (ulong(t_base + t) * ulong(HK) + ulong(hk)) * ulong(D) + ulong(lane) * 4ul;
+                    tg_q[t * 32u + lane] = gdn_load4_vec<InT>(q + qk);
+                }}
+            }} else if (sg == 1u) {{
+                for (uint t = 0u; t < chunk; ++t) {{
+                    const ulong qk = (ulong(t_base + t) * ulong(HK) + ulong(hk)) * ulong(D) + ulong(lane) * 4ul;
+                    tg_k[t * 32u + lane] = gdn_load4_vec<InT>(k + qk);
+                }}
+            }} else if (sg == 2u && lane < chunk) {{
+                const ulong gb = ulong(t_base + lane) * ulong(HV) + ulong(hv);
+                tg_g[lane] = g[gb];
+                tg_b[lane] = beta[gb];
+            }}
+            for (uint idx = tid; idx < chunk * 16u; idx += 128u) {{
+                const uint vt_idx = idx >> 4u;
+                const uint dv_loc = idx & 15u;
+                tg_v[idx] = v[(ulong(t_base + vt_idx) * ulong(HV) + ulong(hv)) * ulong(D) + ulong(tile * 16u + dv_loc)];
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint t = 0u; t < chunk; ++t) {{
+                const V kv_raw = tg_k[t * 32u + lane];
+                const V qv_raw = tg_q[t * 32u + lane];
+                const float4 kt = float4(float(kv_raw[0]), float(kv_raw[1]), float(kv_raw[2]), float(kv_raw[3]));
+                const float4 qt = float4(float(qv_raw[0]), float(qv_raw[1]), float(qv_raw[2]), float(qv_raw[3]));
+                const float gt = tg_g[t];
+                const float bt = tg_b[t];
+
+                s0 *= gt; s1 *= gt; s2 *= gt; s3 *= gt;
+                const float kv0 = metal::simd_sum(metal::dot(s0, kt));
+                const float kv1 = metal::simd_sum(metal::dot(s1, kt));
+                const float kv2 = metal::simd_sum(metal::dot(s2, kt));
+                const float kv3 = metal::simd_sum(metal::dot(s3, kt));
+
+                s0 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 0u]) - kv0) * bt), s0);
+                s1 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 1u]) - kv1) * bt), s1);
+                s2 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 2u]) - kv2) * bt), s2);
+                s3 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 3u]) - kv3) * bt), s3);
+
+                const float o0 = metal::simd_sum(metal::dot(s0, qt));
+                const float o1 = metal::simd_sum(metal::dot(s1, qt));
+                const float o2 = metal::simd_sum(metal::dot(s2, qt));
+                const float o3 = metal::simd_sum(metal::dot(s3, qt));
+
+                if (lane == 0u) {{
+                    device InT* op = y + (ulong(t_base + t) * ulong(HV) + ulong(hv)) * ulong(D) + ulong(dv_base);
+                    op[0] = static_cast<InT>(o0);
+                    op[1] = static_cast<InT>(o1);
+                    op[2] = static_cast<InT>(o2);
+                    op[3] = static_cast<InT>(o3);
+                }}
+            }}
+        }}
+        {state_store}
+    """
+    return mx.fast.metal_kernel(
+        name=kname,
+        input_names=input_names,
+        output_names=output_names,
+        source=source,
+        header=_GDN_VEC_IO_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_gdn_verify_4row(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state_in: Optional[mx.array] = None,
+    *,
+    write_state: bool = True,
+) -> Tuple[mx.array, Optional[mx.array]]:
+    """256-TG (`8 x HV`) 4-row interleaved 4.4 KB-SRAM GDN verify kernel (`B=1, 1 <= L <= 16, D=128`).
+
+    Stages `q/k/v` in 16-bit TG SRAM in 8-token chunks (4,416 B total) and holds 4 state
+    rows (`4 x float4 = 16` FP32 regs/lane) register-resident across all `L` steps.
+
+    Args:
+        q: `[1, L, HK, 128]` (`bf16`/`f16`/`f32`).
+        k: `[1, L, HK, 128]` (`bf16`/`f16`/`f32`).
+        v: `[1, L, HV, 128]` (`bf16`/`f16`/`f32`).
+        g: `[1, L, HV]` scalar decay gate.
+        beta: `[1, L, HV]` update rate.
+        state_in: `[1, HV, 128, 128]` FP32 recurrent state (zeros if `None`).
+        write_state: When `False` (speculative verify), skips writing the 2 MiB/layer
+            `state_out` buffer to DRAM and returns `(y, None)` (default `True`).
+
+    Returns:
+        `(y [1, L, HV, 128], state_out [1, HV, 128, 128] or None)`.
+    """
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(
+            f"Expected 4D q, k, v tensors, got shapes {q.shape}, {k.shape}, {v.shape}"
+        )
+    B, L, Hk, Dk = (int(x) for x in q.shape)
+    if B != 1:
+        raise ValueError(f"fused_gdn_verify_4row requires B=1, got B={B}")
+    if k.shape != (B, L, Hk, Dk):
+        raise ValueError(f"k shape {k.shape} does not match q shape {q.shape}")
+    Bv, Lv, Hv, Dv = (int(x) for x in v.shape)
+    if Bv != B or Lv != L:
+        raise ValueError(f"v leading dims {(Bv, Lv)} do not match q {(B, L)}")
+    if Dk != 128 or Dv != 128:
+        raise ValueError(f"fused_gdn_verify_4row requires Dk=Dv=128, got ({Dk}, {Dv})")
+    if Hv % Hk != 0:
+        raise ValueError(f"Hv ({Hv}) must be divisible by Hk ({Hk})")
+    if g.shape != (B, L, Hv) or beta.shape != (B, L, Hv):
+        raise ValueError(
+            f"Expected g, beta shapes ({B}, {L}, {Hv}), got {g.shape} and {beta.shape}"
+        )
+
+    io_dtype = q.dtype
+    has_state = state_in is not None
+    if has_state:
+        assert state_in is not None
+        if state_in.shape != (B, Hv, 128, 128):
+            raise ValueError(
+                f"Expected state_in shape ({B}, {Hv}, 128, 128), got {state_in.shape}"
+            )
+        st_in = _ensure_fp32(state_in)
+    else:
+        st_in = _get_dummy_zero_f32_1()
+
+    if L == 0:
+        st_empty = (
+            (st_in if has_state else mx.zeros((B, Hv, 128, 128), dtype=mx.float32))
+            if write_state
+            else None
+        )
+        return mx.zeros((B, 0, Hv, 128), dtype=io_dtype), st_empty
+
+    k_in = k if k.dtype == io_dtype else k.astype(io_dtype)
+    v_in = v if v.dtype == io_dtype else v.astype(io_dtype)
+    g_in = _ensure_fp32(g)
+    b_in = _ensure_fp32(beta)
+
+    if not _is_metal_gpu():
+        st_ref = st_in if has_state else mx.zeros((B, Hv, 128, 128), dtype=mx.float32)
+        y_ref, st_out = _mlx_lm_gated_delta_ops(q, k_in, v_in, g_in, b_in, state=st_ref, mask=None)
+        return y_ref, (st_out if write_state else None)
+
+    kern = _get_gdn_verify_4row_kernel(write_state=bool(write_state), has_state=has_state)
+    out_shapes = [(1, L, Hv, 128), (1, Hv, 128, 128)] if write_state else [(1, L, Hv, 128)]
+    out_dtypes = [io_dtype, mx.float32] if write_state else [io_dtype]
+    k_inputs = [q, k_in, v_in, g_in, b_in, st_in] if has_state else [q, k_in, v_in, g_in, b_in]
+    res = kern(
+        inputs=k_inputs,
+        template=[
+            ("InT", io_dtype),
+            ("HK", Hk),
+            ("HV", Hv),
+        ],
+        grid=(8 * 128, Hv, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    if write_state:
+        return res[0], res[1]
+    return res[0], None
+
+
+@functools.lru_cache(maxsize=2)
+def _get_gdn_commit_4row_kernel(has_state: bool = True):
+    """256-TG (`8 x HV`) state-only 4-row interleaved GDN commit/rollback kernel (`B=1, 1 <= keep <= 16, D=128`).
+
+    Ported from `oxil_q4_gdn_commit_state` (`qwen4_gdn.hpp`) with 8-token chunked staging
+    (2,368 B TG SRAM for 16-bit `InT`, ZERO `q` loads, ZERO `q @ S`, ZERO `y` writes).
+    Grid: `(8 * 128, HV, 1)`, Threadgroup: `(128, 1, 1)`.
+    """
+    if has_state:
+        state_load = """
+        const device float4* st_in4 = reinterpret_cast<const device float4*>(state_in) + s_head;
+        float4 s0 = st_in4[r0];
+        float4 s1 = st_in4[r1];
+        float4 s2 = st_in4[r2];
+        float4 s3 = st_in4[r3];
+        """
+        input_names = ["k", "v", "g", "beta", "state_in"]
+        kname = "coastline_gdn_commit_4row_s1"
+    else:
+        state_load = """
+        float4 s0 = float4(0.0f);
+        float4 s1 = float4(0.0f);
+        float4 s2 = float4(0.0f);
+        float4 s3 = float4(0.0f);
+        """
+        input_names = ["k", "v", "g", "beta"]
+        kname = "coastline_gdn_commit_4row_s0"
+
+    source = f"""
+        constexpr uint D = 128u;
+        constexpr uint DK4 = 32u;
+        using V = metal::vec<InT, 4>;
+
+        const uint tile = threadgroup_position_in_grid.x;   // 0..7
+        const uint hv = threadgroup_position_in_grid.y;     // 0..HV-1
+        const uint tid = thread_position_in_threadgroup.x;  // 0..127
+        const uint sg = tid >> 5;                           // 0..3
+        const uint lane = tid & 31u;                        // 0..31
+        const uint steps = uint(k_shape[1]);
+        const uint dv_base = tile * 16u + sg * 4u;
+        const uint dv_loc0 = sg * 4u;
+        const uint hk = hv / uint(HV / HK);
+
+        // Native 16-bit K/V staging in 8-token chunks: exact 2,368 B for BF16/FP16.
+        alignas(16) threadgroup V tg_k[8 * 32];
+        threadgroup InT tg_v[8 * 16];
+        threadgroup float tg_g[8];
+        threadgroup float tg_b[8];
+
+        const ulong s_head = ulong(hv) * ulong(D) * ulong(DK4);
+        const ulong r0 = ulong(dv_base + 0u) * ulong(DK4) + ulong(lane);
+        const ulong r1 = ulong(dv_base + 1u) * ulong(DK4) + ulong(lane);
+        const ulong r2 = ulong(dv_base + 2u) * ulong(DK4) + ulong(lane);
+        const ulong r3 = ulong(dv_base + 3u) * ulong(DK4) + ulong(lane);
+        {state_load}
+
+        for (uint t_base = 0u; t_base < steps; t_base += 8u) {{
+            if (t_base > 0u) {{
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+            const uint chunk = (t_base + 8u <= steps) ? 8u : (steps - t_base);
+
+            if (sg == 0u) {{
+                for (uint t = 0u; t < chunk; ++t) {{
+                    const ulong qk = (ulong(t_base + t) * ulong(HK) + ulong(hk)) * ulong(D) + ulong(lane) * 4ul;
+                    tg_k[t * 32u + lane] = gdn_load4_vec<InT>(k + qk);
+                }}
+            }} else if (sg == 1u && lane < chunk) {{
+                const ulong gb = ulong(t_base + lane) * ulong(HV) + ulong(hv);
+                tg_g[lane] = g[gb];
+                tg_b[lane] = beta[gb];
+            }}
+            for (uint idx = tid; idx < chunk * 16u; idx += 128u) {{
+                const uint vt_idx = idx >> 4u;
+                const uint dv_loc = idx & 15u;
+                tg_v[idx] = v[(ulong(t_base + vt_idx) * ulong(HV) + ulong(hv)) * ulong(D) + ulong(tile * 16u + dv_loc)];
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint t = 0u; t < chunk; ++t) {{
+                const V kv_raw = tg_k[t * 32u + lane];
+                const float4 kt = float4(float(kv_raw[0]), float(kv_raw[1]), float(kv_raw[2]), float(kv_raw[3]));
+                const float gt = tg_g[t];
+                const float bt = tg_b[t];
+
+                s0 *= gt; s1 *= gt; s2 *= gt; s3 *= gt;
+                const float kv0 = metal::simd_sum(metal::dot(s0, kt));
+                const float kv1 = metal::simd_sum(metal::dot(s1, kt));
+                const float kv2 = metal::simd_sum(metal::dot(s2, kt));
+                const float kv3 = metal::simd_sum(metal::dot(s3, kt));
+
+                s0 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 0u]) - kv0) * bt), s0);
+                s1 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 1u]) - kv1) * bt), s1);
+                s2 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 2u]) - kv2) * bt), s2);
+                s3 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 3u]) - kv3) * bt), s3);
+            }}
+        }}
+
+        device float4* st_out4 = reinterpret_cast<device float4*>(state_out) + s_head;
+        st_out4[r0] = s0;
+        st_out4[r1] = s1;
+        st_out4[r2] = s2;
+        st_out4[r3] = s3;
+    """
+    return mx.fast.metal_kernel(
+        name=kname,
+        input_names=input_names,
+        output_names=["state_out"],
+        source=source,
+        header=_GDN_VEC_IO_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_gdn_commit_4row(
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state_in: Optional[mx.array] = None,
+    *,
+    keep: Optional[int] = None,
+) -> mx.array:
+    """256-TG (`8 x HV`) state-only 4-row interleaved GDN commit/rollback kernel (`B=1, 1 <= keep <= 16`).
+
+    Pairs with `fused_gdn_verify_4row(..., write_state=False)`: commits the accepted `keep`
+    prefix steps into `state_in` with zero `q` reads and zero `y` writes.
+
+    Args:
+        k: `[1, T, HK, 128]` (`bf16`/`f16`/`f32`).
+        v: `[1, T, HV, 128]` (`bf16`/`f16`/`f32`).
+        g: `[1, T, HV]` scalar decay gate.
+        beta: `[1, T, HV]` update rate.
+        state_in: `[1, HV, 128, 128]` FP32 recurrent state (zeros if `None`).
+        keep: Optional prefix length to commit (`0 <= keep <= T`; defaults to `T`).
+
+    Returns:
+        `state_out`: `[1, HV, 128, 128]` FP32 recurrent state.
+    """
+    if k.ndim != 4 or v.ndim != 4:
+        raise ValueError(f"Expected 4D k and v, got shapes {k.shape} and {v.shape}")
+    B, T, Hk, Dk = (int(x) for x in k.shape)
+    if B != 1:
+        raise ValueError(f"fused_gdn_commit_4row requires B=1, got B={B}")
+    Bv, Tv, Hv, Dv = (int(x) for x in v.shape)
+    if Bv != B or Tv != T:
+        raise ValueError(f"v leading dims {(Bv, Tv)} do not match k {(B, T)}")
+    if Dk != 128 or Dv != 128:
+        raise ValueError(f"fused_gdn_commit_4row requires Dk=Dv=128, got ({Dk}, {Dv})")
+    if Hv % Hk != 0:
+        raise ValueError(f"Hv ({Hv}) must be divisible by Hk ({Hk})")
+    if g.shape != (B, T, Hv) or beta.shape != (B, T, Hv):
+        raise ValueError(
+            f"Expected g, beta shapes ({B}, {T}, {Hv}), got {g.shape} and {beta.shape}"
+        )
+
+    eff_keep = T if keep is None else int(keep)
+    if eff_keep < 0 or eff_keep > T:
+        raise ValueError(f"Expected 0 <= keep <= {T}, got keep={eff_keep}")
+
+    has_state = state_in is not None
+    if has_state:
+        assert state_in is not None
+        if state_in.shape != (B, Hv, 128, 128):
+            raise ValueError(
+                f"Expected state_in shape ({B}, {Hv}, 128, 128), got {state_in.shape}"
+            )
+        st_in = _ensure_fp32(state_in)
+    else:
+        st_in = _get_dummy_zero_f32_1()
+
+    if eff_keep == 0:
+        return st_in if has_state else mx.zeros((B, Hv, 128, 128), dtype=mx.float32)
+
+    if eff_keep < T:
+        k = k[:, :eff_keep]
+        v = v[:, :eff_keep]
+        g = g[:, :eff_keep]
+        beta = beta[:, :eff_keep]
+
+    io_dtype = k.dtype
+    v_in = v if v.dtype == io_dtype else v.astype(io_dtype)
+    g_in = _ensure_fp32(g)
+    b_in = _ensure_fp32(beta)
+
+    if not _is_metal_gpu():
+        st_ref = st_in if has_state else mx.zeros((B, Hv, 128, 128), dtype=mx.float32)
+        return _reference_replay_fold_ops(k, v_in, g_in, b_in, st_ref)
+
+    kern = _get_gdn_commit_4row_kernel(has_state=has_state)
+    k_inputs = [k, v_in, g_in, b_in, st_in] if has_state else [k, v_in, g_in, b_in]
+    return kern(
+        inputs=k_inputs,
+        template=[
+            ("InT", io_dtype),
+            ("HK", Hk),
+            ("HV", Hv),
+        ],
+        grid=(8 * 128, Hv, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, Hv, 128, 128)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 __all__ = [
     "clear_shared_cold_zero_gdn_states_cache",
+    "fused_gdn_commit_4row",
     "fused_gdn_norm_sigmoid_rht4096_multi",
     "fused_gdn_packed_window_verify",
     "fused_gdn_prefill_prework_slide4",
     "fused_gdn_prompt_delta_xor",
     "fused_gdn_replay_fold_packed",
+    "fused_gdn_verify_4row",
     "gdn_norm_rht_multi_enabled",
     "gdn_packed_window_verify_enabled",
     "gdn_prefill_prework_enabled",
     "gdn_prompt_delta_xor_enabled",
     "gdn_shared_zero_states_enabled",
     "gdn_state_only_fold_enabled",
+    "gdn_verify_4row_enabled",
+    "gdn_verify_no_state_write_enabled",
     "get_shared_cold_zero_gdn_states",
 ]

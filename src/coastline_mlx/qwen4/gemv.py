@@ -58,6 +58,30 @@ def qwen4_hc_prefill_fused_enabled() -> bool:
     )
 
 
+def qwen4_fused_lm_head_argmax_enabled() -> bool:
+    """Wave 4 (K1): Opt-in `COASTLINE_QWEN4_FUSED_LM_HEAD_ARGMAX=1` (default `'0'` on G13: unfused trellis LM head + `parallel_argmax_top2` is +41.9% faster at B=1 and +9.1% faster at B=8)."""
+    return resolve_g13_bool_flag(
+        "COASTLINE_QWEN4_FUSED_LM_HEAD_ARGMAX",
+        default_on_g13=False,
+    )
+
+
+def qwen4_smallb_1acc_enabled() -> bool:
+    """Wave 4 (K7): Return True when `COASTLINE_QWEN4_SMALLB_1ACC=1` (benchmark-gated 1-acc/SG Apple7 small-B GEMM; default `'0'`)."""
+    return resolve_g13_bool_flag(
+        "COASTLINE_QWEN4_SMALLB_1ACC",
+        default_on_g13=False,
+    )
+
+
+def verify_fp32_parity_enabled() -> bool:
+    """Wave 4 (K7): Return True when `COASTLINE_VERIFY_FP32_PARITY=1` (pure-FP32 `l_tile=4` non-MMA dense GEMM bit-exact with `L=1`; default `'0'`)."""
+    return resolve_g13_bool_flag(
+        "COASTLINE_VERIFY_FP32_PARITY",
+        default_on_g13=False,
+    )
+
+
 def _safe_fp16_cast(x: mx.array) -> mx.array:
     """Cast `x` safely to `mx.float16`, clamping to `[-65280, 65280]` (exact in BF16/FP16/FP32) to prevent Inf/NaN."""
     if x.dtype == mx.float16:
@@ -1142,9 +1166,9 @@ def cquant_moe_indexed_down_2d_soa(
 
 @functools.lru_cache(maxsize=None)
 def _get_gemm_small_b_sgmm_soa_kernel(bpw_int: int, num_sg: int, mt_per_sg: int = 1, split_k: int = 1):
-    """Fused TG8K SoA decode -> hardware simdgroup_half8x8 MMA (FP32 acc) for 2 <= B <= 8 (reads weights ONCE!)."""
+    """Fused TG8K SoA decode -> hardware simdgroup_half8x8 MMA (FP32 acc) for 1 <= B <= 8 (reads weights ONCE!)."""
     assert bpw_int in (200, 300)
-    assert split_k in (1, 2, 4)
+    assert split_k in (1, 2, 4, 8)
     assert mt_per_sg in (1, 2, 4)
     n_threads = num_sg * 32
     tiles_per_tg = num_sg * mt_per_sg
@@ -1185,17 +1209,18 @@ def _get_gemm_small_b_sgmm_soa_kernel(bpw_int: int, num_sg: int, mt_per_sg: int 
                 ? *reinterpret_cast<const device half4*>(x_lane_row + ulong(kb * 256u + {k_off}u + x_c))
                 : half4(half(0.0f));
             metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
-            metal::simdgroup_half8x8 wb00, wb01, wb10, wb11, xa0, xa1;
-            metal::simdgroup_load(wb00, w_sg + 0u,   16ul, ulong2(0, 0), true);
-            metal::simdgroup_load(wb01, w_sg + 8u,   16ul, ulong2(0, 0), true);
-            metal::simdgroup_load(wb10, w_sg + 128u, 16ul, ulong2(0, 0), true);
-            metal::simdgroup_load(wb11, w_sg + 136u, 16ul, ulong2(0, 0), true);
-            metal::simdgroup_load(xa0, x_sg + 0u, 16ul);
-            metal::simdgroup_load(xa1, x_sg + 8u, 16ul);
-            metal::simdgroup_multiply_accumulate(acc0, xa0, wb00, acc0);
-            metal::simdgroup_multiply_accumulate(acc1, xa0, wb10, acc1);
-            metal::simdgroup_multiply_accumulate(acc0, xa1, wb01, acc0);
-            metal::simdgroup_multiply_accumulate(acc1, xa1, wb11, acc1);
+            // Wave 4 (K7): reuse 2 weight fragments + 1 activation fragment (3 live half8x8 vs 6) to cut Apple7 register pressure.
+            metal::simdgroup_half8x8 xa, wb0, wb1;
+            metal::simdgroup_load(xa,  x_sg + 0u,   16ul);
+            metal::simdgroup_load(wb0, w_sg + 0u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb1, w_sg + 128u, 16ul, ulong2(0, 0), true);
+            metal::simdgroup_multiply_accumulate(acc0, xa, wb0, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa, wb1, acc1);
+            metal::simdgroup_load(xa,  x_sg + 8u,   16ul);
+            metal::simdgroup_load(wb0, w_sg + 8u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb1, w_sg + 136u, 16ul, ulong2(0, 0), true);
+            metal::simdgroup_multiply_accumulate(acc0, xa, wb0, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa, wb1, acc1);
             metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
         }}"""
 
@@ -1258,7 +1283,7 @@ def _get_gemm_small_b_sgmm_soa_kernel(bpw_int: int, num_sg: int, mt_per_sg: int 
 
         threadgroup uint4 tg_u4[512]; // 8 KB LUT
         threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
-        threadgroup half w_tg[{num_sg}][256];
+        alignas(16) threadgroup half w_tg[{num_sg}][256];
         threadgroup half4 x_tg_h4[{num_sg}][32]; // 256 B/SG guarded 8x16 activation tile (no mx.pad!)
         const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
         for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
@@ -1323,6 +1348,404 @@ def _get_gemm_small_b_sgmm_soa_kernel(bpw_int: int, num_sg: int, mt_per_sg: int 
     )
 
 
+@functools.lru_cache(maxsize=None)
+def _get_gemm_small_b_sgmm_1acc_soa_kernel(bpw_int: int, num_pairs: int, mt_per_pair: int = 1, split_k: int = 1):
+    """Wave 4 (K7): 1-acc/SG cooperative 16x16 decode small-B GEMM (`COASTLINE_QWEN4_SMALLB_1ACC=1`).
+
+    Pairs of SGs cooperate on 1 `m_tile` (16 rows): `half_m == 0` owns rows `0..7` and decodes even K-tiles,
+    `half_m == 1` owns rows `8..15` and decodes odd K-tiles. Each SG holds ONLY ONE `simdgroup_float8x8 acc`
+    and 2 `simdgroup_half8x8` fragments (`xa, wb`) to test Apple7 1-acc occupancy, and is bit-exact with 2-acc SGMM.
+    """
+    assert bpw_int in (200, 300)
+    assert num_pairs in (1, 2)
+    assert mt_per_pair in (1, 2, 4)
+    assert split_k in (1, 2, 4, 8)
+    num_sg = num_pairs * 2
+    n_threads = num_sg * 32
+    tiles_per_tg = num_pairs * mt_per_pair
+
+    def _pair_1acc(u_even: str, u_odd: str, k_even: int) -> str:
+        if bpw_int == 200:
+            dec = """
+                uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+                uint _w26 = ((_up & 0x3FFu) << 16) | _u;
+                threadgroup half* _wp = w_dec_dst + local_r * 16u + local_c0;
+                _wp[0] = tg_lut[(_w26 >> 14) & 0xFFFu];
+                _wp[1] = tg_lut[(_w26 >> 12) & 0xFFFu];
+                _wp[2] = tg_lut[(_w26 >> 10) & 0xFFFu];
+                _wp[3] = tg_lut[(_w26 >>  8) & 0xFFFu];
+                _wp[4] = tg_lut[(_w26 >>  6) & 0xFFFu];
+                _wp[5] = tg_lut[(_w26 >>  4) & 0xFFFu];
+                _wp[6] = tg_lut[(_w26 >>  2) & 0xFFFu];
+                _wp[7] = tg_lut[ _w26        & 0xFFFu];
+            """
+        else:
+            dec = """
+                uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+                threadgroup half* _wp = w_dec_dst + local_r * 16u + local_c0;
+                _wp[0] = tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)];
+                _wp[1] = tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)];
+                _wp[2] = tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)];
+                _wp[3] = tg_lut[(_u >> 12) & 0xFFFu];
+                _wp[4] = tg_lut[(_u >>  9) & 0xFFFu];
+                _wp[5] = tg_lut[(_u >>  6) & 0xFFFu];
+                _wp[6] = tg_lut[(_u >>  3) & 0xFFFu];
+                _wp[7] = tg_lut[ _u        & 0xFFFu];
+            """
+        return f"""{{
+            if (m_valid) {{
+                uint _u = (half_m == 0u) ? ({u_even}) : ({u_odd});
+                {dec}
+            }}
+            if (pair == 0u) {{
+                x_tg_h4[half_m][lane] = x_valid
+                    ? *reinterpret_cast<const device half4*>(x_lane_row + ulong(kb * 256u + {k_even}u + half_m * 16u + x_c))
+                    : half4(half(0.0f));
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (m_valid) {{
+                threadgroup half* _w0 = w_tg[pair][0] + half_m * 128u;
+                threadgroup half* _w1 = w_tg[pair][1] + half_m * 128u;
+                metal::simdgroup_half8x8 xa, wb;
+                metal::simdgroup_load(xa, x_sg0 + 0u, 16ul);
+                metal::simdgroup_load(wb, _w0 + 0u,   16ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc, xa, wb, acc);
+                metal::simdgroup_load(xa, x_sg0 + 8u, 16ul);
+                metal::simdgroup_load(wb, _w0 + 8u,   16ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc, xa, wb, acc);
+                metal::simdgroup_load(xa, x_sg1 + 0u, 16ul);
+                metal::simdgroup_load(wb, _w1 + 0u,   16ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc, xa, wb, acc);
+                metal::simdgroup_load(xa, x_sg1 + 8u, 16ul);
+                metal::simdgroup_load(wb, _w1 + 8u,   16ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc, xa, wb, acc);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}"""
+
+    if bpw_int == 200:
+        inner = f"""
+            uint4 c0 = uint4(0u);
+            uint4 c1 = uint4(0u);
+            if (m_valid) {{
+                ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+                const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 2ul) * 32ul + ulong(lane);
+                c0 = p4[0];
+                c1 = p4[32];
+            }}
+            {_pair_1acc("c0.x >> 16", "c0.x & 0xFFFFu", 0)}
+            {_pair_1acc("c0.y >> 16", "c0.y & 0xFFFFu", 32)}
+            {_pair_1acc("c0.z >> 16", "c0.z & 0xFFFFu", 64)}
+            {_pair_1acc("c0.w >> 16", "c0.w & 0xFFFFu", 96)}
+            {_pair_1acc("c1.x >> 16", "c1.x & 0xFFFFu", 128)}
+            {_pair_1acc("c1.y >> 16", "c1.y & 0xFFFFu", 160)}
+            {_pair_1acc("c1.z >> 16", "c1.z & 0xFFFFu", 192)}
+            {_pair_1acc("c1.w >> 16", "c1.w & 0xFFFFu", 224)}
+        """
+    else:
+        inner = f"""
+            uint4 c0 = uint4(0u);
+            uint4 c1 = uint4(0u);
+            uint4 c2 = uint4(0u);
+            if (m_valid) {{
+                ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+                const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 3ul) * 32ul + ulong(lane);
+                c0 = p4[0];
+                c1 = p4[32];
+                c2 = p4[64];
+            }}
+            {_pair_1acc("c0.x >> 8", "((c0.x & 0xFFu) << 16) | (c0.y >> 16)", 0)}
+            {_pair_1acc("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", "c0.z & 0xFFFFFFu", 32)}
+            {_pair_1acc("c0.w >> 8", "((c0.w & 0xFFu) << 16) | (c1.x >> 16)", 64)}
+            {_pair_1acc("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", "c1.y & 0xFFFFFFu", 96)}
+            {_pair_1acc("c1.z >> 8", "((c1.z & 0xFFu) << 16) | (c1.w >> 16)", 128)}
+            {_pair_1acc("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", "c2.x & 0xFFFFFFu", 160)}
+            {_pair_1acc("c2.y >> 8", "((c2.y & 0xFFu) << 16) | (c2.z >> 16)", 192)}
+            {_pair_1acc("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", "c2.w & 0xFFFFFFu", 224)}
+        """
+
+    out_offset = (
+        "(ulong(sk) * ulong(batch_b) + ulong(_br)) * ulong(m_rows) + ulong(_row)"
+        if split_k > 1
+        else "ulong(_br) * ulong(m_rows) + ulong(_row)"
+    )
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint pair = sg >> 1;
+        uint half_m = sg & 1u;
+        uint chunk = threadgroup_position_in_grid.x;
+        uint sk = threadgroup_position_in_grid.y;
+        uint m_tiles_total = uint(soa_shape[0]);
+        uint kb_total = uint(soa_shape[1]);
+        uint batch_b = uint(x_shape[0]);
+
+        threadgroup uint4 tg_u4[512]; // 8 KB LUT
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        alignas(16) threadgroup half w_tg[{num_pairs}][2][256];
+        threadgroup half4 x_tg_h4[2][32]; // 512 B shared activation pair
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint kb_per = (kb_total + {split_k}u - 1u) / {split_k}u;
+        uint kb_start = sk * kb_per;
+        uint kb_end = min(kb_start + kb_per, kb_total);
+
+        uint n_cols = kb_total * 256u;
+        uint m_rows = m_tiles_total * 16u;
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        uint x_r = lane >> 2;
+        uint x_c = (lane & 3u) << 2;
+        bool x_valid = (x_r < batch_b);
+        const device half* x_lane_row = x_valid ? (x + ulong(x_r) * ulong(n_cols)) : x;
+        threadgroup half* w_dec_dst = w_tg[pair][half_m];
+        threadgroup half* x_sg0 = reinterpret_cast<threadgroup half*>(x_tg_h4[0]);
+        threadgroup half* x_sg1 = reinterpret_cast<threadgroup half*>(x_tg_h4[1]);
+        threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(w_tg[pair][half_m]);
+
+        for (uint mi = 0u; mi < {mt_per_pair}u; ++mi) {{
+            uint m_tile_base = chunk * {tiles_per_tg}u + mi * {num_pairs}u;
+            if (m_tile_base >= m_tiles_total) break;
+            uint m_tile = m_tile_base + pair;
+            bool m_valid = (m_tile < m_tiles_total);
+
+            metal::simdgroup_float8x8 acc = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            for (uint kb = kb_start; kb < kb_end; ++kb) {{
+                {inner}
+            }}
+
+            if (m_valid) {{
+                metal::simdgroup_store(acc, c_sg, 8ul);
+                metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+                for (uint _i = lane; _i < 64u; _i += 32u) {{
+                    uint _br = _i >> 3;
+                    if (_br < batch_b) {{
+                        uint _row = m_tile * 16u + half_m * 8u + (_i & 7u);
+                        out[{out_offset}] = c_sg[_i] * float(row_alpha[_row]);
+                    }}
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_gemm_smallb_sgmm1acc_{bpw_int}_p{num_pairs}_mt{mt_per_pair}_sk{split_k}",
+        input_names=["x", "soa", "lut", "row_alpha"],
+        output_names=["out"],
+        source=source,
+        header="#include <metal_simdgroup_matrix>\n",
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _get_gemm_small_b_fp32_parity_soa_kernel(bpw_int: int, num_sg: int, mt_per_sg: int = 1, split_k: int = 1):
+    """Wave 4 (K7): Pure-FP32 `l_tile=4` non-MMA SoA dense GEMM (`COASTLINE_VERIFY_FP32_PARITY=1`).
+
+    Uses the EXACT `float2 acc0, acc1` FP32 FMA tree of `L=1` `qwen4_gemv_soa_*_tg8k` across
+    up to 4 tokens per pass, achieving 0.0 ULP bit-exact parity with `L=1` `cquant_gemv_soa`.
+    TG SRAM: strictly 8 KB (LUT only).
+    """
+    assert bpw_int in (200, 300)
+    assert split_k in (1, 2, 4, 8)
+    assert num_sg in (1, 2, 4)
+    assert mt_per_sg in (1, 2, 4)
+    n_threads = num_sg * 32
+    tiles_per_tg = num_sg * mt_per_sg
+
+    def _tile_fp32(n_rows: int):
+        def _fn(u_expr: str, up_expr: Optional[str], col_expr: str) -> str:
+            if bpw_int == 200:
+                up_stmt = f"uint _up = ({up_expr});" if up_expr is not None else "uint _up = metal::simd_shuffle(_u, ushort(prev_lane));"
+                w_dec = f"""
+                    uint _u = ({u_expr});
+                    {up_stmt}
+                    uint _w26 = ((_up & 0x3FFu) << 16) | _u;
+                    float2 w01 = float2(float(tg_lut[(_w26 >> 14) & 0xFFFu]), float(tg_lut[(_w26 >> 12) & 0xFFFu]));
+                    float2 w23 = float2(float(tg_lut[(_w26 >> 10) & 0xFFFu]), float(tg_lut[(_w26 >>  8) & 0xFFFu]));
+                    float2 w45 = float2(float(tg_lut[(_w26 >>  6) & 0xFFFu]), float(tg_lut[(_w26 >>  4) & 0xFFFu]));
+                    float2 w67 = float2(float(tg_lut[(_w26 >>  2) & 0xFFFu]), float(tg_lut[ _w26        & 0xFFFu]));
+                """
+            else:
+                w_dec = f"""
+                    uint _u = ({u_expr});
+                    uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+                    float2 w01 = float2(float(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]),
+                                        float(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)]));
+                    float2 w23 = float2(float(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]),
+                                        float(tg_lut[(_u >> 12) & 0xFFFu]));
+                    float2 w45 = float2(float(tg_lut[(_u >>  9) & 0xFFFu]),
+                                        float(tg_lut[(_u >>  6) & 0xFFFu]));
+                    float2 w67 = float2(float(tg_lut[(_u >>  3) & 0xFFFu]),
+                                        float(tg_lut[ _u        & 0xFFFu]));
+                """
+            row_ops = "\n".join(
+                f"""                {{
+                    float4 _xv0 = *reinterpret_cast<const device float4*>(x{r} + ({col_expr}));
+                    float4 _xv1 = *reinterpret_cast<const device float4*>(x{r} + ({col_expr}) + 4u);
+                    acc0_{r} = metal::fma(w01, _xv0.xy, acc0_{r});
+                    acc1_{r} = metal::fma(w23, _xv0.zw, acc1_{r});
+                    acc0_{r} = metal::fma(w45, _xv1.xy, acc0_{r});
+                    acc1_{r} = metal::fma(w67, _xv1.zw, acc1_{r});
+                }}"""
+                for r in range(n_rows)
+            )
+            return f"""{{
+                {w_dec}
+{row_ops}
+            }}"""
+        return _fn
+
+    def _kb_body(n_rows: int) -> str:
+        fn = _tile_fp32(n_rows)
+        if bpw_int == 200:
+            pairs = [
+                ("c0.x", 0, 16), ("c0.y", 32, 48), ("c0.z", 64, 80), ("c0.w", 96, 112),
+                ("c1.x", 128, 144), ("c1.y", 160, 176), ("c1.z", 192, 208), ("c1.w", 224, 240),
+            ]
+            blocks = "\n".join(
+                f"""{{
+                    uint _p = metal::simd_shuffle({w}, ushort(prev_lane));
+                    {fn(f"{w} >> 16", "_p >> 16", f"k0 + {kh}u")}
+                    {fn(f"{w} & 0xFFFFu", "_p", f"k0 + {kl}u")}
+                }}"""
+                for w, kh, kl in pairs
+            )
+            return f"""
+                ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+                const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 2ul) * 32ul + ulong(lane);
+                uint4 c0 = p4[0]; uint4 c1 = p4[32];
+                uint k0 = kb * 256u + local_c0;
+                {blocks}
+            """
+        tiles = "\n".join([
+            fn("c0.x >> 8", None, "k0 +   0u"),
+            fn("((c0.x & 0xFFu) << 16) | (c0.y >> 16)", None, "k0 +  16u"),
+            fn("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", None, "k0 +  32u"),
+            fn("c0.z & 0xFFFFFFu", None, "k0 +  48u"),
+            fn("c0.w >> 8", None, "k0 +  64u"),
+            fn("((c0.w & 0xFFu) << 16) | (c1.x >> 16)", None, "k0 +  80u"),
+            fn("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", None, "k0 +  96u"),
+            fn("c1.y & 0xFFFFFFu", None, "k0 + 112u"),
+            fn("c1.z >> 8", None, "k0 + 128u"),
+            fn("((c1.z & 0xFFu) << 16) | (c1.w >> 16)", None, "k0 + 144u"),
+            fn("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", None, "k0 + 160u"),
+            fn("c2.x & 0xFFFFFFu", None, "k0 + 176u"),
+            fn("c2.y >> 8", None, "k0 + 192u"),
+            fn("((c2.y & 0xFFu) << 16) | (c2.z >> 16)", None, "k0 + 208u"),
+            fn("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", None, "k0 + 224u"),
+            fn("c2.w & 0xFFFFFFu", None, "k0 + 240u"),
+        ])
+        return f"""
+            ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+            const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 3ul) * 32ul + ulong(lane);
+            uint4 c0 = p4[0]; uint4 c1 = p4[32]; uint4 c2 = p4[64];
+            uint k0 = kb * 256u + local_c0;
+            {tiles}
+        """
+
+    def _out_off(b_expr: str) -> str:
+        if split_k > 1:
+            return f"(ulong(sk) * ulong(batch_b) + ulong({b_expr})) * ulong(m_rows) + ulong(row)"
+        return f"ulong({b_expr}) * ulong(m_rows) + ulong(row)"
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint chunk = threadgroup_position_in_grid.x;
+        uint sk = threadgroup_position_in_grid.y;
+        uint m_tiles_total = uint(soa_shape[0]);
+        uint kb_total = uint(soa_shape[1]);
+        uint batch_b = uint(x_shape[0]);
+
+        threadgroup uint4 tg_u4[512]; // 8 KB LUT ONLY
+        const threadgroup half* tg_lut = reinterpret_cast<const threadgroup half*>(tg_u4);
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
+        for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint kb_per = (kb_total + {split_k}u - 1u) / {split_k}u;
+        uint kb_start = sk * kb_per;
+        uint kb_end = min(kb_start + kb_per, kb_total);
+
+        uint n_cols = kb_total * 256u;
+        uint m_rows = m_tiles_total * 16u;
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+
+        for (uint mi = 0u; mi < {mt_per_sg}u; ++mi) {{
+            uint m_tile = chunk * {tiles_per_tg}u + mi * {num_sg}u + sg;
+            if (m_tile >= m_tiles_total) break;
+            uint row = m_tile * 16u + local_r;
+            float alpha = float(row_alpha[row]);
+
+            for (uint b0 = 0u; b0 < batch_b; b0 += 4u) {{
+                uint rem = batch_b - b0;
+                if (rem <= 2u) {{
+                    const device float* x0 = x + ulong(b0) * ulong(n_cols);
+                    const device float* x1 = x + ulong((rem == 2u) ? (b0 + 1u) : b0) * ulong(n_cols);
+                    float2 acc0_0 = float2(0.0f), acc1_0 = float2(0.0f);
+                    float2 acc0_1 = float2(0.0f), acc1_1 = float2(0.0f);
+                    for (uint kb = kb_start; kb < kb_end; ++kb) {{
+                        {_kb_body(2)}
+                    }}
+                    float2 _as0 = acc0_0 + acc1_0;
+                    float s0 = _as0.x + _as0.y;
+                    s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                    if ((lane & 1u) == 0u) out[{_out_off("b0")}] = s0 * alpha;
+                    if (rem == 2u) {{
+                        float2 _as1 = acc0_1 + acc1_1;
+                        float s1 = _as1.x + _as1.y;
+                        s1 += metal::simd_shuffle_xor(s1, ushort(1));
+                        if ((lane & 1u) == 0u) out[{_out_off("b0 + 1u")}] = s1 * alpha;
+                    }}
+                }} else {{
+                    const device float* x0 = x + ulong(b0) * ulong(n_cols);
+                    const device float* x1 = x + ulong(b0 + 1u) * ulong(n_cols);
+                    const device float* x2 = x + ulong(b0 + 2u) * ulong(n_cols);
+                    const device float* x3 = x + ulong((rem >= 4u) ? (b0 + 3u) : b0) * ulong(n_cols);
+                    float2 acc0_0 = float2(0.0f), acc1_0 = float2(0.0f);
+                    float2 acc0_1 = float2(0.0f), acc1_1 = float2(0.0f);
+                    float2 acc0_2 = float2(0.0f), acc1_2 = float2(0.0f);
+                    float2 acc0_3 = float2(0.0f), acc1_3 = float2(0.0f);
+                    for (uint kb = kb_start; kb < kb_end; ++kb) {{
+                        {_kb_body(4)}
+                    }}
+                    float2 _as0 = acc0_0 + acc1_0; float s0 = _as0.x + _as0.y;
+                    s0 += metal::simd_shuffle_xor(s0, ushort(1));
+                    if ((lane & 1u) == 0u) out[{_out_off("b0")}] = s0 * alpha;
+                    float2 _as1 = acc0_1 + acc1_1; float s1 = _as1.x + _as1.y;
+                    s1 += metal::simd_shuffle_xor(s1, ushort(1));
+                    if ((lane & 1u) == 0u) out[{_out_off("b0 + 1u")}] = s1 * alpha;
+                    float2 _as2 = acc0_2 + acc1_2; float s2 = _as2.x + _as2.y;
+                    s2 += metal::simd_shuffle_xor(s2, ushort(1));
+                    if ((lane & 1u) == 0u) out[{_out_off("b0 + 2u")}] = s2 * alpha;
+                    if (rem >= 4u) {{
+                        float2 _as3 = acc0_3 + acc1_3; float s3 = _as3.x + _as3.y;
+                        s3 += metal::simd_shuffle_xor(s3, ushort(1));
+                        if ((lane & 1u) == 0u) out[{_out_off("b0 + 3u")}] = s3 * alpha;
+                    }}
+                }}
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_gemm_smallb_fp32par_{bpw_int}_sg{num_sg}_mt{mt_per_sg}_sk{split_k}",
+        input_names=["x", "soa", "lut", "row_alpha"],
+        output_names=["out"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
 def cquant_gemm_small_b_soa(
     x_rot: mx.array,
     soa: mx.array,
@@ -1332,13 +1755,22 @@ def cquant_gemm_small_b_soa(
     n: int,
     bpw: float,
     num_sg: int = 2,
+    *,
+    split_k: Optional[int] = None,
+    return_partials: bool = False,
 ) -> mx.array:
-    """Weight-stationary TG8K + hardware simdgroup_half8x8 MMA GEMM for 2 <= B <= 8 -> FP32 `(*batch, m)`."""
+    """Weight-stationary TG8K SoA GEMM for `1 <= B <= 8` -> FP32 `(*batch, m)` (or `[sk, B, m]` when `return_partials=True` and `sk > 1`).
+
+    Supports:
+      - Safe clamped FP16 activation conversion (`_safe_fp16_cast`).
+      - Optional `split_k in {1, 2, 4, 8}` and `return_partials=True` for fused downstream Split-K reduce.
+      - Benchmark-gated `COASTLINE_VERIFY_FP32_PARITY=1` (pure-FP32 `l_tile=4` non-MMA bit-exact with `L=1`).
+      - Benchmark-gated `COASTLINE_QWEN4_SMALLB_1ACC=1` (1-acc/SG cooperative Apple7 MMA).
+    """
     orig_shape = x_rot.shape
     b = x_rot.size // n
-    assert 2 <= b <= 8
+    assert 1 <= b <= 8, f"Expected 1 <= B <= 8, got B={b}"
     x_2d = x_rot.reshape(b, n)
-    x_h = x_2d if x_2d.dtype == mx.float16 else x_2d.astype(mx.float16)
     lut_h = lut if lut.dtype == mx.float16 else lut.astype(mx.float16)
     ra_h = row_alpha if row_alpha.dtype == mx.float16 else row_alpha.astype(mx.float16)
     bpw_int = int(round(float(bpw) * 100))
@@ -1348,29 +1780,819 @@ def cquant_gemm_small_b_soa(
     # against 8 KB LUT amortization (mt_per_sg=4 ONLY for tiny-K like HC_up 8192x256).
     # For kb_total >= 4 (GDN, QSA, LM Head), mt_per_sg=1 maximizes TG wave occupancy.
     if mt <= 32 and kb_total >= 16:
-        eff_sg, mt_per_sg, sk = 2, 1, 4
+        eff_sg, mt_per_sg, sk_auto = 2, 1, 4
     elif mt <= 16:
-        eff_sg, mt_per_sg, sk = 1, 1, 2 if kb_total >= 4 else 1
+        eff_sg, mt_per_sg, sk_auto = 1, 1, 2 if kb_total >= 4 else 1
     elif mt >= 128 and kb_total <= 2:
-        eff_sg, mt_per_sg, sk = 4, 4, 1
+        eff_sg, mt_per_sg, sk_auto = 4, 4, 1
     elif mt >= 128:
-        eff_sg, mt_per_sg, sk = 4, 1, 1
+        eff_sg, mt_per_sg, sk_auto = 4, 1, 1
     else:
-        eff_sg, mt_per_sg, sk = max(2, min(int(num_sg), 4)), 1, 1
-    k = _get_gemm_small_b_sgmm_soa_kernel(bpw_int, eff_sg, mt_per_sg, sk)
-    tiles_per_tg = eff_sg * mt_per_sg
-    n_tg_x = (mt + tiles_per_tg - 1) // tiles_per_tg
+        eff_sg, mt_per_sg, sk_auto = max(2, min(int(num_sg), 4)), 1, 1
+
+    use_fp32_parity = verify_fp32_parity_enabled()
+    if split_k is not None:
+        req_sk = min(int(split_k), kb_total)
+        sk = 1
+        for cand in (8, 4, 2, 1):
+            if cand <= req_sk:
+                sk = cand
+                break
+    elif use_fp32_parity and not return_partials:
+        # Match L=1 cquant_gemv_soa(..., split_k=1) bit-for-bit without Split-K reassociation.
+        sk = 1
+    else:
+        sk = sk_auto
+
     out_shape = (sk, b, m) if sk > 1 else (b, m)
-    out = k(
-        inputs=[x_h, soa, lut_h, ra_h],
-        grid=(n_tg_x * eff_sg * 32, sk, 1),
-        threadgroup=(eff_sg * 32, 1, 1),
-        output_shapes=[out_shape],
-        output_dtypes=[mx.float32],
-    )[0]
+    if use_fp32_parity:
+        x_f32 = x_2d if x_2d.dtype == mx.float32 else x_2d.astype(mx.float32)
+        k = _get_gemm_small_b_fp32_parity_soa_kernel(bpw_int, eff_sg, mt_per_sg, sk)
+        tiles_per_tg = eff_sg * mt_per_sg
+        n_tg_x = (mt + tiles_per_tg - 1) // tiles_per_tg
+        out = k(
+            inputs=[x_f32, soa, lut_h, ra_h],
+            grid=(n_tg_x * eff_sg * 32, sk, 1),
+            threadgroup=(eff_sg * 32, 1, 1),
+            output_shapes=[out_shape],
+            output_dtypes=[mx.float32],
+        )[0]
+    elif qwen4_smallb_1acc_enabled():
+        x_h = _safe_fp16_cast(x_2d)
+        num_pairs = 2 if eff_sg >= 2 else 1
+        mt_per_pair = mt_per_sg
+        k = _get_gemm_small_b_sgmm_1acc_soa_kernel(bpw_int, num_pairs, mt_per_pair, sk)
+        tiles_per_tg = num_pairs * mt_per_pair
+        n_tg_x = (mt + tiles_per_tg - 1) // tiles_per_tg
+        eff_threads = num_pairs * 2 * 32
+        out = k(
+            inputs=[x_h, soa, lut_h, ra_h],
+            grid=(n_tg_x * eff_threads, sk, 1),
+            threadgroup=(eff_threads, 1, 1),
+            output_shapes=[out_shape],
+            output_dtypes=[mx.float32],
+        )[0]
+    else:
+        x_h = _safe_fp16_cast(x_2d)
+        k = _get_gemm_small_b_sgmm_soa_kernel(bpw_int, eff_sg, mt_per_sg, sk)
+        tiles_per_tg = eff_sg * mt_per_sg
+        n_tg_x = (mt + tiles_per_tg - 1) // tiles_per_tg
+        out = k(
+            inputs=[x_h, soa, lut_h, ra_h],
+            grid=(n_tg_x * eff_sg * 32, sk, 1),
+            threadgroup=(eff_sg * 32, 1, 1),
+            output_shapes=[out_shape],
+            output_dtypes=[mx.float32],
+        )[0]
+
     if sk > 1:
+        if return_partials:
+            return out
         out = mx.sum(out, axis=0)
     return out.reshape(*orig_shape[:-1], m)
+
+
+# ==============================================================================
+# 4b. Wave 4 (K1): 2-Stage Fused Greedy LM-Head Top-2 Argmax (1 <= B <= 16, 3.00 bpw)
+# ==============================================================================
+
+_LM_HEAD_ARGMAX_HEADER = r"""
+#include <metal_simdgroup_matrix>
+
+inline bool coastline_is_nan_f32(float x) {
+    return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+inline bool coastline_argmax_better(
+    float cur_val,
+    uint cur_idx,
+    float best_val,
+    uint best_idx
+) {
+    if (cur_idx == 0xFFFFFFFFu) {
+        return false;
+    }
+    if (best_idx == 0xFFFFFFFFu) {
+        return true;
+    }
+    bool cur_nan = coastline_is_nan_f32(cur_val);
+    bool best_nan = coastline_is_nan_f32(best_val);
+    if (cur_nan) {
+        return (!best_nan) || (cur_idx < best_idx);
+    }
+    if (best_nan) {
+        return false;
+    }
+    return (cur_val > best_val) || ((cur_val == best_val) && (cur_idx < best_idx));
+}
+
+inline void coastline_top2_insert(
+    thread float& v1,
+    thread uint& i1,
+    thread float& v2,
+    thread uint& i2,
+    float v,
+    uint idx
+) {
+    if (idx == 0xFFFFFFFFu || idx == i1 || idx == i2) {
+        return;
+    }
+    if (coastline_argmax_better(v, idx, v1, i1)) {
+        v2 = v1;
+        i2 = i1;
+        v1 = v;
+        i1 = idx;
+    } else if (coastline_argmax_better(v, idx, v2, i2)) {
+        v2 = v;
+        i2 = idx;
+    }
+}
+"""
+
+_LM_HEAD_BOUNDS_CACHE: Dict[int, mx.array] = {}
+
+
+def _get_lm_head_bounds_u32(valid_vocab: int) -> mx.array:
+    arr = _LM_HEAD_BOUNDS_CACHE.get(valid_vocab)
+    if arr is None:
+        arr = mx.array([int(valid_vocab)], dtype=mx.uint32)
+        _LM_HEAD_BOUNDS_CACHE[valid_vocab] = arr
+    return arr
+
+
+@functools.lru_cache(maxsize=1)
+def _get_lm_head_argmax_top2_l1_kernel():
+    """Stage 1 (`L=1`): 3.00-bpw `tg8k` pack6 GEMV + in-register top-2 reduction (`num_sg=4, 64 rows/TG`).
+
+    Aliases dead 8 KB `tg_lut_u4` for cross-SG reduction (exact 8 KB TG SRAM total).
+    Emits `(tile_v1 [1, n_tg], tile_i1 [1, n_tg], tile_v2 [1, n_tg])` (46.6 KB for Qwen4).
+    """
+    def _t300_up(u_expr: str, up_expr: str, col_expr: str) -> str:
+        return f"""{{
+            uint _u = ({u_expr});
+            uint _up = ({up_expr});
+            float4 _xv0 = *reinterpret_cast<const device float4*>(x_row + ({col_expr}));
+            float4 _xv1 = *reinterpret_cast<const device float4*>(x_row + ({col_expr}) + 4u);
+            acc0 = metal::fma(float2(float(tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)]),
+                                     float(tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)])), _xv0.xy, acc0);
+            acc1 = metal::fma(float2(float(tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)]),
+                                     float(tg_lut[(_u >> 12) & 0xFFFu])), _xv0.zw, acc1);
+            acc0 = metal::fma(float2(float(tg_lut[(_u >>  9) & 0xFFFu]),
+                                     float(tg_lut[(_u >>  6) & 0xFFFu])), _xv1.xy, acc0);
+            acc1 = metal::fma(float2(float(tg_lut[(_u >>  3) & 0xFFFu]),
+                                     float(tg_lut[ _u        & 0xFFFu])), _xv1.zw, acc1);
+        }}"""
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x; // 0..127
+        uint sg = tid >> 5;                          // 0..3
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint tg_x = threadgroup_position_in_grid.x;
+        uint valid_vocab = bounds[0];
+        uint tg_row_base = tg_x * 64u;
+        if (tg_row_base >= valid_vocab) {{
+            if (tid == 0u) {{
+                tile_v1[tg_x] = as_type<float>(0xFF800000u);
+                tile_i1[tg_x] = 0xFFFFFFFFu;
+                tile_v2[tg_x] = as_type<float>(0xFF800000u);
+            }}
+            return;
+        }}
+
+        uint m_tiles_total = uint(soa_shape[0]);
+        uint kb_total = uint(soa_shape[1]);
+        uint m_tile = tg_x * 4u + sg;
+
+        threadgroup uint4 tg_lut_u4[512]; // 8 KB LUT, aliased for SG reduction after K-loop
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_lut_u4);
+        const device uint4* lut_v4 = reinterpret_cast<const device uint4*>(lut);
+        for (uint idx = tid; idx < 512u; idx += 128u) {{
+            tg_lut_u4[idx] = lut_v4[idx];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float v1 = as_type<float>(0xFF800000u);
+        uint  i1 = 0xFFFFFFFFu;
+        float v2 = as_type<float>(0xFF800000u);
+        uint  i2 = 0xFFFFFFFFu;
+
+        if (m_tile < m_tiles_total) {{
+            uint local_r = lane >> 1;
+            uint local_c0 = (lane & 1u) << 3;
+            const device float* x_row = x;
+            float2 acc0 = float2(0.0f);
+            float2 acc1 = float2(0.0f);
+
+            for (uint kb = 0u; kb < kb_total; ++kb) {{
+                ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+                const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 3ul) * 32ul + ulong(lane);
+                uint4 c0 = p4[0];
+                uint4 c1 = p4[32];
+                uint4 c2 = p4[64];
+                uint k0 = kb * 256u + local_c0;
+                uint _p0 = metal::simd_shuffle(((c0.x >> 8) & 0x1FFu) | (((c0.y >> 16) & 0x1FFu) << 9) | ((((c0.y & 1u) << 8) | (c0.z >> 24)) << 18), ushort(prev_lane));
+                uint _p1 = metal::simd_shuffle((c0.z & 0x1FFu) | (((c0.w >> 8) & 0x1FFu) << 9) | (((c1.x >> 16) & 0x1FFu) << 18), ushort(prev_lane));
+                uint _p2 = metal::simd_shuffle((((c1.x & 1u) << 8) | (c1.y >> 24)) | ((c1.y & 0x1FFu) << 9) | (((c1.z >> 8) & 0x1FFu) << 18), ushort(prev_lane));
+                uint _p3 = metal::simd_shuffle(((c1.w >> 16) & 0x1FFu) | ((((c1.w & 1u) << 8) | (c2.x >> 24)) << 9) | ((c2.x & 0x1FFu) << 18), ushort(prev_lane));
+                uint _p4 = metal::simd_shuffle(((c2.y >> 8) & 0x1FFu) | (((c2.z >> 16) & 0x1FFu) << 9) | ((((c2.z & 1u) << 8) | (c2.w >> 24)) << 18), ushort(prev_lane));
+                uint _p5 = metal::simd_shuffle(c2.w & 0x1FFu, ushort(prev_lane));
+                {_t300_up("c0.x >> 8",                              "_p0",       "k0 +   0u")}
+                {_t300_up("((c0.x & 0xFFu) << 16) | (c0.y >> 16)",  "_p0 >> 9",  "k0 +  16u")}
+                {_t300_up("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", "_p0 >> 18", "k0 +  32u")}
+                {_t300_up("c0.z & 0xFFFFFFu",                       "_p1",       "k0 +  48u")}
+                {_t300_up("c0.w >> 8",                              "_p1 >> 9",  "k0 +  64u")}
+                {_t300_up("((c0.w & 0xFFu) << 16) | (c1.x >> 16)",  "_p1 >> 18", "k0 +  80u")}
+                {_t300_up("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", "_p2",       "k0 +  96u")}
+                {_t300_up("c1.y & 0xFFFFFFu",                       "_p2 >> 9",  "k0 + 112u")}
+                {_t300_up("c1.z >> 8",                              "_p2 >> 18", "k0 + 128u")}
+                {_t300_up("((c1.z & 0xFFu) << 16) | (c1.w >> 16)",  "_p3",       "k0 + 144u")}
+                {_t300_up("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", "_p3 >> 9",  "k0 + 160u")}
+                {_t300_up("c2.x & 0xFFFFFFu",                       "_p3 >> 18", "k0 + 176u")}
+                {_t300_up("c2.y >> 8",                              "_p4",       "k0 + 192u")}
+                {_t300_up("((c2.y & 0xFFu) << 16) | (c2.z >> 16)",  "_p4 >> 9",  "k0 + 208u")}
+                {_t300_up("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", "_p4 >> 18", "k0 + 224u")}
+                {_t300_up("c2.w & 0xFFFFFFu",                       "_p5",       "k0 + 240u")}
+            }}
+
+            float2 _as = acc0 + acc1;
+            float acc = _as.x + _as.y;
+            acc += metal::simd_shuffle_xor(acc, ushort(1));
+            if ((lane & 1u) == 0u) {{
+                uint row = m_tile * 16u + local_r;
+                if (row < valid_vocab) {{
+                    v1 = acc * float(row_alpha[row]);
+                    i1 = row;
+                }}
+            }}
+        }}
+
+        // Intra-SG top-2 reduction across the 16 even lanes -> lane 0
+        #pragma unroll
+        for (ushort offset = 16u; offset >= 2u; offset >>= 1u) {{
+            float ov1 = metal::simd_shuffle_down(v1, offset);
+            uint  oi1 = metal::simd_shuffle_down(i1, offset);
+            float ov2 = metal::simd_shuffle_down(v2, offset);
+            uint  oi2 = metal::simd_shuffle_down(i2, offset);
+            coastline_top2_insert(v1, i1, v2, i2, ov1, oi1);
+            coastline_top2_insert(v1, i1, v2, i2, ov2, oi2);
+        }}
+
+        // Alias dead tg_lut_u4 for 4-SG cross-reduction (0 extra TG SRAM!)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* sg_v1 = reinterpret_cast<threadgroup float*>(tg_lut_u4);
+        threadgroup uint*  sg_i1 = reinterpret_cast<threadgroup uint*>(tg_lut_u4) + 4u;
+        threadgroup float* sg_v2 = reinterpret_cast<threadgroup float*>(tg_lut_u4) + 8u;
+        threadgroup uint*  sg_i2 = reinterpret_cast<threadgroup uint*>(tg_lut_u4) + 12u;
+        if (lane == 0u) {{
+            sg_v1[sg] = v1;
+            sg_i1[sg] = i1;
+            sg_v2[sg] = v2;
+            sg_i2[sg] = i2;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {{
+            float rv1 = (lane < 4u) ? sg_v1[lane] : as_type<float>(0xFF800000u);
+            uint  ri1 = (lane < 4u) ? sg_i1[lane] : 0xFFFFFFFFu;
+            float rv2 = (lane < 4u) ? sg_v2[lane] : as_type<float>(0xFF800000u);
+            uint  ri2 = (lane < 4u) ? sg_i2[lane] : 0xFFFFFFFFu;
+            #pragma unroll
+            for (ushort offset = 2u; offset > 0u; offset >>= 1u) {{
+                float ov1 = metal::simd_shuffle_down(rv1, offset);
+                uint  oi1 = metal::simd_shuffle_down(ri1, offset);
+                float ov2 = metal::simd_shuffle_down(rv2, offset);
+                uint  oi2 = metal::simd_shuffle_down(ri2, offset);
+                coastline_top2_insert(rv1, ri1, rv2, ri2, ov1, oi1);
+                coastline_top2_insert(rv1, ri1, rv2, ri2, ov2, oi2);
+            }}
+            if (lane == 0u) {{
+                tile_v1[tg_x] = rv1;
+                tile_i1[tg_x] = ri1;
+                tile_v2[tg_x] = rv2;
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_lm_head_argmax_top2_300_l1",
+        input_names=["x", "soa", "lut", "row_alpha", "bounds"],
+        output_names=["tile_v1", "tile_i1", "tile_v2"],
+        source=source,
+        header=_LM_HEAD_ARGMAX_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _get_lm_head_argmax_top2_smallb_kernel():
+    """Stage 1 (`2 <= L <= 8`): 3.00-bpw TG8K SGMM + fused 64-row top-2 reduction (`num_sg=4, 3880 TGs`).
+
+    Stores all 4 SGs' `(acc0, acc1)` into `w_tg[4][256]` (512 floats) and reduces 64 rows per token
+    in parallel across 4 SGs with 1 single epilogue barrier. Emits `(B, n_tg_x)` `v1, i1, v2` (372.5 KB for L=8).
+    """
+    def _tile_sgmm(u_expr: str, k_off: int) -> str:
+        return f"""{{
+            uint _u = ({u_expr});
+            uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+            threadgroup half* _wp = w_sg + local_r * 16u + local_c0;
+            _wp[0] = tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)];
+            _wp[1] = tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)];
+            _wp[2] = tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)];
+            _wp[3] = tg_lut[(_u >> 12) & 0xFFFu];
+            _wp[4] = tg_lut[(_u >>  9) & 0xFFFu];
+            _wp[5] = tg_lut[(_u >>  6) & 0xFFFu];
+            _wp[6] = tg_lut[(_u >>  3) & 0xFFFu];
+            _wp[7] = tg_lut[ _u        & 0xFFFu];
+            *reinterpret_cast<threadgroup half4*>(x_sg + x_r * 16u + x_c) = x_valid
+                ? *reinterpret_cast<const device half4*>(x_lane_row + ulong(kb * 256u + {k_off}u + x_c))
+                : half4(half(0.0f));
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+            metal::simdgroup_half8x8 xa, wb0, wb1;
+            metal::simdgroup_load(xa,  x_sg + 0u,   16ul);
+            metal::simdgroup_load(wb0, w_sg + 0u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb1, w_sg + 128u, 16ul, ulong2(0, 0), true);
+            metal::simdgroup_multiply_accumulate(acc0, xa, wb0, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa, wb1, acc1);
+            metal::simdgroup_load(xa,  x_sg + 8u,   16ul);
+            metal::simdgroup_load(wb0, w_sg + 8u,   16ul, ulong2(0, 0), true);
+            metal::simdgroup_load(wb1, w_sg + 136u, 16ul, ulong2(0, 0), true);
+            metal::simdgroup_multiply_accumulate(acc0, xa, wb0, acc0);
+            metal::simdgroup_multiply_accumulate(acc1, xa, wb1, acc1);
+            metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }}"""
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x; // 0..127
+        uint sg = tid >> 5;                          // 0..3
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint tg_x = threadgroup_position_in_grid.x;
+        uint m_tiles_total = uint(soa_shape[0]);
+        uint kb_total = uint(soa_shape[1]);
+        uint batch_b = uint(x_shape[0]);
+        uint valid_vocab = bounds[0];
+        uint n_tg_x = (m_tiles_total + 3u) >> 2;
+        uint tg_row_base = tg_x * 64u;
+
+        if (tg_row_base >= valid_vocab) {{
+            if (tid < batch_b) {{
+                ulong off = ulong(tid) * ulong(n_tg_x) + ulong(tg_x);
+                tile_v1[off] = as_type<float>(0xFF800000u);
+                tile_i1[off] = 0xFFFFFFFFu;
+                tile_v2[off] = as_type<float>(0xFF800000u);
+            }}
+            return;
+        }}
+
+        threadgroup uint4 tg_u4[512]; // 8 KB LUT
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        alignas(16) threadgroup half w_tg[4][256]; // 2 KB (also 512 floats for epilogue!)
+        threadgroup half4 x_tg_h4[4][32];          // 1 KB
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
+        for (uint idx = tid; idx < 512u; idx += 128u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint n_cols = kb_total * 256u;
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        uint x_r = lane >> 2;
+        uint x_c = (lane & 3u) << 2;
+        bool x_valid = (x_r < batch_b);
+        const device half* x_lane_row = x_valid ? (x + ulong(x_r) * ulong(n_cols)) : x;
+        threadgroup half* w_sg = w_tg[sg];
+        threadgroup half* x_sg = reinterpret_cast<threadgroup half*>(x_tg_h4[sg]);
+        threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(w_sg);
+
+        uint m_tile = tg_x * 4u + sg;
+        if (m_tile < m_tiles_total) {{
+            metal::simdgroup_float8x8 acc0 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            metal::simdgroup_float8x8 acc1 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            for (uint kb = 0u; kb < kb_total; ++kb) {{
+                ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+                const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 3ul) * 32ul + ulong(lane);
+                uint4 c0 = p4[0];
+                uint4 c1 = p4[32];
+                uint4 c2 = p4[64];
+                {_tile_sgmm("c0.x >> 8", 0)}
+                {_tile_sgmm("((c0.x & 0xFFu) << 16) | (c0.y >> 16)", 16)}
+                {_tile_sgmm("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", 32)}
+                {_tile_sgmm("c0.z & 0xFFFFFFu", 48)}
+                {_tile_sgmm("c0.w >> 8", 64)}
+                {_tile_sgmm("((c0.w & 0xFFu) << 16) | (c1.x >> 16)", 80)}
+                {_tile_sgmm("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", 96)}
+                {_tile_sgmm("c1.y & 0xFFFFFFu", 112)}
+                {_tile_sgmm("c1.z >> 8", 128)}
+                {_tile_sgmm("((c1.z & 0xFFu) << 16) | (c1.w >> 16)", 144)}
+                {_tile_sgmm("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", 160)}
+                {_tile_sgmm("c2.x & 0xFFFFFFu", 176)}
+                {_tile_sgmm("c2.y >> 8", 192)}
+                {_tile_sgmm("((c2.y & 0xFFu) << 16) | (c2.z >> 16)", 208)}
+                {_tile_sgmm("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", 224)}
+                {_tile_sgmm("c2.w & 0xFFFFFFu", 240)}
+            }}
+
+            metal::simdgroup_store(acc0, c_sg, 8ul);
+            metal::simdgroup_store(acc1, c_sg + 64u, 8ul);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const threadgroup float* all_c = reinterpret_cast<const threadgroup float*>(w_tg);
+        uint row_a = tg_row_base + lane;
+        uint row_b = tg_row_base + lane + 32u;
+        float alpha_a = (row_a < valid_vocab) ? float(row_alpha[row_a]) : 0.0f;
+        float alpha_b = (row_b < valid_vocab) ? float(row_alpha[row_b]) : 0.0f;
+        uint c_off_a = (lane >> 4) * 128u + ((lane >> 3) & 1u) * 64u + (lane & 7u);
+        uint c_off_b = ((lane + 32u) >> 4) * 128u + (((lane + 32u) >> 3) & 1u) * 64u + (lane & 7u);
+
+        for (uint tok = sg; tok < batch_b; tok += 4u) {{
+            float v1 = as_type<float>(0xFF800000u);
+            uint  i1 = 0xFFFFFFFFu;
+            float v2 = as_type<float>(0xFF800000u);
+            uint  i2 = 0xFFFFFFFFu;
+            if (row_a < valid_vocab) {{
+                coastline_top2_insert(v1, i1, v2, i2, all_c[c_off_a + tok * 8u] * alpha_a, row_a);
+            }}
+            if (row_b < valid_vocab) {{
+                coastline_top2_insert(v1, i1, v2, i2, all_c[c_off_b + tok * 8u] * alpha_b, row_b);
+            }}
+            #pragma unroll
+            for (ushort offset = 16u; offset > 0u; offset >>= 1u) {{
+                float ov1 = metal::simd_shuffle_down(v1, offset);
+                uint  oi1 = metal::simd_shuffle_down(i1, offset);
+                float ov2 = metal::simd_shuffle_down(v2, offset);
+                uint  oi2 = metal::simd_shuffle_down(i2, offset);
+                coastline_top2_insert(v1, i1, v2, i2, ov1, oi1);
+                coastline_top2_insert(v1, i1, v2, i2, ov2, oi2);
+            }}
+            if (lane == 0u) {{
+                ulong off = ulong(tok) * ulong(n_tg_x) + ulong(tg_x);
+                tile_v1[off] = v1;
+                tile_i1[off] = i1;
+                tile_v2[off] = v2;
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_lm_head_argmax_top2_300_smallb",
+        input_names=["x", "soa", "lut", "row_alpha", "bounds"],
+        output_names=["tile_v1", "tile_i1", "tile_v2"],
+        source=source,
+        header=_LM_HEAD_ARGMAX_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _get_lm_head_argmax_top2_l16_kernel():
+    """Stage 1 (`9 <= L <= 16`): 4 SGs cooperate on 2 `m_tile`s (32 rows/TG, 7,760 tiles for Qwen4).
+
+    SG 0 & SG 2 compute `tok 0..7` for `m_local=0, 1`; SG 1 & SG 3 compute `tok 8..15` for `m_local=0, 1`.
+    Double-pumped K-pair decode means each weight tile is decoded ONCE across the TG with <= 2 accs/SG
+    and strictly 11.0 KB TG SRAM. Emits `(B, n_tg_x)` `v1, i1, v2`.
+    """
+    def _pair_l16(u_even: str, u_odd: str, k_even: int) -> str:
+        return f"""{{
+            if (m_valid) {{
+                uint _u = (k_sub == 0u) ? ({u_even}) : ({u_odd});
+                uint _up = metal::simd_shuffle(_u, ushort(prev_lane));
+                threadgroup half* _wp = w_dec_dst + local_r * 16u + local_c0;
+                _wp[0] = tg_lut[((_up & 0x1FFu) << 3) | (_u >> 21)];
+                _wp[1] = tg_lut[((_up & 0x3Fu) << 6) | ((_u >> 18) & 0x3Fu)];
+                _wp[2] = tg_lut[((_up & 0x7u) << 9) | ((_u >> 15) & 0x1FFu)];
+                _wp[3] = tg_lut[(_u >> 12) & 0xFFFu];
+                _wp[4] = tg_lut[(_u >>  9) & 0xFFFu];
+                _wp[5] = tg_lut[(_u >>  6) & 0xFFFu];
+                _wp[6] = tg_lut[(_u >>  3) & 0xFFFu];
+                _wp[7] = tg_lut[ _u        & 0xFFFu];
+            }}
+            x_tg_h4[x_load_tok_half][x_load_k_sub][lane] = x_load_valid
+                ? *reinterpret_cast<const device half4*>(x_load_ptr + ulong(kb * 256u + {k_even}u + x_load_k_sub * 16u + x_load_c))
+                : half4(half(0.0f));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (m_valid) {{
+                threadgroup half* _w0 = w_tg[m_local][0];
+                threadgroup half* _w1 = w_tg[m_local][1];
+                metal::simdgroup_half8x8 xa, wb0, wb1;
+                // Sub-tile 0 (k_even)
+                metal::simdgroup_load(xa,  x_mma0 + 0u,  16ul);
+                metal::simdgroup_load(wb0, _w0 + 0u,     16ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb1, _w0 + 128u,   16ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc0, xa, wb0, acc0);
+                metal::simdgroup_multiply_accumulate(acc1, xa, wb1, acc1);
+                metal::simdgroup_load(xa,  x_mma0 + 8u,  16ul);
+                metal::simdgroup_load(wb0, _w0 + 8u,     16ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb1, _w0 + 136u,   16ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc0, xa, wb0, acc0);
+                metal::simdgroup_multiply_accumulate(acc1, xa, wb1, acc1);
+                // Sub-tile 1 (k_odd)
+                metal::simdgroup_load(xa,  x_mma1 + 0u,  16ul);
+                metal::simdgroup_load(wb0, _w1 + 0u,     16ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb1, _w1 + 128u,   16ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc0, xa, wb0, acc0);
+                metal::simdgroup_multiply_accumulate(acc1, xa, wb1, acc1);
+                metal::simdgroup_load(xa,  x_mma1 + 8u,  16ul);
+                metal::simdgroup_load(wb0, _w1 + 8u,     16ul, ulong2(0, 0), true);
+                metal::simdgroup_load(wb1, _w1 + 136u,   16ul, ulong2(0, 0), true);
+                metal::simdgroup_multiply_accumulate(acc0, xa, wb0, acc0);
+                metal::simdgroup_multiply_accumulate(acc1, xa, wb1, acc1);
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}"""
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x; // 0..127
+        uint sg = tid >> 5;                          // 0..3
+        uint lane = tid & 31u;
+        uint prev_lane = (lane + 31u) & 31u;
+        uint tg_x = threadgroup_position_in_grid.x;
+        uint m_tiles_total = uint(soa_shape[0]);
+        uint kb_total = uint(soa_shape[1]);
+        uint batch_b = uint(x_shape[0]);
+        uint valid_vocab = bounds[0];
+        uint n_tg_x = (m_tiles_total + 1u) >> 1;
+        uint tg_row_base = tg_x * 32u;
+
+        if (tg_row_base >= valid_vocab) {{
+            if (tid < batch_b) {{
+                ulong off = ulong(tid) * ulong(n_tg_x) + ulong(tg_x);
+                tile_v1[off] = as_type<float>(0xFF800000u);
+                tile_i1[off] = 0xFFFFFFFFu;
+                tile_v2[off] = as_type<float>(0xFF800000u);
+            }}
+            return;
+        }}
+
+        threadgroup uint4 tg_u4[512]; // 8 KB LUT
+        threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
+        alignas(16) threadgroup half w_tg[2][2][256]; // 2 KB (also 512 floats for epilogue!)
+        threadgroup half4 x_tg_h4[2][2][32];          // 1 KB ([tok_half][k_sub][32])
+        const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
+        for (uint idx = tid; idx < 512u; idx += 128u) tg_u4[idx] = s4[idx];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint n_cols = kb_total * 256u;
+        uint m_local = sg >> 1;   // 0 for SG 0,1; 1 for SG 2,3
+        uint tok_half = sg & 1u;  // 0 for tok 0..7 (SG 0,2); 1 for tok 8..15 (SG 1,3)
+        uint k_sub = tok_half;    // SG 0,2 decode k_even; SG 1,3 decode k_odd
+        uint m_tile = tg_x * 2u + m_local;
+        bool m_valid = (m_tile < m_tiles_total);
+
+        uint local_r = lane >> 1;
+        uint local_c0 = (lane & 1u) << 3;
+        uint x_load_tok_half = sg & 1u;
+        uint x_load_k_sub = sg >> 1;
+        uint x_load_row = x_load_tok_half * 8u + (lane >> 2);
+        uint x_load_c = (lane & 3u) << 2;
+        bool x_load_valid = (x_load_row < batch_b);
+        const device half* x_load_ptr = x_load_valid ? (x + ulong(x_load_row) * ulong(n_cols)) : x;
+
+        threadgroup half* w_dec_dst = w_tg[m_local][k_sub];
+        threadgroup half* x_mma0 = reinterpret_cast<threadgroup half*>(x_tg_h4[tok_half][0]);
+        threadgroup half* x_mma1 = reinterpret_cast<threadgroup half*>(x_tg_h4[tok_half][1]);
+
+        metal::simdgroup_float8x8 acc0 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        metal::simdgroup_float8x8 acc1 = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint kb = 0u; kb < kb_total; ++kb) {{
+            uint4 c0 = uint4(0u);
+            uint4 c1 = uint4(0u);
+            uint4 c2 = uint4(0u);
+            if (m_valid) {{
+                ulong blk_idx = ulong(m_tile) * ulong(kb_total) + ulong(kb);
+                const device uint4* p4 = reinterpret_cast<const device uint4*>(soa) + (blk_idx * 3ul) * 32ul + ulong(lane);
+                c0 = p4[0];
+                c1 = p4[32];
+                c2 = p4[64];
+            }}
+            {_pair_l16("c0.x >> 8", "((c0.x & 0xFFu) << 16) | (c0.y >> 16)", 0)}
+            {_pair_l16("((c0.y & 0xFFFFu) << 8) | (c0.z >> 24)", "c0.z & 0xFFFFFFu", 32)}
+            {_pair_l16("c0.w >> 8", "((c0.w & 0xFFu) << 16) | (c1.x >> 16)", 64)}
+            {_pair_l16("((c1.x & 0xFFFFu) << 8) | (c1.y >> 24)", "c1.y & 0xFFFFFFu", 96)}
+            {_pair_l16("c1.z >> 8", "((c1.z & 0xFFu) << 16) | (c1.w >> 16)", 128)}
+            {_pair_l16("((c1.w & 0xFFFFu) << 8) | (c2.x >> 24)", "c2.x & 0xFFFFFFu", 160)}
+            {_pair_l16("c2.y >> 8", "((c2.y & 0xFFu) << 16) | (c2.z >> 16)", 192)}
+            {_pair_l16("((c2.z & 0xFFFFu) << 8) | (c2.w >> 24)", "c2.w & 0xFFFFFFu", 224)}
+        }}
+
+        threadgroup float* all_c = reinterpret_cast<threadgroup float*>(w_tg);
+        if (m_valid) {{
+            threadgroup float* c_sg = all_c + sg * 128u;
+            metal::simdgroup_store(acc0, c_sg, 8ul);
+            metal::simdgroup_store(acc1, c_sg + 64u, 8ul);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint row = tg_row_base + lane;
+        float my_alpha = (row < valid_vocab) ? float(row_alpha[row]) : 0.0f;
+        uint r_m = lane >> 4;
+        uint r_hi = (lane >> 3) & 1u;
+        uint r_lo = lane & 7u;
+
+        for (uint tok = sg; tok < batch_b; tok += 4u) {{
+            uint tok_h = tok >> 3;
+            uint tok_l = tok & 7u;
+            uint src_sg = r_m * 2u + tok_h;
+            float v1 = as_type<float>(0xFF800000u);
+            uint  i1 = 0xFFFFFFFFu;
+            float v2 = as_type<float>(0xFF800000u);
+            uint  i2 = 0xFFFFFFFFu;
+            if (row < valid_vocab) {{
+                v1 = all_c[src_sg * 128u + r_hi * 64u + tok_l * 8u + r_lo] * my_alpha;
+                i1 = row;
+            }}
+            #pragma unroll
+            for (ushort offset = 16u; offset > 0u; offset >>= 1u) {{
+                float ov1 = metal::simd_shuffle_down(v1, offset);
+                uint  oi1 = metal::simd_shuffle_down(i1, offset);
+                float ov2 = metal::simd_shuffle_down(v2, offset);
+                uint  oi2 = metal::simd_shuffle_down(i2, offset);
+                coastline_top2_insert(v1, i1, v2, i2, ov1, oi1);
+                coastline_top2_insert(v1, i1, v2, i2, ov2, oi2);
+            }}
+            if (lane == 0u) {{
+                ulong off = ulong(tok) * ulong(n_tg_x) + ulong(tg_x);
+                tile_v1[off] = v1;
+                tile_i1[off] = i1;
+                tile_v2[off] = v2;
+            }}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_lm_head_argmax_top2_300_l16",
+        input_names=["x", "soa", "lut", "row_alpha", "bounds"],
+        output_names=["tile_v1", "tile_i1", "tile_v2"],
+        source=source,
+        header=_LM_HEAD_ARGMAX_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _get_lm_head_argmax_top2_stage2_kernel():
+    """Stage 2 (`Grid=(256, B, 1), TG=(256, 1, 1)`): exact global top-2 reduction from Stage 1 tile outputs."""
+    source = r"""
+        const uint tid = thread_position_in_threadgroup.x; // 0..255
+        const uint sg = tid >> 5;                          // 0..7
+        const uint lane = tid & 31u;                       // 0..31
+        const uint row = threadgroup_position_in_grid.y;   // 0..B-1
+        const uint n_tiles = uint(tile_v1_shape[1]);
+        const ulong base = ulong(row) * ulong(n_tiles);
+
+        float v1 = as_type<float>(0xFF800000u);
+        uint  i1 = 0xFFFFFFFFu;
+        float v2 = as_type<float>(0xFF800000u);
+        uint  i2 = 0xFFFFFFFFu;
+
+        for (uint p = tid; p < n_tiles; p += 256u) {
+            uint idx1 = tile_i1[base + ulong(p)];
+            if (idx1 != 0xFFFFFFFFu) {
+                float val1 = tile_v1[base + ulong(p)];
+                float val2 = tile_v2[base + ulong(p)];
+                coastline_top2_insert(v1, i1, v2, i2, val1, idx1);
+                coastline_top2_insert(v1, i1, v2, i2, val2, 0x80000000u | p);
+            }
+        }
+
+        #pragma unroll
+        for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+            float ov1 = metal::simd_shuffle_down(v1, offset);
+            uint  oi1 = metal::simd_shuffle_down(i1, offset);
+            float ov2 = metal::simd_shuffle_down(v2, offset);
+            uint  oi2 = metal::simd_shuffle_down(i2, offset);
+            coastline_top2_insert(v1, i1, v2, i2, ov1, oi1);
+            coastline_top2_insert(v1, i1, v2, i2, ov2, oi2);
+        }
+
+        threadgroup float sg_v1[8];
+        threadgroup uint  sg_i1[8];
+        threadgroup float sg_v2[8];
+        threadgroup uint  sg_i2[8];
+        if (lane == 0u) {
+            sg_v1[sg] = v1;
+            sg_i1[sg] = i1;
+            sg_v2[sg] = v2;
+            sg_i2[sg] = i2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            float rv1 = (lane < 8u) ? sg_v1[lane] : as_type<float>(0xFF800000u);
+            uint  ri1 = (lane < 8u) ? sg_i1[lane] : 0xFFFFFFFFu;
+            float rv2 = (lane < 8u) ? sg_v2[lane] : as_type<float>(0xFF800000u);
+            uint  ri2 = (lane < 8u) ? sg_i2[lane] : 0xFFFFFFFFu;
+            #pragma unroll
+            for (ushort offset = 4u; offset > 0u; offset >>= 1u) {
+                float ov1 = metal::simd_shuffle_down(rv1, offset);
+                uint  oi1 = metal::simd_shuffle_down(ri1, offset);
+                float ov2 = metal::simd_shuffle_down(rv2, offset);
+                uint  oi2 = metal::simd_shuffle_down(ri2, offset);
+                coastline_top2_insert(rv1, ri1, rv2, ri2, ov1, oi1);
+                coastline_top2_insert(rv1, ri1, rv2, ri2, ov2, oi2);
+            }
+            if (lane == 0u) {
+                top1_idx[row] = ri1;
+                top1_val[row] = rv1;
+                top2_val[row] = rv2;
+            }
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="qwen4_lm_head_argmax_top2_stage2",
+        input_names=["tile_v1", "tile_i1", "tile_v2"],
+        output_names=["top1_idx", "top1_val", "top2_val"],
+        source=source,
+        header=_LM_HEAD_ARGMAX_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def cquant_lm_head_argmax_top2_soa(
+    x_rot: mx.array,
+    soa: mx.array,
+    lut: mx.array,
+    row_alpha: mx.array,
+    m: int,
+    n: int,
+    *,
+    valid_vocab: Optional[int] = None,
+    bpw: float = 3.0,
+) -> Tuple[mx.array, mx.array, mx.array]:
+    """2-stage fused 3.00-bpw SoA LM head returning `(top1_idx [B] uint32, top1_val [B] float32, top2_val [B] float32)`.
+
+    Eliminates materializing `[B, 248320]` logits in DRAM while masking `row < valid_vocab`
+    in-register and preserving exact tie/NaN/top-2 bit-parity with dense `cquant_gemv_soa`
+    (`L=1`) / `cquant_gemm_small_b_soa` (`L=2..16`) + `parallel_argmax_top2`.
+
+    Args:
+        x_rot: `(*batch, n)` rotated hidden states (`1 <= B <= 16`).
+        soa: `[m // 16, n // 256, ...]` 3.00-bpw lane-disjoint SoA weights.
+        lut: `[4096]` FP16 LUT.
+        row_alpha: `[m]` FP16 row scale vector.
+        m: Full padded vocab size (multiple of 16, e.g. `248320`).
+        n: Hidden dimension (multiple of 256, e.g. `2048`).
+        valid_vocab: Optional active vocab size (`<= m`, e.g. `248077` for Qwen4). Defaults to `m`.
+        bpw: Must be `3.0` (`300`).
+
+    Returns:
+        `(top1_idx [B] uint32, top1_val [B] float32, top2_val [B] float32)`.
+    """
+    bpw_int = int(round(float(bpw) * 100))
+    assert bpw_int == 300, f"cquant_lm_head_argmax_top2_soa requires 3.00 bpw, got {bpw}"
+    assert m > 0 and m % 16 == 0, f"Expected m % 16 == 0, got m={m}"
+    assert n > 0 and n % 256 == 0, f"Expected n % 256 == 0, got n={n}"
+    b = x_rot.size // n
+    assert 1 <= b <= 16, f"Expected 1 <= B <= 16, got B={b}"
+
+    eff_valid = m if valid_vocab is None else max(1, min(int(valid_vocab), m))
+    bounds = _get_lm_head_bounds_u32(eff_valid)
+    lut_h = lut if lut.dtype == mx.float16 else lut.astype(mx.float16)
+    ra_h = row_alpha if row_alpha.dtype == mx.float16 else row_alpha.astype(mx.float16)
+    mt = m // 16
+
+    if b == 1:
+        n_tg_x = (mt + 3) // 4
+        x1 = x_rot.reshape(n).astype(mx.float32)
+        k1 = _get_lm_head_argmax_top2_l1_kernel()
+        tile_v1, tile_i1, tile_v2 = k1(
+            inputs=[x1, soa, lut_h, ra_h, bounds],
+            grid=(n_tg_x * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(1, n_tg_x), (1, n_tg_x), (1, n_tg_x)],
+            output_dtypes=[mx.float32, mx.uint32, mx.float32],
+        )
+    elif b <= 8:
+        n_tg_x = (mt + 3) // 4
+        x_h = _safe_fp16_cast(x_rot.reshape(b, n))
+        k1 = _get_lm_head_argmax_top2_smallb_kernel()
+        tile_v1, tile_i1, tile_v2 = k1(
+            inputs=[x_h, soa, lut_h, ra_h, bounds],
+            grid=(n_tg_x * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(b, n_tg_x), (b, n_tg_x), (b, n_tg_x)],
+            output_dtypes=[mx.float32, mx.uint32, mx.float32],
+        )
+    else:
+        n_tg_x = (mt + 1) // 2
+        x_h = _safe_fp16_cast(x_rot.reshape(b, n))
+        k1 = _get_lm_head_argmax_top2_l16_kernel()
+        tile_v1, tile_i1, tile_v2 = k1(
+            inputs=[x_h, soa, lut_h, ra_h, bounds],
+            grid=(n_tg_x * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(b, n_tg_x), (b, n_tg_x), (b, n_tg_x)],
+            output_dtypes=[mx.float32, mx.uint32, mx.float32],
+        )
+
+    k2 = _get_lm_head_argmax_top2_stage2_kernel()
+    top1_idx, top1_val, top2_val = k2(
+        inputs=[tile_v1, tile_i1, tile_v2],
+        grid=(256, b, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b,), (b,), (b,)],
+        output_dtypes=[mx.uint32, mx.float32, mx.float32],
+    )
+    return top1_idx, top1_val, top2_val
 
 
 def cquant_linear_rot(
@@ -2074,7 +3296,7 @@ def cquant_moe_prefill_sgmm8_down_soa(
 
 @functools.lru_cache(maxsize=None)
 def _get_moe_smallb_bucket_kernel():
-    """1-TG (256 threads) zero-sync GPU router bucketing for 2 <= N_tok <= 8, top_k=8, 256 experts."""
+    """1-TG (256 threads) zero-sync GPU router bucketing for 1 <= N_tok <= 16, top_k=8, 256 experts."""
     src = """
         uint tid = thread_position_in_threadgroup.x;
         uint sg = tid >> 5;
@@ -2082,7 +3304,7 @@ def _get_moe_smallb_bucket_kernel():
         uint n_tok = uint(top_idx_shape[0]);
         uint total_pairs = n_tok * 8u;
 
-        threadgroup uint16_t s_idx[64];
+        threadgroup uint16_t s_idx[128];
         threadgroup uint sg_slot_sums[8];
         threadgroup uint sg_slot_offs[8];
         threadgroup uint sg_row_sums[8];
@@ -2093,11 +3315,11 @@ def _get_moe_smallb_bucket_kernel():
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint8_t my_pairs[8];
-        uint8_t my_toks[8];
+        uint8_t my_pairs[16];
+        uint8_t my_toks[16];
         uint cnt = 0u;
         for (uint i = 0u; i < total_pairs; ++i) {
-            if (uint(s_idx[i]) == tid && cnt < 8u) {
+            if (uint(s_idx[i]) == tid && cnt < 16u) {
                 my_pairs[cnt] = uint8_t(i);
                 my_toks[cnt] = uint8_t(i >> 3);
                 cnt += 1u;
@@ -2144,7 +3366,7 @@ def _get_moe_smallb_bucket_kernel():
         }
     """
     return mx.fast.metal_kernel(
-        name="qwen4_moe_smallb_bucket_256",
+        name="qwen4_moe_smallb_bucket_256_l16",
         input_names=["top_idx"],
         output_names=["n_active_out", "slot_e", "slot_off", "slot_cnt", "sorted_tok", "tok_row_map"],
         source=src,
@@ -2675,7 +3897,7 @@ def cquant_moe_small_b_gpu_soa(
     buckets: Optional[Tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]] = None,
     return_d_out: bool = False,
 ) -> mx.array:
-    """Zero-sync, 100%-deterministic pure-GPU routed MoE for `2 <= N_tok <= 8, top_k=8, 256 experts`.
+    """Zero-sync, 100%-deterministic pure-GPU routed MoE for `1 <= N_tok <= 16, top_k=8, 256 experts`.
 
     Args:
         buckets: optional precomputed `(n_active_out, slot_e, slot_off, slot_cnt, sorted_tok, tok_row_map)`
@@ -2686,9 +3908,9 @@ def cquant_moe_small_b_gpu_soa(
     from coastline_mlx.qwen4.basis import fused_moe_rht512_swiglu_rht512
 
     n_tok = int(x_rot_h.shape[0])
-    assert 2 <= n_tok <= 8 and int(gate_soa.shape[0]) == 256
+    assert 1 <= n_tok <= 16 and int(gate_soa.shape[0]) == 256, f"Expected 1 <= B <= 16 and E=256, got B={n_tok}, E={gate_soa.shape[0]}"
     p_rows = n_tok * 8
-    max_slots = p_rows  # at most N_tok * 8 unique active experts
+    max_slots = p_rows  # at most N_tok * 8 <= 128 unique active experts
     mt_gu = int(gate_soa.shape[1])
     m_gu = mt_gu * 16
     mt_dn = int(down_soa.shape[1])
@@ -2779,14 +4001,14 @@ def _get_fused_hc_prologue_8192_small_b_kernel(
     out_fp16: bool,
     with_pending: bool = False,
     write_hyper: bool = False,
+    fp32_inject_mul: bool = False,
 ):
     """Multi-row (`grid.y = N_tok`, 512 threads/TG, 32 KB TG SRAM) fused HC prologue for `1 <= N_tok <= 4096`:
-      0. Optional: pending 4-stream BF16 residual inject `h = T(hyper_in + T(pending_branch * pending_inj))`
+      0. Optional: pending 4-stream BF16 residual inject `h = bfloat16_t(hyper_in + pending_branch * pending_inj)`
          (writes `hyper_out` only when `write_hyper=True`; `write_hyper=False` skips the 8 MiB DRAM write!)
       1. 4-group (group_size=2048) zero-centered FP32 RMSNorm -> `normed_out[row, 8192]` BF16
       2. Optional: `inj_w[row, s] = 2 * sigmoid((normed_out[row] @ block_inject_w[s]) / 4)` -> BF16
       3. `fwd_Basis_8192(normed_out[row])` -> `normed_rot[row, 8192]` FP16 (or FP32)
-    Preserves exact BF16 rounding points matching the `B=1` fused HC prologue.
     """
     scale_8192 = 1.0 / math.sqrt(8192.0)
     if with_pending:
@@ -2799,6 +4021,13 @@ def _get_fused_hc_prologue_8192_small_b_kernel(
             store_h = "            h_out[col] = bfloat16_t(xv);\n"
         else:
             store_h = ""
+        if fp32_inject_mul:
+            add_expr = "float xv = float(bfloat16_t(float(h_in[col]) + float(pb_row[b_col]) * pend_g));"
+        else:
+            add_expr = (
+                "float w_add = float(bfloat16_t(float(pb_row[b_col]) * pend_g));\n"
+                "            float xv = float(bfloat16_t(float(h_in[col]) + w_add));"
+            )
         load_raw = f"""
         float raw_v[16];
         float sq_sum = 0.0f;
@@ -2807,8 +4036,7 @@ def _get_fused_hc_prologue_8192_small_b_kernel(
             uint c = i * 32u + lane;
             uint col = block_off + c;
             uint b_col = sub_sg * 512u + c;
-            float w_add = float(bfloat16_t(float(pb_row[b_col]) * pend_g));
-            float xv = float(bfloat16_t(float(h_in[col]) + w_add));
+            {add_expr}
 {store_h}            raw_v[i] = xv;
             sq_sum = metal::fma(xv, xv, sq_sum);
         }}
@@ -2926,8 +4154,9 @@ def _get_fused_hc_prologue_8192_small_b_kernel(
         in_names.append("block_inject_w")
         out_names.append("inj_w")
     pend_tag = ("_pw" if write_hyper else "_pno") if with_pending else ""
+    mul_tag = "_fp32mul" if (with_pending and fp32_inject_mul) else ""
     return mx.fast.metal_kernel(
-        name=f"qwen4_fused_hc_prologue_8192_smallb_{'inj' if with_inject else 'noinj'}_{'f16' if out_fp16 else 'f32'}{pend_tag}",
+        name=f"qwen4_fused_hc_prologue_8192_smallb_{'inj' if with_inject else 'noinj'}_{'f16' if out_fp16 else 'f32'}{pend_tag}{mul_tag}",
         input_names=in_names,
         output_names=out_names,
         source=source,
@@ -2947,6 +4176,7 @@ def fused_hc_prologue_8192_small_b(
     pending_branch: Optional[mx.array] = None,
     pending_inj: Optional[mx.array] = None,
     write_hyper: bool = True,
+    fp32_inject_mul: bool = False,
 ):
     """Multi-row fused HC norm + optional pending inject + optional inject weights + `fwd_Basis_8192` for `1 <= N_tok <= 4096`.
 
@@ -2956,6 +4186,8 @@ def fused_hc_prologue_8192_small_b(
         applies the pending injection in registers without writing `hyper_out` and returns
         `(normed_out, normed_rot, inj_w)`.
       - `write_hyper=True`: writes `hyper_out` and returns `(hyper_out, normed_out, normed_rot, inj_w)`.
+      - `fp32_inject_mul=True`: uses `bfloat16_t(h + pb * g)` in FP32 without intermediate BF16 round
+        on `pb * g`, matching `megakernel.py` bit-for-bit (default `False`).
     """
     assert (pending_branch is None) == (pending_inj is None), (
         "pending_branch and pending_inj must be provided together or both omitted"
@@ -2998,7 +4230,11 @@ def fused_hc_prologue_8192_small_b(
         out_dtypes.append(mx.bfloat16)
 
     k = _get_fused_hc_prologue_8192_small_b_kernel(
-        with_inject, out_fp16, with_pending=with_pending, write_hyper=emit_hyper
+        with_inject,
+        out_fp16,
+        with_pending=with_pending,
+        write_hyper=emit_hyper,
+        fp32_inject_mul=bool(fp32_inject_mul),
     )
     res = k(
         inputs=inputs,
@@ -3021,13 +4257,16 @@ def fused_hc_prologue_8192_small_b(
 
 
 @functools.lru_cache(maxsize=None)
-def _get_fused_hc_double_inject_prologue_8192_kernel(with_inject: bool, out_fp16: bool):
+def _get_fused_hc_double_inject_prologue_8192_kernel(
+    with_inject: bool,
+    out_fp16: bool,
+    fp32_inject_mul: bool = False,
+):
     """Multi-row (`grid.y = N_tok`, 512 threads/TG, 32 KB TG SRAM) double-inject HC prologue for `1 <= N_tok <= 4096`.
 
     Ports `Qwen4ExpHCFused`'s `doubleInject` pattern:
       1. Reads `hyper_in`, `(branch1, inj1)`, `(branch2, inj2)`
-      2. Applies BOTH sequential BF16 injections in registers:
-         `h1 = bfloat16(hyper_in + bfloat16(b1 * g1))`, `h2 = bfloat16(h1 + bfloat16(b2 * g2))`
+      2. Applies BOTH sequential BF16 injections in registers (`fp32_inject_mul=True` matches `megakernel.py`)
       3. Writes `hyper_out = h2` ONCE (eliminates intermediate 8 MiB write + 8 MiB read per layer!)
       4. Computes 4-group zero-centered RMSNorm (`normed_out`), optional `inj_w`, and `fwd_Basis_8192` (`normed_rot`).
     """
@@ -3065,6 +4304,17 @@ def _get_fused_hc_double_inject_prologue_8192_kernel(with_inject: bool, out_fp16
     else:
         store_rot = f"nr_out[b * 512u + tid] = u[b] * {scale_8192:.9g}f;"
 
+    if fp32_inject_mul:
+        double_add_body = """
+            float h1 = float(bfloat16_t(float(h_in[col]) + float(b1_row[b_col]) * g1));
+            float h2 = float(bfloat16_t(h1 + float(b2_row[b_col]) * g2));"""
+    else:
+        double_add_body = """
+            float w1 = float(bfloat16_t(float(b1_row[b_col]) * g1));
+            float h1 = float(bfloat16_t(float(h_in[col]) + w1));
+            float w2 = float(bfloat16_t(float(b2_row[b_col]) * g2));
+            float h2 = float(bfloat16_t(h1 + w2));"""
+
     source = f"""
         uint tid = thread_position_in_threadgroup.x; // 0..511
         uint row = threadgroup_position_in_grid.y;   // 0..N_tok-1
@@ -3096,10 +4346,7 @@ def _get_fused_hc_double_inject_prologue_8192_kernel(with_inject: bool, out_fp16
             uint c = i * 32u + lane;
             uint col = block_off + c;
             uint b_col = sub_sg * 512u + c;
-            float w1 = float(bfloat16_t(float(b1_row[b_col]) * g1));
-            float h1 = float(bfloat16_t(float(h_in[col]) + w1));
-            float w2 = float(bfloat16_t(float(b2_row[b_col]) * g2));
-            float h2 = float(bfloat16_t(h1 + w2));
+            {double_add_body}
             h_out[col] = bfloat16_t(h2);
             raw_v[i] = h2;
             sq_sum = metal::fma(h2, h2, sq_sum);
@@ -3147,8 +4394,9 @@ def _get_fused_hc_double_inject_prologue_8192_kernel(with_inject: bool, out_fp16
     if with_inject:
         in_names.append("block_inject_w")
         out_names.append("inj_w")
+    mul_tag = "_fp32mul" if fp32_inject_mul else ""
     return mx.fast.metal_kernel(
-        name=f"qwen4_fused_hc_double_inject_prologue_8192_{'inj' if with_inject else 'noinj'}_{'f16' if out_fp16 else 'f32'}",
+        name=f"qwen4_fused_hc_double_inject_prologue_8192_{'inj' if with_inject else 'noinj'}_{'f16' if out_fp16 else 'f32'}{mul_tag}",
         input_names=in_names,
         output_names=out_names,
         source=source,
@@ -3169,13 +4417,12 @@ def fused_hc_double_inject_prologue_8192(
     out_fp16: bool = False,
     *,
     block_inject_w: Optional[mx.array] = None,
+    fp32_inject_mul: bool = False,
 ):
     """Fused double-inject + 4-group zero-centered RMSNorm + `fwd_Basis_8192` for `1 <= N_tok <= 4096`.
 
-    Applies both pending injections in exact sequential BF16 rounding order:
-      `h1 = BF16(hyper_in + BF16(branch1 * inj1))`
-      `h2 = BF16(h1 + BF16(branch2 * inj2))`
-    writing `hyper_out = h2` ONCE (saves 16 MiB DRAM traffic/layer at N=512).
+    When `fp32_inject_mul=True`, applies `bfloat16_t(h + b * g)` in FP32 without intermediate
+    BF16 rounding on `b * g`, matching `megakernel.py` bit-for-bit (default `False`).
 
     Note: `norm_w` is the pre-shifted `1.0 + weight` vector (`hc_norm.weight_plus_1`),
     matching `fused_hc_prologue_8192_small_b` and `Qwen4ZeroCenteredRMSNorm`.
@@ -3216,7 +4463,9 @@ def fused_hc_double_inject_prologue_8192(
         out_shapes.append((n_tok, 4))
         out_dtypes.append(mx.bfloat16)
 
-    k = _get_fused_hc_double_inject_prologue_8192_kernel(with_inject, bool(out_fp16))
+    k = _get_fused_hc_double_inject_prologue_8192_kernel(
+        with_inject, bool(out_fp16), fp32_inject_mul=bool(fp32_inject_mul)
+    )
     res = k(
         inputs=inputs,
         grid=(512, n_tok, 1),
@@ -3289,6 +4538,102 @@ def fused_hc_mid_rht256_silu_rht256_small_b(
     k = _get_fused_hc_mid_rht256_silu_rht256_small_b_kernel(out_fp16)
     d2 = down_rot.reshape(n_tok, 256)
     d_in = d2 if d2.dtype == mx.float32 else d2.astype(mx.float32)
+    return k(
+        inputs=[d_in, signs_left, signs_right],
+        grid=(32, n_tok, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(n_tok, 256)],
+        output_dtypes=[mx.float16 if out_fp16 else mx.float32],
+    )[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _get_fused_hc_mid_rht256_silu_rht256_splitk_small_b_kernel(out_fp16: bool):
+    """Wave 4 (P1.1): 1-SG/row fused Split-K reduce + `inv_Basis_256 -> silu(x/4) -> fwd_Basis_256` (0 B TG SRAM).
+
+    Accepts `[SK, N_tok, 256]` FP32 partial sums from `cquant_gemm_small_b_soa(..., split_k=SK, return_partials=True)`
+    and sums all `SK` splits in-register before `FWHT_256 + SiLU + FWHT_256` -> `[N_tok, 256]`,
+    eliminating 81 `mx.sum` launches per verify step.
+    """
+    store_expr = (
+        "out[row_off + col] = half(metal::clamp(v[i] * 0.0625f, -65280.0f, 65280.0f));"
+        if out_fp16
+        else "out[row_off + col] = v[i] * 0.0625f;"
+    )
+    source = f"""
+        uint lane = thread_position_in_threadgroup.x; // 0..31 (8 floats/lane)
+        uint row = threadgroup_position_in_grid.y;    // 0..N_tok-1
+        uint sk_cnt = uint(down_parts_shape[0]);
+        uint n_tok = uint(down_parts_shape[1]);
+        size_t sk_stride = size_t(n_tok) * 256ul;
+        size_t row_off = size_t(row) * 256ul;
+
+        float v[8];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint col = i * 32u + lane;
+            float acc = 0.0f;
+            for (uint s = 0u; s < sk_cnt; ++s) {{
+                acc += float(down_parts[size_t(s) * sk_stride + row_off + size_t(col)]);
+            }}
+            v[i] = acc;
+        }}
+        fwht_256_unscaled(v, lane);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint col = i * 32u + lane;
+            float x = (v[i] * 0.0625f * float(signs_left[col])) * 0.25f;
+            float act = float(bfloat16_t(x / (1.0f + metal::exp(-x))));
+            v[i] = act * float(signs_right[col]);
+        }}
+        fwht_256_unscaled(v, lane);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 8u; ++i) {{
+            uint col = i * 32u + lane;
+            {store_expr}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"qwen4_fused_hc_mid_256_splitk_smallb_{'f16' if out_fp16 else 'f32'}",
+        input_names=["down_parts", "signs_left", "signs_right"],
+        output_names=["out"],
+        source=source,
+        header=_FWHT_POW2_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_hc_mid_rht256_silu_rht256_splitk_small_b(
+    down_parts: mx.array,
+    signs_left: mx.array,
+    signs_right: mx.array,
+    *,
+    out_dtype: mx.Dtype = mx.float16,
+) -> mx.array:
+    """Wave 4 (P1.1): Multi-row fused Split-K reduce + `inv_Basis_256 -> silu(x / 4) -> BF16 -> fwd_Basis_256`.
+
+    Accepts either:
+      - `[SK, B, 256]` (or `[SK, ..., 256]`) partial sums from `cquant_gemm_small_b_soa(..., split_k=SK, return_partials=True)`
+      - `[B, 256]` (2D, `SK=1` already reduced)
+    Returns `[B, 256]` in `out_dtype` (`mx.float16` or `mx.float32`).
+    """
+    assert int(down_parts.shape[-1]) == 256, f"Expected trailing dim 256, got {down_parts.shape}"
+    if down_parts.ndim == 2:
+        return fused_hc_mid_rht256_silu_rht256_small_b(
+            down_parts, signs_left, signs_right, out_dtype=out_dtype
+        )
+    assert down_parts.ndim >= 3, f"Expected [SK, B, 256] or [B, 256], got {down_parts.shape}"
+    sk = int(down_parts.shape[0])
+    n_tok = down_parts.size // (sk * 256)
+    assert 1 <= n_tok <= 4096, f"Expected 1 <= B <= 4096, got B={n_tok}"
+    if sk == 1:
+        return fused_hc_mid_rht256_silu_rht256_small_b(
+            down_parts.reshape(n_tok, 256), signs_left, signs_right, out_dtype=out_dtype
+        )
+    out_fp16 = out_dtype == mx.float16
+    k = _get_fused_hc_mid_rht256_silu_rht256_splitk_small_b_kernel(out_fp16)
+    d3 = down_parts.reshape(sk, n_tok, 256)
+    d_in = d3 if d3.dtype == mx.float32 else d3.astype(mx.float32)
     return k(
         inputs=[d_in, signs_left, signs_right],
         grid=(32, n_tok, 1),
@@ -3385,9 +4730,22 @@ def fused_hc_epilogue_rht8192_mix_small_b(
 
 
 @functools.lru_cache(maxsize=None)
-def _get_fused_hc_residual_inject_8192_small_b_kernel():
+def _get_fused_hc_residual_inject_8192_small_b_kernel(fp32_inject_mul: bool = False):
     """Multi-row (`grid.y = N_tok`) 4-stream BF16 residual update `hyper_in + sub_out * inj_w`."""
-    source = r"""
+    if fp32_inject_mul:
+        body = r"""
+        hyper_out[h_base + 0ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 0ul * 2048ul + idx]) + sub * w0);
+        hyper_out[h_base + 1ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 1ul * 2048ul + idx]) + sub * w1);
+        hyper_out[h_base + 2ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 2ul * 2048ul + idx]) + sub * w2);
+        hyper_out[h_base + 3ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 3ul * 2048ul + idx]) + sub * w3);"""
+    else:
+        body = r"""
+        hyper_out[h_base + 0ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 0ul * 2048ul + idx]) + float(bfloat16_t(sub * w0)));
+        hyper_out[h_base + 1ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 1ul * 2048ul + idx]) + float(bfloat16_t(sub * w1)));
+        hyper_out[h_base + 2ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 2ul * 2048ul + idx]) + float(bfloat16_t(sub * w2)));
+        hyper_out[h_base + 3ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 3ul * 2048ul + idx]) + float(bfloat16_t(sub * w3)));"""
+
+    source = f"""
         uint idx = thread_position_in_grid.x; // 0..2047
         uint row = thread_position_in_grid.y; // 0..N_tok-1
         size_t h_base = size_t(row) * 8192ul;
@@ -3398,13 +4756,10 @@ def _get_fused_hc_residual_inject_8192_small_b_kernel():
         float w1 = float(inj_w[w_base + 1u]);
         float w2 = float(inj_w[w_base + 2u]);
         float w3 = float(inj_w[w_base + 3u]);
-        hyper_out[h_base + 0ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 0ul * 2048ul + idx]) + float(bfloat16_t(sub * w0)));
-        hyper_out[h_base + 1ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 1ul * 2048ul + idx]) + float(bfloat16_t(sub * w1)));
-        hyper_out[h_base + 2ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 2ul * 2048ul + idx]) + float(bfloat16_t(sub * w2)));
-        hyper_out[h_base + 3ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 3ul * 2048ul + idx]) + float(bfloat16_t(sub * w3)));
+        {body}
     """
     return mx.fast.metal_kernel(
-        name="qwen4_fused_hc_residual_8192_smallb",
+        name="qwen4_fused_hc_residual_8192_smallb_fp32mul" if fp32_inject_mul else "qwen4_fused_hc_residual_8192_smallb",
         input_names=["hyper_in", "sub_out", "inj_w"],
         output_names=["hyper_out"],
         source=source,
@@ -3416,12 +4771,18 @@ def fused_hc_residual_inject_8192_small_b(
     hyper_in: mx.array,
     sub_out: mx.array,
     inj_w: mx.array,
+    *,
+    fp32_inject_mul: bool = False,
 ) -> mx.array:
-    """Multi-row fused 4-stream residual injection `(*batch, 8192)` BF16 for `1 <= N_tok <= 4096`."""
+    """Multi-row fused 4-stream residual injection `(*batch, 8192)` BF16 for `1 <= N_tok <= 4096`.
+
+    When `fp32_inject_mul=True`, uses `bfloat16_t(h + sub * w)` in FP32 without intermediate
+    BF16 rounding on `sub * w`, matching `megakernel.py` bit-for-bit (default `False`).
+    """
     orig_shape = hyper_in.shape
     n_tok = hyper_in.size // 8192
     assert 1 <= n_tok <= 4096
-    k = _get_fused_hc_residual_inject_8192_small_b_kernel()
+    k = _get_fused_hc_residual_inject_8192_small_b_kernel(fp32_inject_mul=bool(fp32_inject_mul))
     h_in = hyper_in.reshape(n_tok, 8192)
     s_in = sub_out.reshape(n_tok, 2048)
     w_in = inj_w.reshape(n_tok, 4)

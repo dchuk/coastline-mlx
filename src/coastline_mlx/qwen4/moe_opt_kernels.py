@@ -148,28 +148,26 @@ inline float qwen4_lane_sum(const thread float* v, uint lane) {
 
 @functools.lru_cache(maxsize=None)
 def _get_smallb_router_sgate_gemv_kernel():
-    """1-launch weight-stationary BF16 GEMV for `router_w [N, K]` + `shared_gate_w [1, K]` (`R <= 8`).
+    """Wave-balanced 1-launch weight-stationary BF16 GEMV for `router_w [N, K]` + `shared_gate_w [1, K]` (`1 <= R <= 16`).
 
-    Grid: `(32, N + 1, 1)`, Threadgroup: `(32, 2, 1)`, TG SRAM: 0 B.
-    Row `0..N-1` computes `router_logits[b, row]` (FP32); row `N` computes
-    `s_gate[b, 0] = sigmoid(x[b] @ shared_gate_w)` in `SG_T`.
+    Grid: `(32, ceil(N / 2) * 2, 1)` (exact 128 TGs for `N = 256`!), Threadgroup: `(32, 2, 1)`, TG SRAM: 0 B.
+    Folds row `N` (`shared_gate_w`) onto `row == 0` (`tg=0, sg=0`), eliminating the 129th tail TG on all 40 layers
+    while reusing the same `acc[CAP]` registers (0 register overhead on rows `1..N-1`).
     """
     source = r"""
         constexpr uint TN = 4u;
         constexpr uint BLOCK_K = 32u * TN; // 128 elements per iter
         const uint lane = thread_position_in_threadgroup.x; // 0..31
-        const uint row = thread_position_in_grid.y;         // 0..N
-        if (row > uint(N)) {
+        const uint row = thread_position_in_grid.y;         // 0..N-1
+        if (row >= uint(N)) {
             return;
         }
 
-        const device bfloat16_t* mat = (row < uint(N))
-            ? (router_w + size_t(row) * size_t(K))
-            : shared_gate_w;
+        const device bfloat16_t* mat = router_w + size_t(row) * size_t(K);
 
-        float acc[8];
+        float acc[CAP];
         MLX_MTL_PRAGMA_UNROLL
-        for (uint r = 0u; r < 8u; ++r) {
+        for (uint r = 0u; r < uint(CAP); ++r) {
             acc[r] = 0.0f;
         }
 
@@ -194,18 +192,53 @@ def _get_smallb_router_sgate_gemv_kernel():
             bn += BLOCK_K;
         }
 
-        float sum_b = qwen4_lane_sum<8>(acc, lane);
+        float sum_b = qwen4_lane_sum<CAP>(acc, lane);
         if (lane < uint(R)) {
-            if (row < uint(N)) {
-                router_logits[size_t(lane) * size_t(N) + size_t(row)] = sum_b;
-            } else {
-                float sg = 1.0f / (1.0f + metal::exp(-sum_b));
-                s_gate[lane] = static_cast<SG_T>(sg);
+            router_logits[size_t(lane) * size_t(N) + size_t(row)] = sum_b;
+        }
+
+        // Wave-balanced fold: row 0 (tg=0, sg=0) reuses `acc[CAP]` for `shared_gate_w` (0 tail TG!).
+        if (row == 0u) {
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint r = 0u; r < uint(CAP); ++r) {
+                acc[r] = 0.0f;
+            }
+            uint bn_s = lane * TN;
+            _Pragma("clang loop unroll_count(4)")
+            for (uint i = 0u; i < uint(K) / BLOCK_K; ++i) {
+                uint2 wv = *reinterpret_cast<const device uint2*>(shared_gate_w + bn_s);
+                const thread bfloat16_t* wb = reinterpret_cast<const thread bfloat16_t*>(&wv);
+                float w0 = float(wb[0]);
+                float w1 = float(wb[1]);
+                float w2 = float(wb[2]);
+                float w3 = float(wb[3]);
+                MLX_MTL_PRAGMA_UNROLL
+                for (uint r = 0u; r < uint(R); ++r) {
+                    uint2 xv = *reinterpret_cast<const device uint2*>(x + size_t(r) * size_t(K) + bn_s);
+                    const thread bfloat16_t* xb = reinterpret_cast<const thread bfloat16_t*>(&xv);
+                    acc[r] = metal::fma(float(xb[0]), w0, acc[r]);
+                    acc[r] = metal::fma(float(xb[1]), w1, acc[r]);
+                    acc[r] = metal::fma(float(xb[2]), w2, acc[r]);
+                    acc[r] = metal::fma(float(xb[3]), w3, acc[r]);
+                }
+                bn_s += BLOCK_K;
+            }
+            float sum_sg = qwen4_lane_sum<CAP>(acc, lane);
+            if (lane < uint(R)) {
+                float sg_val;
+                if (sum_sg >= 0.0f) {
+                    float e = (sum_sg > 88.0f) ? 0.0f : metal::exp(-sum_sg);
+                    sg_val = 1.0f / (1.0f + e);
+                } else {
+                    float e = (sum_sg < -88.0f) ? 0.0f : metal::exp(sum_sg);
+                    sg_val = e / (1.0f + e);
+                }
+                s_gate[lane] = static_cast<SG_T>(sg_val);
             }
         }
     """
     return mx.fast.metal_kernel(
-        name="qwen4_moe_smallb_router_sgate_gemv",
+        name="qwen4_moe_smallb_router_sgate_gemv_wb128",
         input_names=["x", "router_w", "shared_gate_w"],
         output_names=["router_logits", "s_gate"],
         source=source,
@@ -221,12 +254,13 @@ def qwen4_moe_smallb_router_sgate_gemv(
     *,
     s_gate_dtype: mx.Dtype = mx.float32,
 ) -> Tuple[mx.array, mx.array]:
-    """1-launch weight-stationary BF16 router + shared-gate GEMV for `1 <= B <= 8`.
+    """Wave-balanced 1-launch (128-TG for N=256) BF16 router + shared-gate GEMV for `1 <= B <= 16`.
 
-    Reads each weight row ONCE across all `B` tokens and closes with `qwen4_lane_sum<8>`.
+    Reads each weight row ONCE across all `B` tokens, folds `shared_gate_w` onto `tg=0, sg=0`,
+    and closes with `qwen4_lane_sum<8>` (`B <= 8`) or `qwen4_lane_sum<16>` (`9 <= B <= 16`).
 
     Args:
-        x_flat: `(*batch, H)` input activations (`1 <= B <= 8`, `H % 128 == 0`, typically `H=2048`).
+        x_flat: `(*batch, H)` input activations (`1 <= B <= 16`, `H % 128 == 0`, typically `H=2048`).
         router_w: `(N_experts, H)` BF16 router weights (typically `(256, 2048)`).
         shared_gate_w: `(1, H)` or `(H,)` BF16 shared expert gate weight.
         s_gate_dtype: output dtype for `s_gate` (default `mx.float32`, matches `model.py`).
@@ -237,7 +271,7 @@ def qwen4_moe_smallb_router_sgate_gemv(
     h_dim = int(router_w.shape[-1])
     n_experts = int(router_w.shape[0])
     b = x_flat.size // h_dim
-    assert 1 <= b <= 8, f"Expected 1 <= B <= 8, got B={b}"
+    assert 1 <= b <= 16, f"Expected 1 <= B <= 16, got B={b}"
     assert h_dim % 128 == 0 and h_dim > 0, f"Expected H % 128 == 0, got H={h_dim}"
     assert int(shared_gate_w.size) == h_dim, f"Expected shared_gate_w size {h_dim}, got {shared_gate_w.shape}"
 
@@ -249,11 +283,12 @@ def qwen4_moe_smallb_router_sgate_gemv(
     if sgw_bf.dtype != mx.bfloat16:
         sgw_bf = sgw_bf.astype(mx.bfloat16)
 
-    grid_y = ((n_experts + 2) // 2) * 2
+    cap = 8 if b <= 8 else 16
+    grid_y = ((n_experts + 1) // 2) * 2  # Exact 256 -> 128 TGs for N=256!
     k = _get_smallb_router_sgate_gemv_kernel()
     router_logits, s_gate = k(
         inputs=[x_bf, rw_bf, sgw_bf],
-        template=[("R", b), ("K", h_dim), ("N", n_experts), ("SG_T", s_gate_dtype)],
+        template=[("R", b), ("CAP", cap), ("K", h_dim), ("N", n_experts), ("SG_T", s_gate_dtype)],
         grid=(32, grid_y, 1),
         threadgroup=(32, 2, 1),
         output_shapes=[(b, n_experts), (b, 1)],
@@ -263,13 +298,13 @@ def qwen4_moe_smallb_router_sgate_gemv(
 
 
 # ==============================================================================
-# 2. Wave 2.1: 1-TG Fused Softmax + Top-8 + Normalize + Small-B Bucketing (256 B TG)
+# 2. Wave 2.1 / Wave 4 (K7): 1-TG Fused Softmax + Top-8 + Normalize + Small-B Bucketing (1 <= B <= 16)
 # ==============================================================================
 
 
 @functools.lru_cache(maxsize=None)
 def _get_smallb_route_and_bucket_kernel():
-    """1-TG (256 threads = 8 SGs, 256 B TG SRAM) fused softmax + top-8 + bucket for `1 <= B <= 8`."""
+    """1-TG (256 threads = 8 SGs, 384 B TG SRAM) fused softmax + top-8 + bucket for `1 <= B <= 16`."""
     source = r"""
         const uint tid = thread_position_in_threadgroup.x; // 0..255
         const uint sg = tid >> 5;                          // 0..7
@@ -277,17 +312,17 @@ def _get_smallb_route_and_bucket_kernel():
         const uint n_tok = uint(router_logits_shape[0]);
         const uint total_pairs = n_tok * 8u;
 
-        threadgroup uint16_t s_idx[64];     // 128 B
+        threadgroup uint16_t s_idx[128];    // 256 B (up to 16 * 8 pairs)
         threadgroup uint sg_slot_sums[8];   //  32 B
         threadgroup uint sg_slot_offs[8];   //  32 B
         threadgroup uint sg_row_sums[8];    //  32 B
         threadgroup uint sg_row_offs[8];    //  32 B
 
-        // Phase 1: First `n_tok` SGs run register-only exact FP32 softmax + top-8 + optional norm.
-        if (sg < n_tok) {
+        // Phase 1: 2-pass register-only exact FP32 softmax + top-8 + optional norm for 1 <= n_tok <= 16.
+        for (uint tok = sg; tok < n_tok; tok += 8u) {
             float lg[8];
             float lmax = -INFINITY;
-            const size_t row_base = size_t(sg) * 256ul;
+            const size_t row_base = size_t(tok) * 256ul;
             MLX_MTL_PRAGMA_UNROLL
             for (uint i = 0u; i < 8u; ++i) {
                 float v = float(router_logits[row_base + size_t(i * 32u + lane)]);
@@ -341,19 +376,19 @@ def _get_smallb_route_and_bucket_kernel():
                 }
             }
             if (lane < 8u) {
-                uint pair_idx = sg * 8u + lane;
+                uint pair_idx = tok * 8u + lane;
                 s_idx[pair_idx] = uint16_t(my_id);
                 top_val[pair_idx] = NORM_TOPK ? (my_val / w_sum) : my_val;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Phase 2: Exact `qwen4_moe_smallb_bucket_256` over all 256 experts (1 thread/expert).
-        uint8_t my_pairs[8];
-        uint8_t my_toks[8];
+        // Phase 2: Exact `qwen4_moe_smallb_bucket_256` over all 256 experts (1 thread/expert, up to 16 hits).
+        uint8_t my_pairs[16];
+        uint8_t my_toks[16];
         uint cnt = 0u;
         for (uint i = 0u; i < total_pairs; ++i) {
-            if (uint(s_idx[i]) == tid && cnt < 8u) {
+            if (uint(s_idx[i]) == tid && cnt < 16u) {
                 my_pairs[cnt] = uint8_t(i);
                 my_toks[cnt] = uint8_t(i >> 3);
                 cnt += 1u;
@@ -400,7 +435,7 @@ def _get_smallb_route_and_bucket_kernel():
         }
     """
     return mx.fast.metal_kernel(
-        name="qwen4_moe_smallb_route_and_bucket_256",
+        name="qwen4_moe_smallb_route_and_bucket_256_l16",
         input_names=["router_logits"],
         output_names=[
             "top_val",
@@ -420,10 +455,10 @@ def qwen4_moe_smallb_route_and_bucket(
     router_logits: mx.array,
     norm_topk_prob: bool = True,
 ) -> Tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
-    """1-TG fused FP32 softmax + top-8 + optional normalize + GPU expert bucketing for `1 <= B <= 8`.
+    """1-TG fused FP32 softmax + top-8 + optional normalize + GPU expert bucketing for `1 <= B <= 16`.
 
     Args:
-        router_logits: `(*batch, 256)` router logits (FP32, BF16, or FP16), `1 <= B <= 8`.
+        router_logits: `(*batch, 256)` router logits (FP32, BF16, or FP16), `1 <= B <= 16`.
         norm_topk_prob: whether to normalize the top-8 routing probabilities to sum to 1.
 
     Returns:
@@ -433,7 +468,7 @@ def qwen4_moe_smallb_route_and_bucket(
     """
     assert int(router_logits.shape[-1]) == 256, f"Expected 256 experts, got {router_logits.shape}"
     n_tok = router_logits.size // 256
-    assert 1 <= n_tok <= 8, f"Expected 1 <= B <= 8, got B={n_tok}"
+    assert 1 <= n_tok <= 16, f"Expected 1 <= B <= 16, got B={n_tok}"
     p_rows = n_tok * 8
     max_slots = p_rows
     logits_2d = router_logits.reshape(n_tok, 256)
@@ -465,14 +500,34 @@ def qwen4_moe_smallb_route_and_bucket(
 
 
 # ==============================================================================
-# 3. Wave 2.1: Fused Small-B Combine + inv_Basis_2048 + HC Inject (8.0 KB TG)
+# 3. Wave 2.1 / Wave 4 (K7): Fused Small-B Combine + inv_Basis_2048 + HC Inject (1 <= B <= 16)
 # ==============================================================================
 
 
 @functools.lru_cache(maxsize=None)
-def _get_smallb_combine_invbasis_kernel(with_hc_inject: bool):
+def _get_smallb_combine_invbasis_kernel(with_hc_inject: bool, fp32_inject_mul: bool = False):
     """1-launch (`grid=(B*256, 1, 1)`, `tg=(256, 1, 1)`, 8.0 KB TG SRAM) combine + inv_Basis_2048 (+ HC inject)."""
     if with_hc_inject:
+        if fp32_inject_mul:
+            inj_lines = """
+            hyper_out[h_base + 0ul * 2048ul + ulong(col)] = static_cast<T>(
+                float(hyper_in[h_base + 0ul * 2048ul + ulong(col)]) + sub * iw0);
+            hyper_out[h_base + 1ul * 2048ul + ulong(col)] = static_cast<T>(
+                float(hyper_in[h_base + 1ul * 2048ul + ulong(col)]) + sub * iw1);
+            hyper_out[h_base + 2ul * 2048ul + ulong(col)] = static_cast<T>(
+                float(hyper_in[h_base + 2ul * 2048ul + ulong(col)]) + sub * iw2);
+            hyper_out[h_base + 3ul * 2048ul + ulong(col)] = static_cast<T>(
+                float(hyper_in[h_base + 3ul * 2048ul + ulong(col)]) + sub * iw3);"""
+        else:
+            inj_lines = """
+            hyper_out[h_base + 0ul * 2048ul + ulong(col)] = static_cast<T>(
+                float(hyper_in[h_base + 0ul * 2048ul + ulong(col)]) + float(static_cast<T>(sub * iw0)));
+            hyper_out[h_base + 1ul * 2048ul + ulong(col)] = static_cast<T>(
+                float(hyper_in[h_base + 1ul * 2048ul + ulong(col)]) + float(static_cast<T>(sub * iw1)));
+            hyper_out[h_base + 2ul * 2048ul + ulong(col)] = static_cast<T>(
+                float(hyper_in[h_base + 2ul * 2048ul + ulong(col)]) + float(static_cast<T>(sub * iw2)));
+            hyper_out[h_base + 3ul * 2048ul + ulong(col)] = static_cast<T>(
+                float(hyper_in[h_base + 3ul * 2048ul + ulong(col)]) + float(static_cast<T>(sub * iw3)));"""
         epilogue = f"""
         ulong h_base = ulong(tok) * 8192ul;
         ulong w_base = ulong(tok) * 4ul;
@@ -484,14 +539,7 @@ def _get_smallb_combine_invbasis_kernel(with_hc_inject: bool):
         for (uint s = 0u; s < 8u; ++s) {{
             uint col = s * 256u + tid;
             float sub = float(static_cast<T>(u[s] * {_INV_SQRT_2048:.9g}f * float(signs_h_left[col])));
-            hyper_out[h_base + 0ul * 2048ul + ulong(col)] = static_cast<T>(
-                float(hyper_in[h_base + 0ul * 2048ul + ulong(col)]) + float(static_cast<T>(sub * iw0)));
-            hyper_out[h_base + 1ul * 2048ul + ulong(col)] = static_cast<T>(
-                float(hyper_in[h_base + 1ul * 2048ul + ulong(col)]) + float(static_cast<T>(sub * iw1)));
-            hyper_out[h_base + 2ul * 2048ul + ulong(col)] = static_cast<T>(
-                float(hyper_in[h_base + 2ul * 2048ul + ulong(col)]) + float(static_cast<T>(sub * iw2)));
-            hyper_out[h_base + 3ul * 2048ul + ulong(col)] = static_cast<T>(
-                float(hyper_in[h_base + 3ul * 2048ul + ulong(col)]) + float(static_cast<T>(sub * iw3)));
+            {inj_lines}
         }}
         """
         input_names = [
@@ -505,7 +553,11 @@ def _get_smallb_combine_invbasis_kernel(with_hc_inject: bool):
             "inj_w",
         ]
         output_names = ["hyper_out"]
-        kname = "qwen4_moe_smallb_combine_invbasis_hcinject_2048"
+        kname = (
+            "qwen4_moe_smallb_combine_invbasis_hcinject_2048_fp32mul"
+            if fp32_inject_mul
+            else "qwen4_moe_smallb_combine_invbasis_hcinject_2048"
+        )
     else:
         epilogue = f"""
         MLX_MTL_PRAGMA_UNROLL
@@ -592,8 +644,10 @@ def qwen4_moe_smallb_combine_invbasis_hcinject(
     signs_h_left: mx.array,
     hyper_in: mx.array,
     inj_w: mx.array,
+    *,
+    fp32_inject_mul: bool = False,
 ) -> mx.array:
-    """1-launch small-batch MoE combine + `inv_Basis_2048` + 4-stream HC residual inject (8.0 KB TG SRAM).
+    """1-launch small-batch MoE combine + `inv_Basis_2048` + 4-stream HC residual inject (`1 <= B <= 16`, 8.0 KB TG SRAM).
 
     Args:
         d_out: `(B*8, 2048)` FP32 routed down outputs (before `reduce_k8`).
@@ -604,6 +658,9 @@ def qwen4_moe_smallb_combine_invbasis_hcinject(
         signs_h_left: `(2048,)` FP32 inverse basis signs.
         hyper_in: `(*batch, 8192)` HyperConnection 4-stream state (typically BF16).
         inj_w: `(*batch, 4)` HyperConnection injection weights.
+        fp32_inject_mul: When `True`, computes `T(hyper_in + sub * inj_w)` in FP32 without
+            intermediate BF16 rounding on `sub * inj_w`, matching `megakernel.py` bit-for-bit
+            (default `False` to preserve legacy MLX unfused HC test expectations).
 
     Returns:
         `hyper_out` with exact shape & dtype of `hyper_in`.
@@ -611,7 +668,7 @@ def qwen4_moe_smallb_combine_invbasis_hcinject(
     orig_shape = hyper_in.shape
     out_dtype = hyper_in.dtype
     b = hyper_in.size // 8192
-    assert 1 <= b <= 8 and int(orig_shape[-1]) == 8192, f"Expected 1 <= B <= 8 and D=8192, got {orig_shape}"
+    assert 1 <= b <= 16 and int(orig_shape[-1]) == 8192, f"Expected 1 <= B <= 16 and D=8192, got {orig_shape}"
     p_rows = b * 8
     assert int(d_out.shape[0]) == p_rows and int(d_out.shape[1]) == 2048
 
@@ -630,7 +687,7 @@ def qwen4_moe_smallb_combine_invbasis_hcinject(
     if iw_2d.dtype != out_dtype:
         iw_2d = iw_2d.astype(out_dtype)
 
-    k = _get_smallb_combine_invbasis_kernel(with_hc_inject=True)
+    k = _get_smallb_combine_invbasis_kernel(with_hc_inject=True, fp32_inject_mul=bool(fp32_inject_mul))
     out = k(
         inputs=[d_f32, tok_row_map.reshape(p_rows), tv_f32, sh_f32, sg_f32, signs_h_left, h_2d, iw_2d],
         template=[("T", out_dtype)],
@@ -652,9 +709,9 @@ def qwen4_moe_smallb_combine_invbasis(
     *,
     out_dtype: mx.Dtype = mx.bfloat16,
 ) -> mx.array:
-    """1-launch small-batch MoE combine + `inv_Basis_2048` returning `sub_out [B, 2048]` (8.0 KB TG SRAM)."""
+    """1-launch small-batch MoE combine + `inv_Basis_2048` returning `sub_out [B, 2048]` (`1 <= B <= 16`, 8.0 KB TG SRAM)."""
     b = sh_down_rot.size // 2048
-    assert 1 <= b <= 8 and int(sh_down_rot.shape[-1]) == 2048, f"Expected 1 <= B <= 8 and H=2048, got {sh_down_rot.shape}"
+    assert 1 <= b <= 16 and int(sh_down_rot.shape[-1]) == 2048, f"Expected 1 <= B <= 16 and H=2048, got {sh_down_rot.shape}"
     p_rows = b * 8
     assert int(d_out.shape[0]) == p_rows and int(d_out.shape[1]) == 2048
 

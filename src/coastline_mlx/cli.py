@@ -118,7 +118,10 @@ def _maybe_apply_inkling_cb_boost(argv: Optional[Sequence[str]] = None) -> bool:
     return False
 
 
+from coastline_mlx.reclaim import configure_mlx_cb_env, configure_mlx_memory_limits
+
 _maybe_apply_inkling_cb_boost()
+configure_mlx_cb_env()
 
 import mlx.core as mx
 
@@ -552,7 +555,7 @@ def _stream_single_turn(
                 top_k=args.top_k,
                 eos_token_ids=eos_ids,
             )
-    elif isinstance(drafter, CoastlineQwen4DFlashDrafter) and eff_presence == 0.0:
+    elif isinstance(drafter, CoastlineQwen4DFlashDrafter):
         spec_stats = DFlashSpecStats()
         gen_iter = speculative_stream_generate_qwen4_dflash(
             model,
@@ -562,11 +565,12 @@ def _stream_single_turn(
             temp=args.temp,
             top_p=args.top_p,
             top_k=args.top_k,
+            presence_penalty=eff_presence,
             eos_token_ids=eos_ids,
             adaptive_l1=(str(args.speculative).lower() == "auto"),
             stats_out=spec_stats,
         )
-    elif drafter is not None and not isinstance(drafter, CoastlineQwen4DFlashDrafter):
+    elif drafter is not None:
         spec_stats = SpeculativeStats()
         gen_iter = speculative_stream_generate(
             model,
@@ -628,6 +632,7 @@ def _stream_single_turn(
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    configure_mlx_cb_env()
     disk_cache_dir = (
         (
             args.cache_dir
@@ -765,7 +770,9 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         verbose=True,
     )
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
-    _apply_mlx_cache_limit(_resolve_max_cache_gb(args.max_cache_gb, is_inkling2=is_inkling2))
+    is_loyal = isinstance(model, LoyalQwen38Model)
+    model_family = "inkling2" if is_inkling2 else ("loyal" if is_loyal else "qwen4")
+    configure_mlx_memory_limits(args.max_cache_gb, model_family=model_family)
 
     def _encode_messages(msgs: List[Dict[str, str]]) -> List[int]:
         if (not args.no_chat_template) and hasattr(tokenizer, "apply_chat_template"):
@@ -892,7 +899,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     is_inkling2 = isinstance(model, CoastlineInkling2Model)
     is_loyal = isinstance(model, LoyalQwen38Model)
     is_dflash = isinstance(drafter, CoastlineQwen4DFlashDrafter)
-    _apply_mlx_cache_limit(_resolve_max_cache_gb(args.max_cache_gb, is_inkling2=is_inkling2))
+    model_family = "inkling2" if is_inkling2 else ("loyal" if is_loyal else "qwen4")
+    configure_mlx_memory_limits(args.max_cache_gb, model_family=model_family)
     eff_mtp_steps = int(args.mtp_steps) if args.mtp_steps is not None else (3 if is_loyal else 5)
     k_ink = min(max(eff_mtp_steps, 1), 6)
 

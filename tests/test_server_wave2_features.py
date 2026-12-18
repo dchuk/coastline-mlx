@@ -652,7 +652,7 @@ def test_anthropic_messages_non_streaming_streaming_tools_and_count_tokens() -> 
     assert mdata["stop_reason"] == "tool_use"
     assert mdata["usage"]["input_tokens"] > 0
     assert mdata["usage"]["output_tokens"] > 0
-    assert mdata["content"][0] == {"type": "thinking", "thinking": "Checking file."}
+    assert mdata["content"][0] == {"type": "thinking", "thinking": "Checking file.", "signature": ""}
     assert mdata["content"][1]["type"] == "tool_use"
     assert mdata["content"][1]["name"] == "read_file"
     assert mdata["content"][1]["input"] == {"path": "app.py"}

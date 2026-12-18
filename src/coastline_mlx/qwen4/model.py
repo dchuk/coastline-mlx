@@ -50,13 +50,18 @@ from coastline_mlx.kernels.gdn_prefill_opt import (
     gdn_packed_window_verify_enabled,
     gdn_prefill_prework_enabled,
     gdn_prompt_delta_xor_enabled,
+    gdn_verify_no_state_write_enabled,
     get_shared_cold_zero_gdn_states,
 )
 from coastline_mlx.kernels.gdn_wy_prefill import (
     can_use_gdn_wy_prefill,
     gated_delta_wy_prefill,
 )
-from coastline_mlx.kernels.parallel_argmax import parallel_argmax, qwen4_valid_vocab
+from coastline_mlx.kernels.parallel_argmax import (
+    parallel_argmax,
+    parallel_argmax_top2,
+    qwen4_valid_vocab,
+)
 from coastline_mlx.kernels.transforms import (
     BACKBONE_LEFT_SEED,
     BACKBONE_RIGHT_SEED,
@@ -82,14 +87,10 @@ from coastline_mlx.qwen4.gemv import (
     _safe_fp16_cast,
     build_paired_lut_200,
     build_paired_lut_300,
-    fused_hc_double_inject_prologue_8192,
-    fused_hc_epilogue_rht8192_mix_small_b,
-    fused_hc_mid_rht256_silu_rht256_small_b,
-    fused_hc_prologue_8192_small_b,
-    fused_hc_residual_inject_8192_small_b,
-    fused_moe_router_topk8,
     cquant_dual_gemv_300_soa,
+    cquant_gemm_small_b_soa,
     cquant_linear_rot,
+    cquant_lm_head_argmax_top2_soa,
     cquant_moe_indexed_down_2d_soa,
     cquant_moe_indexed_down_reduce_soa,
     cquant_moe_indexed_gate_up_soa,
@@ -98,9 +99,18 @@ from coastline_mlx.qwen4.gemv import (
     cquant_moe_prefill_small_reg_down_soa,
     cquant_moe_prefill_small_reg_gate_up_soa,
     cquant_moe_small_b_gpu_soa,
+    fused_hc_double_inject_prologue_8192,
+    fused_hc_epilogue_rht8192_mix_small_b,
+    fused_hc_mid_rht256_silu_rht256_small_b,
+    fused_hc_mid_rht256_silu_rht256_splitk_small_b,
+    fused_hc_prologue_8192_small_b,
+    fused_hc_residual_inject_8192_small_b,
+    fused_moe_router_topk8,
     qwen4_fp16_prefill_enabled,
+    qwen4_fused_lm_head_argmax_enabled,
     qwen4_hc_prefill_fused_enabled,
     qwen4_hc_small_b_enabled,
+    verify_fp32_parity_enabled,
 )
 from coastline_mlx.qwen4.moe_opt_kernels import (
     qwen4_moe_prefill_softmax_topk,
@@ -136,10 +146,13 @@ from coastline_mlx.qwen4.qsa_kernels import (
     qwen4_causal_softmax_prefill_sdpa,
     qwen4_direct_vector_sdpa,
     qwen4_direct_vector_sdpa_enabled,
+    qwen4_qsa_dense_gqa8_attention,
     qwen4_qsa_fast_indexer_enabled,
+    qwen4_qsa_gqa8_attn_enabled,
     qwen4_qsa_index_query_norm_rope,
     qwen4_qsa_indexer_select,
     qwen4_qsa_parallel_decode_enabled,
+    qwen4_qsa_pool_aligned,
     qwen4_qsa_sparse_decode_parallel,
     qwen4_qsa_sparse_prefill_split,
     qwen4_qsa_sparse_split_enabled,
@@ -168,6 +181,8 @@ from coastline_mlx.qwen4.tq4 import (
     TQ4KVCache,
     _sdpa_prefill_maybe_fused,
     qwen4_qsa_force_fused_enabled,
+    tq4_exact_cold_parity_enabled,
+    tq4_mma_prefill_enabled,
     tq4_packed_prefill_enabled,
     tq4_unpack,
 )
@@ -909,9 +924,40 @@ class Qwen4QuantLMHead(nn.Module):
             outs.append(y_blk.astype(eff_dtype))
         return mx.concatenate(outs, axis=-1).reshape(*orig_shape[:-1], out_rows)
 
+    def forward_argmax_top2(self, x: mx.array) -> Tuple[mx.array, mx.array, mx.array]:
+        """Return `(top1_idx uint32, top1_val float32, top2_val float32)` via fused zero-logits LM head when eligible."""
+        orig_shape = x.shape
+        b_tot = x.size // self.hidden_size
+        valid_v = qwen4_valid_vocab(int(self.vocab_size))
+        if (
+            1 <= b_tot <= 16
+            and self.proj.soa is not None
+            and round(self.proj.bpw, 2) == 3.0
+            and self.vocab_size % 16 == 0
+            and self.hidden_size % 256 == 0
+            and qwen4_fused_lm_head_argmax_enabled()
+            and not (b_tot > 1 and verify_fp32_parity_enabled())
+        ):
+            x_rot = self.basis_right.apply_last(
+                x.reshape(b_tot, self.hidden_size), out_dtype=mx.float32
+            )
+            i1, v1, v2 = cquant_lm_head_argmax_top2_soa(
+                x_rot,
+                self.proj.soa,
+                self.proj.lut,
+                self.proj.row_alpha,
+                self.vocab_size,
+                self.hidden_size,
+                valid_vocab=valid_v,
+                bpw=self.proj.bpw,
+            )
+            out_shape = orig_shape[:-1]
+            return i1.reshape(out_shape), v1.reshape(out_shape), v2.reshape(out_shape)
+        return parallel_argmax_top2(self(x), axis=-1, valid_vocab=valid_v)
+
     def forward_argmax(self, x: mx.array) -> mx.array:
-        """Evaluate full logits and return 2-pass parallel argmax token IDs (`uint32`)."""
-        return parallel_argmax(self(x), axis=-1, valid_vocab=qwen4_valid_vocab(int(self.vocab_size)))
+        """Evaluate argmax token IDs (`uint32`), using fused zero-logits LM head when eligible."""
+        return self.forward_argmax_top2(x)[0]
 
 
 # ==============================================================================
@@ -987,10 +1033,34 @@ class Qwen4GatedResidual(nn.Module):
     ):
         """Finish multi-row fused HC (`2..4096` tokens) from precomputed `(normed, normed_rot, inj_w)`."""
         assert self.input_mix_weight_down is not None and self.input_mix_weight_up is not None
-        down_rot = self.input_mix_weight_down(normed_rot, apply_right=False, apply_left=False)
-        mid_rot = fused_hc_mid_rht256_silu_rht256_small_b(
-            down_rot, self.basis_256_l.signs, self.basis_256_r.signs, out_dtype=mx.float16
-        )
+        n_tok = int(batch_shape[0]) * int(batch_shape[1])
+        if (
+            2 <= n_tok <= 8
+            and self.input_mix_weight_down.soa is not None
+            and self.input_mix_weight_down.m == 256
+            and self.input_mix_weight_down.n == 8192
+            and not verify_fp32_parity_enabled()
+        ):
+            down_parts = cquant_gemm_small_b_soa(
+                normed_rot,
+                self.input_mix_weight_down.soa,
+                self.input_mix_weight_down.lut,
+                self.input_mix_weight_down.row_alpha,
+                self.input_mix_weight_down.m,
+                self.input_mix_weight_down.n,
+                self.input_mix_weight_down.bpw,
+                num_sg=self.input_mix_weight_down.num_sg,
+                split_k=8,
+                return_partials=True,
+            )
+            mid_rot = fused_hc_mid_rht256_silu_rht256_splitk_small_b(
+                down_parts, self.basis_256_l.signs, self.basis_256_r.signs, out_dtype=mx.float16
+            )
+        else:
+            down_rot = self.input_mix_weight_down(normed_rot, apply_right=False, apply_left=False)
+            mid_rot = fused_hc_mid_rht256_silu_rht256_small_b(
+                down_rot, self.basis_256_l.signs, self.basis_256_r.signs, out_dtype=mx.float16
+            )
         up_rot = self.input_mix_weight_up(mid_rot, apply_right=False, apply_left=False)
         mixed = fused_hc_epilogue_rht8192_mix_small_b(
             up_rot, normed, self.basis_8192_l.signs, out_batch_shape=batch_shape
@@ -1556,7 +1626,11 @@ class Qwen4Q4_0EngramTable:
                             pass
                 self._ssd_fd = fd
                 try:
-                    if resolve_qwen4_opt_flag("COASTLINE_QWEN4_SSD_POOL"):
+                    if resolve_g13_bool_flag(
+                        "COASTLINE_QWEN4_SSD_POOL",
+                        default_on_g13=True,
+                        detector=lambda: True,
+                    ):
                         self._ssd_pool = ThreadPoolExecutor(
                             max_workers=16, thread_name_prefix="qwen4_engram_ssd"
                         )
@@ -2288,7 +2362,7 @@ class Qwen4Q4_0EngramTable:
                             cqp[sl] = q_arr
                             csc[sl] = s_arr
                             ck[sl] = r
-            elif n_m > 32:
+            elif n_m >= 8:
                 n_workers = 8
                 indexed_rows = list(enumerate(rows_list))
                 chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
@@ -2465,7 +2539,7 @@ class Qwen4Q4_0EngramTable:
                         for batch in pool.map(_fetch_qp_chunk, chunks):
                             for idx_r, r, q_buf in batch:
                                 miss_qp[idx_r] = decode_qp(q_buf, qp_rb, r)
-                elif n_m > 32:
+                elif n_m >= 8:
                     n_workers = 8
                     indexed_rows = list(enumerate(rows_list))
                     chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
@@ -2519,7 +2593,7 @@ class Qwen4Q4_0EngramTable:
                                 q_arr, s_arr = decode_pair(q_buf, s_buf, qp_rb, sc_rb, r)
                                 miss_qp[idx_r] = q_arr
                                 miss_sc[idx_r] = s_arr
-                elif n_m > 32:
+                elif n_m >= 8:
                     n_workers = 8
                     indexed_rows = list(enumerate(rows_list))
                     chunks = [indexed_rows[i::n_workers] for i in range(n_workers)]
@@ -3140,6 +3214,45 @@ class Qwen4GatedDeltaNet(nn.Module):
                 snap_out["pre_ssm"] = base_ssm
                 snap_out["pending_prefix"] = pending
                 snap_out["ssm_snaps"] = None
+        elif (
+            use_fused
+            and 2 <= L <= 8
+            and self._conv_weight_2d is not None
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.conv_kernel_size == 4
+            and gdn_prefill_prework_enabled()
+        ):
+            q_in, k_in, v, g, beta, new_conv_state = fused_gdn_prefill_prework_slide4(
+                mixed_qkv,
+                conv_state,
+                self._conv_weight_2d,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                num_k_heads=self.num_k_heads,
+                num_v_heads=self.num_v_heads,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                fp32_silu=True,
+                write_conv_state=True,
+            )
+            if cache is not None:
+                cache[0] = new_conv_state
+            skip_state_write = bool(want_snap and gdn_verify_no_state_write_enabled())
+            out, new_state, base_ssm, pending = qwen4_gdn_step_or_deferred(
+                q_in, k_in, v, g, beta, cache, write_state=not skip_state_write
+            )
+            if want_snap:
+                # Zero-copy deferred GDN rollback: defer conv_history slice until rollback(keep < verify_len).
+                snap_out["conv_history"] = None
+                snap_out["conv_pair"] = (conv_state, mixed_qkv)
+                snap_out["pre_ssm"] = base_ssm
+                snap_out["pending_prefix"] = pending
+                snap_out["replay_args"] = (q_in, k_in, v, g, beta)
+                snap_out["ssm_snaps"] = None
+                snap_out["state_written"] = new_state is not None
         elif use_fused and 2 <= L <= 8 and self._conv_weight_2d is not None:
             q_in, k_in, v, g, beta, conv_input = fused_gdn_pre_delta_multi(
                 mixed_qkv, a, b, conv_state, self._conv_weight_2d, self.A_log, self.dt_bias,
@@ -3149,7 +3262,10 @@ class Qwen4GatedDeltaNet(nn.Module):
             )
             if cache is not None:
                 cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
-            out, new_state, base_ssm, pending = qwen4_gdn_step_or_deferred(q_in, k_in, v, g, beta, cache)
+            skip_state_write = bool(want_snap and gdn_verify_no_state_write_enabled())
+            out, new_state, base_ssm, pending = qwen4_gdn_step_or_deferred(
+                q_in, k_in, v, g, beta, cache, write_state=not skip_state_write
+            )
             if want_snap:
                 # Zero-copy deferred GDN rollback: keep untouched `base_ssm` + tiny replay tuple (~15 KB).
                 snap_out["conv_history"] = conv_input
@@ -3157,6 +3273,7 @@ class Qwen4GatedDeltaNet(nn.Module):
                 snap_out["pending_prefix"] = pending
                 snap_out["replay_args"] = (q_in, k_in, v, g, beta)
                 snap_out["ssm_snaps"] = None
+                snap_out["state_written"] = new_state is not None
         else:
             conv_input: Optional[mx.array] = None
             if (
@@ -3234,7 +3351,7 @@ class Qwen4GatedDeltaNet(nn.Module):
                 snap_out["pending_prefix"] = pending
                 snap_out["ssm_snaps"] = None
 
-        if cache is not None:
+        if cache is not None and new_state is not None:
             set_qwen4_gdn_ssm_state(cache, new_state, clear_pending=True)
 
         if use_fused and B == 1 and L == 1 and self.value_dim == 4096:
@@ -3259,6 +3376,7 @@ class Qwen4GatedDeltaNet(nn.Module):
                 self.basis_out_in.signs,
                 eps=self.norm.eps,
                 out_dtype=mx.float32 if B * L <= 8 else prefill_rot_dtype,
+                match_t1_round=(B * L <= 8 and verify_fp32_parity_enabled()),
             )
             if return_rot:
                 return self.out_proj(out_rot, apply_right=False, apply_left=False)
@@ -3392,16 +3510,31 @@ class Qwen4Attention(nn.Module):
                 rem = n_avail - n_new * self.idx_compress
                 pooled_keys = idx_cache.get("pooled_keys")
                 if n_new > 0:
-                    blk_k = partial[:, : n_new * self.idx_compress, :].reshape(B, n_new, self.idx_compress, self.idx_head_dim)
-                    new_pooled = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(partial.dtype))
-                    new_pooled = mx.fast.rope(
-                        new_pooled[:, None, :, :],
-                        dims=self.rotary_dim,
-                        traditional=False,
-                        base=self.rope_theta,
-                        scale=float(self.idx_compress),
-                        offset=n_pooled,
-                    )[:, 0, :, :]
+                    if (
+                        qwen4_qsa_fast_indexer_enabled()
+                        and self.idx_head_dim == 128
+                        and self.rotary_dim in (0, 64)
+                    ):
+                        new_pooled = qwen4_qsa_pool_aligned(
+                            partial[:, : n_new * self.idx_compress, :],
+                            self.idx_k_norm.weight_plus_1,
+                            block_offset=n_pooled,
+                            compress_ratio=self.idx_compress,
+                            rotary_dim=self.rotary_dim,
+                            rope_theta=self.rope_theta,
+                            eps=self.idx_k_norm.eps,
+                        )
+                    else:
+                        blk_k = partial[:, : n_new * self.idx_compress, :].reshape(B, n_new, self.idx_compress, self.idx_head_dim)
+                        new_pooled = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(partial.dtype))
+                        new_pooled = mx.fast.rope(
+                            new_pooled[:, None, :, :],
+                            dims=self.rotary_dim,
+                            traditional=False,
+                            base=self.rope_theta,
+                            scale=float(self.idx_compress),
+                            offset=n_pooled,
+                        )[:, 0, :, :]
                     step_blocks = 256
                     need_blocks = n_pooled + n_new
                     if pooled_keys is None or need_blocks > int(pooled_keys.shape[1]):
@@ -3434,16 +3567,31 @@ class Qwen4Attention(nn.Module):
         if kv_len <= budget:
             return None, 0
         n_blocks = kv_len // self.idx_compress
-        blk_k = raw_k_cur[:, : n_blocks * self.idx_compress, :].reshape(B, n_blocks, self.idx_compress, self.idx_head_dim)
-        pooled_k = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(raw_k_cur.dtype))
-        pooled_k = mx.fast.rope(
-            pooled_k[:, None, :, :],
-            dims=self.rotary_dim,
-            traditional=False,
-            base=self.rope_theta,
-            scale=float(self.idx_compress),
-            offset=0,
-        )[:, 0, :, :]
+        if (
+            qwen4_qsa_fast_indexer_enabled()
+            and self.idx_head_dim == 128
+            and self.rotary_dim in (0, 64)
+        ):
+            pooled_k = qwen4_qsa_pool_aligned(
+                raw_k_cur[:, : n_blocks * self.idx_compress, :],
+                self.idx_k_norm.weight_plus_1,
+                block_offset=0,
+                compress_ratio=self.idx_compress,
+                rotary_dim=self.rotary_dim,
+                rope_theta=self.rope_theta,
+                eps=self.idx_k_norm.eps,
+            )
+        else:
+            blk_k = raw_k_cur[:, : n_blocks * self.idx_compress, :].reshape(B, n_blocks, self.idx_compress, self.idx_head_dim)
+            pooled_k = self.idx_k_norm(mx.mean(blk_k.astype(mx.float32), axis=2).astype(raw_k_cur.dtype))
+            pooled_k = mx.fast.rope(
+                pooled_k[:, None, :, :],
+                dims=self.rotary_dim,
+                traditional=False,
+                base=self.rope_theta,
+                scale=float(self.idx_compress),
+                offset=0,
+            )[:, 0, :, :]
         return pooled_k, n_blocks
 
     def _compute_qsa_top_blocks_fast(
@@ -3876,7 +4024,21 @@ class Qwen4Attention(nn.Module):
             kv_len = int(cache.update(keys, values))
             want_top_blocks = (
                 std_qsa_geom
-                and (L_q <= 8 or (q_offset > 0 and tq4_packed_prefill_enabled()))
+                and (
+                    L_q <= 8
+                    or (
+                        q_offset > 0
+                        and (
+                            (L_q <= 64 and tq4_packed_prefill_enabled())
+                            or (L_q > 64 and tq4_mma_prefill_enabled())
+                        )
+                    )
+                    or (
+                        q_offset == 0
+                        and L_q > self.idx_budget
+                        and tq4_mma_prefill_enabled()
+                    )
+                )
             )
             if use_sparse_prefill and not want_top_blocks:
                 eff_budget = resolve_qsa_prefill_budget(self.idx_budget, self.idx_compress)
@@ -3899,6 +4061,7 @@ class Qwen4Attention(nn.Module):
                         and kv_len <= 2048
                         and mask_is_causal
                         and qwen4_causal_softmax_prefill_enabled()
+                        and not tq4_exact_cold_parity_enabled()
                     ):
                         attn = qwen4_causal_softmax_prefill_sdpa(
                             queries, raw_kv[0], raw_kv[1], scale=self.scale, past_len=0
@@ -3958,6 +4121,7 @@ class Qwen4Attention(nn.Module):
                     and eff_mask is mask
                     and mask_is_causal
                     and qwen4_causal_softmax_prefill_enabled()
+                    and not tq4_exact_cold_parity_enabled()
                 ):
                     attn = qwen4_causal_softmax_prefill_sdpa(
                         queries, raw_kv[0], raw_kv[1], scale=self.scale, past_len=0
@@ -4016,11 +4180,11 @@ class Qwen4Attention(nn.Module):
                 and mask_is_causal
                 and (
                     (kv_len <= self.idx_budget and (
-                        (1 <= L_q <= 8 and qwen4_direct_vector_sdpa_enabled())
+                        (1 <= L_q <= 8 and (qwen4_qsa_gqa8_attn_enabled() or qwen4_direct_vector_sdpa_enabled()))
                         or (L_q >= 9 and qwen4_causal_softmax_prefill_enabled())
                     ))
                     or (kv_len > self.idx_budget and (
-                        (1 <= L_q <= 8 and qwen4_qsa_parallel_decode_enabled())
+                        (1 <= L_q <= 8 and (qwen4_qsa_gqa8_attn_enabled() or qwen4_qsa_parallel_decode_enabled()))
                         or (L_q > 8 and qwen4_qsa_sparse_split_enabled())
                     ))
                 )
@@ -4043,12 +4207,38 @@ class Qwen4Attention(nn.Module):
                             queries, keys, values, past_len=q_offset, scale=self.scale, gate=pass_gate
                         )
                         gate_fused = pass_gate is not None
+                    elif 1 <= L_q <= 8 and qwen4_qsa_gqa8_attn_enabled():
+                        pass_gate = gate if L_q >= 2 else None
+                        attn = qwen4_qsa_dense_gqa8_attention(
+                            queries,
+                            keys,
+                            values,
+                            top_blocks=None,
+                            past_len=q_offset,
+                            scale=self.scale,
+                            compress_ratio=self.idx_compress,
+                            gate=pass_gate,
+                        )
+                        gate_fused = pass_gate is not None
                     elif L_q >= 9 and kv_len <= 2048 and qwen4_causal_softmax_prefill_enabled():
                         attn = qwen4_causal_softmax_prefill_sdpa(
                             queries, keys, values, scale=self.scale, past_len=q_offset
                         )
                     else:
                         attn = _sdpa_prefill_maybe_fused(queries, keys, values, scale=self.scale, mask=mask)
+                elif 1 <= L_q <= 8 and qwen4_qsa_gqa8_attn_enabled():
+                    pass_gate = gate if L_q >= 2 else None
+                    attn = qwen4_qsa_dense_gqa8_attention(
+                        queries,
+                        keys,
+                        values,
+                        top_blocks=top_blk,
+                        past_len=q_offset,
+                        scale=self.scale,
+                        compress_ratio=self.idx_compress,
+                        gate=pass_gate,
+                    )
+                    gate_fused = pass_gate is not None
                 elif 1 <= L_q <= 8 and qwen4_qsa_parallel_decode_enabled():
                     attn = qwen4_qsa_sparse_decode_parallel(
                         queries, keys, values, top_blk, past_len=q_offset, scale=self.scale, compress_ratio=self.idx_compress
@@ -4242,11 +4432,12 @@ class Qwen4SparseMoeBlock(nn.Module):
         return sh_down_rot, s_gate
 
     def supports_small_b_fused_hc_inject(self, hidden_states: mx.array, hyper_in: mx.array) -> bool:
-        """Return True if `2 <= B*T <= 8` MoE can fuse combine + `inv_Basis_2048` + HC inject in 1 launch."""
+        """Return True if `2 <= B*T <= 16` MoE can fuse combine + `inv_Basis_2048` + HC inject in 1 launch."""
         B, T, H = hidden_states.shape
         N_tok = B * T
         return bool(
-            2 <= N_tok <= 8
+            2 <= N_tok <= 16
+            and (N_tok <= 8 or resolve_prefill_moe_topk(self.top_k) == 8)
             and H == 2048
             and int(hyper_in.shape[-1]) == 8192
             and self.top_k == 8
@@ -4302,7 +4493,7 @@ class Qwen4SparseMoeBlock(nn.Module):
             and tok_row_map is not None
         ):
             d_out = cquant_moe_small_b_gpu_soa(
-                x_rot.astype(mx.float16),
+                _safe_fp16_cast(x_rot),
                 None,
                 top_val,
                 self.basis_i_left.signs,
@@ -4323,6 +4514,7 @@ class Qwen4SparseMoeBlock(nn.Module):
                     self.basis_h_left.signs,
                     hyper_in,
                     inj_w,
+                    fp32_inject_mul=verify_fp32_parity_enabled(),
                 )
             sub_out = qwen4_moe_smallb_combine_invbasis(
                 d_out,
@@ -4336,7 +4528,7 @@ class Qwen4SparseMoeBlock(nn.Module):
             return sub_out.reshape(B, T, H)
 
         final_rot = cquant_moe_small_b_gpu_soa(
-            x_rot.astype(mx.float16),
+            _safe_fp16_cast(x_rot),
             top_idx_arg,
             top_val,
             self.basis_i_left.signs,
@@ -4349,7 +4541,9 @@ class Qwen4SparseMoeBlock(nn.Module):
         comb_rot = final_rot + sh_down_rot * s_gate
         sub_out = self.basis_h_left.apply_last_inv(comb_rot, out_dtype=hidden_states.dtype).reshape(B, T, H)
         if hyper_in is not None and inj_w is not None:
-            return fused_hc_residual_inject_8192_small_b(hyper_in, sub_out, inj_w)
+            return fused_hc_residual_inject_8192_small_b(
+                hyper_in, sub_out, inj_w, fp32_inject_mul=verify_fp32_parity_enabled()
+            )
         return sub_out
 
     def forward_small_b_with_hc_inject(
@@ -4416,9 +4610,10 @@ class Qwen4SparseMoeBlock(nn.Module):
             comb_rot = routed_rot[None, :] + sh_down_rot * s_gate
             return self.basis_h_left.apply_last_inv(comb_rot, out_dtype=hidden_states.dtype).reshape(B, T, H)
 
-        # Zero-sync, 100%-deterministic pure-GPU MoE path for small-batch verification (2 <= N_tok <= 8)
+        # Zero-sync, 100%-deterministic pure-GPU MoE path for small-batch verification (2 <= N_tok <= 16)
         if (
-            2 <= N_tok <= 8
+            2 <= N_tok <= 16
+            and (N_tok <= 8 or resolve_prefill_moe_topk(self.top_k) == 8)
             and self.top_k == 8
             and self.num_experts == 256
             and self.gate_soa is not None
@@ -5002,10 +5197,10 @@ class Qwen4DecoderLayer(nn.Module):
                 )
                 if (
                     use_fused_inj
-                    and 9 <= B * T <= 4096
+                    and 2 <= B * T <= 4096
                     and self.mlp_hyper_connection.supports_hc_multi_fused(hyper_in)
                 ):
-                    # Single launch: fuse Attn residual inject + MLP HC prologue when next layer cannot doubleInject!
+                    # Single launch: fuse Attn residual inject + MLP HC prologue on verify (2..8) & prefill (9..4096)!
                     hidden_states, mlp_normed, mlp_normed_rot, mlp_inj_w = fused_hc_prologue_8192_small_b(
                         hyper_in,
                         self.mlp_hyper_connection.hc_norm.weight_plus_1,
@@ -5016,13 +5211,16 @@ class Qwen4DecoderLayer(nn.Module):
                         pending_branch=sub_out,
                         pending_inj=inj_w,
                         write_hyper=True,
+                        fp32_inject_mul=verify_fp32_parity_enabled(),
                     )
                     mlp_mixed, mlp_hyper_in, mlp_inj_w = self.mlp_hyper_connection.forward_from_normed_multi(
                         hidden_states, mlp_normed, mlp_normed_rot, mlp_inj_w, batch_shape=(B, T)
                     )
                 else:
                     if use_fused_inj:
-                        hidden_states = fused_hc_residual_inject_8192_small_b(hyper_in, sub_out, inj_w)
+                        hidden_states = fused_hc_residual_inject_8192_small_b(
+                            hyper_in, sub_out, inj_w, fp32_inject_mul=verify_fp32_parity_enabled()
+                        )
                     else:
                         hidden_states = hyper_in + (sub_out[:, :, None, :] * inj_w[:, :, :, None]).reshape(B, T, -1)
                     mlp_mixed, mlp_hyper_in, mlp_inj_w = self.mlp_hyper_connection(hidden_states)
@@ -5054,7 +5252,7 @@ class Qwen4DecoderLayer(nn.Module):
         if (
             not can_double_inject
             and self.mlp_hyper_connection.use_fused_hc
-            and 2 <= B * T <= 8
+            and 2 <= B * T <= 16
             and mlp_hyper_in.dtype == mx.bfloat16
             and hasattr(self.mlp, "supports_small_b_fused_hc_inject")
             and self.mlp.supports_small_b_fused_hc_inject(mlp_mixed, mlp_hyper_in)
@@ -5097,7 +5295,9 @@ class Qwen4DecoderLayer(nn.Module):
             and int(mlp_hyper_in.shape[-1]) == 8192
             and int(sub_out.shape[-1]) == 2048
         ):
-            hidden_states = fused_hc_residual_inject_8192_small_b(mlp_hyper_in, sub_out, mlp_inj_w)
+            hidden_states = fused_hc_residual_inject_8192_small_b(
+                mlp_hyper_in, sub_out, mlp_inj_w, fp32_inject_mul=verify_fp32_parity_enabled()
+            )
         else:
             hidden_states = mlp_hyper_in + (sub_out[:, :, None, :] * mlp_inj_w[:, :, :, None]).reshape(B, T, -1)
         if next_multi_hc is not None:
@@ -5170,9 +5370,18 @@ class CoastlineQwen4Cache:
                             raise RuntimeError(
                                 f"Missing GDN verification snapshot for layer {i} during rollback({keep}, {verify_len})."
                             )
-                        conv_hist = snap["conv_history"]
+                        conv_hist = snap.get("conv_history")
                         n_keep = int(self.config.linear_conv_kernel_dim) - 1
-                        c[0] = mx.contiguous(conv_hist[:, keep : keep + n_keep, :])
+                        if conv_hist is not None:
+                            c[0] = mx.contiguous(conv_hist[:, keep : keep + n_keep, :])
+                        else:
+                            prev_conv, mqkv = snap["conv_pair"]
+                            if keep == 0:
+                                c[0] = prev_conv
+                            elif keep >= n_keep:
+                                c[0] = mx.contiguous(mqkv[:, keep - n_keep : keep, :])
+                            else:
+                                c[0] = mx.concatenate([prev_conv[:, keep:, :], mqkv[:, :keep, :]], axis=1)
                         qwen4_gdn_rollback_layer(c, snap, keep, verify_len)
 
                 for i, d in self.idx_caches.items():
@@ -5210,6 +5419,12 @@ class CoastlineQwen4Cache:
                     if conv_hist is not None:
                         short_len = (int(self.config.ple_conv_kernel_size) - 1) * 3
                         self.ple_cache["conv_state"] = mx.contiguous(conv_hist[:, keep : keep + short_len, :])
+            else:
+                for i, c in enumerate(self.layer_caches):
+                    if not isinstance(c, (KVCache, TQ4KVCache)):
+                        snap = self._verify_gdn_snaps.get(i)
+                        if snap is not None and snap.get("state_written") is False:
+                            qwen4_gdn_rollback_layer(c, snap, keep, verify_len)
         finally:
             self.clear_verify_snapshots()
 
@@ -5700,6 +5915,11 @@ class CoastlineQwen4Model(nn.Module):
         pre_multi_hc: Optional[Tuple[mx.array, mx.array, Optional[mx.array]]] = None
         eval_per_layer = (B * T >= 512) and (_qwen4_gpu_moe_prefill_enabled() or qwen4_fused_moe_mma_enabled())
         prefill_async_window = resolve_qwen4_prefill_async_window() if eval_per_layer else 0
+        decode_async_cuts: Tuple[int, ...] = (
+            _resolve_async_pipe_cuts()
+            if (B == 1 and 1 <= T <= 8 and not eval_per_layer and not async_pipe_explicit_off)
+            else ()
+        )
         pending_layer_evals: "deque[List[Any]]" = deque()
         for i, layer in enumerate(self.layers):
             next_hc = None
@@ -5822,6 +6042,16 @@ class CoastlineQwen4Model(nn.Module):
                         mx.eval(*pending_layer_evals.popleft())
                 else:
                     mx.eval(to_eval)
+            elif decode_async_cuts and i in decode_async_cuts:
+                if pre_pro is not None:
+                    mx.async_eval(h, pre_pro[0], pre_pro[1])
+                elif pre_multi_hc is not None:
+                    if pre_multi_hc[2] is not None:
+                        mx.async_eval(h, pre_multi_hc[0], pre_multi_hc[1], pre_multi_hc[2])
+                    else:
+                        mx.async_eval(h, pre_multi_hc[0], pre_multi_hc[1])
+                else:
+                    mx.async_eval(h)
 
         if pre_pro is not None:
             h_out = self.hyper_connection_mixer.forward_from_prologue(h, pre_pro[0], pre_pro[1])

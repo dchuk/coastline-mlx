@@ -720,7 +720,8 @@ def test_dflash_kv_ring_sliding_window_snapshot_rewind_clone_reset() -> None:
     assert ring.seq_pos == 5
     assert ring.ctx_len == 5
     assert ring.layers[0][0] is not None
-    assert int(ring.layers[0][0].shape[2]) == 5
+    # Wave 4 circular ring preallocates full max_ctx_tokens capacity (12) while tracking ctx_len=5.
+    assert int(ring.layers[0][0].shape[2]) == 12
 
     snap = ring.snapshot()
     cloned = ring.clone()
@@ -767,39 +768,41 @@ def test_dflash_kv_ring_sliding_window_snapshot_rewind_clone_reset() -> None:
 
 
 def test_adaptive_controller_fallback_backoff_and_recovery() -> None:
-    # 1. Low acceptance -> drops to L=1 and backs off reprobe interval 24 -> 48 -> 96
+    # 1. Cold-window low acceptance (l1_ema_secs is None): drops to L=1 WITHOUT doubling backoff (24)
     ctrl = DFlashAdaptiveController(first_token=42, enabled=True)
     assert ctrl.use_dflash is True
     for _ in range(3):
         assert ctrl.observe_dflash([1, 2], 0.055) is False
     assert ctrl.observe_dflash([3, 4], 0.055) is True
     assert ctrl.use_dflash is False
-    assert ctrl.reprobe_interval == 48
+    assert ctrl.reprobe_interval == 24
     assert ctrl.ema_accept < ctrl.default_step_time_ratio
 
-    # Stays in L=1 for 47 steps; 48th step re-probes DFlash2
-    for _ in range(47):
+    # Stays in L=1 for 23 steps (calibrating l1_ema_secs); 24th step re-probes DFlash2
+    for _ in range(23):
         assert ctrl.observe_l1([10], 0.020) is False
     assert ctrl.observe_l1([10], 0.020) is True
     assert ctrl.use_dflash is True
 
-    # Immediate probe failure -> backs off 48 -> 96
+    # Immediate warm probe failure (l1_ema_secs measured) -> backs off 24 -> 48 (v0.1.8 cap = 48)
     for _ in range(3):
         assert ctrl.observe_dflash([1], 0.055) is False
     assert ctrl.observe_dflash([2], 0.055) is True
     assert ctrl.use_dflash is False
-    assert ctrl.reprobe_interval == 96
+    assert ctrl.reprobe_interval == 48
 
-    # Opening code fence immediately resets backoff and switches back to DFlash2
+    # Opening code fence immediately resets backoff to 24 and switches back to DFlash2
     assert ctrl.observe_l1([CODE_FENCE_IDS[0]], 0.020) is True
     assert ctrl.use_dflash is True
     assert ctrl.in_code_fence is True
     assert ctrl.reprobe_interval == 24
 
-    # Tool-call open immediately drops to L=1 and holds across closing tag
+    # Tool-call open immediately drops to L=1 (reprobe_interval=24); short tool calls hold in L=1,
+    # while long tool calls (>24 steps) re-probe DFlash2 cleanly (v0.1.8 boundary-only reset).
     assert ctrl.observe_dflash([TOOL_CALL_OPEN_ID, 99], 0.050) is True
     assert ctrl.use_dflash is False
-    for _ in range(30):
+    assert ctrl.reprobe_interval == 24
+    for _ in range(20):
         assert ctrl.observe_l1([100], 0.020) is False
     assert ctrl.observe_l1([TOOL_CALL_CLOSE_ID], 0.020) is False
     assert ctrl.use_dflash is False
