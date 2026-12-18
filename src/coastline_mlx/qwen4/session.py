@@ -1177,6 +1177,28 @@ def warmup_qwen4_engine(
                 tmp_cache.rollback(1, block_size)
                 eval_qwen4_cache(tmp_cache)
 
+            # Warm a shorter truncated verify width (B=4) so confidence-truncated verify
+            # steps never incur a first-use Metal pipeline stall mid-generation.
+            if block_size > 4:
+                trunc_w = 4
+                trunc_ids = _make_synthetic_tokens(trunc_w, v_lim, eos_ids, offset_seed=43)
+                trunc_toks = mx.array(trunc_ids, dtype=mx.int32)[None, :]
+                trunc_res = model.forward_hidden(
+                    trunc_toks,
+                    cache=tmp_cache,
+                    tap_layers=target_layer_ids,
+                    tap_mode=tap_mode,
+                    capture_snapshots=True,
+                )
+                trunc_h = trunc_res[0] if isinstance(trunc_res, tuple) else trunc_res
+                if getattr(model, "lm_head", None) is not None and trunc_h is not None:
+                    _eval_arbitrary_outputs(model.lm_head(trunc_h))
+                else:
+                    _eval_arbitrary_outputs(trunc_res)
+                if hasattr(tmp_cache, "rollback"):
+                    tmp_cache.rollback(1, trunc_w)
+                    eval_qwen4_cache(tmp_cache)
+
             dflash_ms = (time.perf_counter() - t_df) * 1000.0
     finally:
         # Release all local tensor/cache references before clearing MLX memory pools.

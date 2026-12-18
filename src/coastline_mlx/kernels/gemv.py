@@ -3868,108 +3868,419 @@ def _build_shortlist_sk_reduce_kernel(math_mode: str):
     )
 
 
+_SHORTLIST_ARGMAX_CONF_HEADER = r"""
+#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+
+struct sl_f32x8 {
+    float v[8];
+};
+
+template <typename T>
+inline bool sl_ptr_aligned16(const device T* ptr) {
+    return (reinterpret_cast<ulong>(ptr) & 15ul) == 0ul;
+}
+
+template <typename T>
+inline bool sl_ptr_aligned16(const constant T* ptr) {
+    return false;
+}
+
+template <typename T>
+inline sl_f32x8 sl_load_vec8_16b(const device T* ptr) {
+    const uint4 w = *(reinterpret_cast<const device uint4*>(ptr));
+    const ushort2 h0 = as_type<ushort2>(w.x);
+    const ushort2 h1 = as_type<ushort2>(w.y);
+    const ushort2 h2 = as_type<ushort2>(w.z);
+    const ushort2 h3 = as_type<ushort2>(w.w);
+    sl_f32x8 out;
+    out.v[0] = static_cast<float>(as_type<T>(h0.x));
+    out.v[1] = static_cast<float>(as_type<T>(h0.y));
+    out.v[2] = static_cast<float>(as_type<T>(h1.x));
+    out.v[3] = static_cast<float>(as_type<T>(h1.y));
+    out.v[4] = static_cast<float>(as_type<T>(h2.x));
+    out.v[5] = static_cast<float>(as_type<T>(h2.y));
+    out.v[6] = static_cast<float>(as_type<T>(h3.x));
+    out.v[7] = static_cast<float>(as_type<T>(h3.y));
+    return out;
+}
+
+template <typename T>
+inline sl_f32x8 sl_load_vec8_16b(const constant T* ptr) {
+    sl_f32x8 out;
+    for (uint k = 0u; k < 8u; ++k) {
+        out.v[k] = static_cast<float>(ptr[k]);
+    }
+    return out;
+}
+
+inline float4 sl_load_vec4_f32(const device float* ptr) {
+    return *(reinterpret_cast<const device float4*>(ptr));
+}
+
+inline float4 sl_load_vec4_f32(const constant float* ptr) {
+    return float4(ptr[0], ptr[1], ptr[2], ptr[3]);
+}
+
+inline bool sl_is_nan(float x) {
+    return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+inline bool sl_better(float cur_val, uint cur_idx, float best_val, uint best_idx) {
+    if (cur_idx == 0xFFFFFFFFu) return false;
+    if (best_idx == 0xFFFFFFFFu) return true;
+    bool cur_nan = sl_is_nan(cur_val);
+    bool best_nan = sl_is_nan(best_val);
+    if (cur_nan) return (!best_nan) || (cur_idx < best_idx);
+    if (best_nan) return false;
+    return (cur_val > best_val) || ((cur_val == best_val) && (cur_idx < best_idx));
+}
+
+inline void sl_top2_insert(
+    thread float& v1, thread uint& i1,
+    thread float& v2, thread uint& i2,
+    float v, uint idx
+) {
+    if (idx == 0xFFFFFFFFu || idx == i1 || idx == i2) return;
+    if (sl_better(v, idx, v1, i1)) {
+        v2 = v1; i2 = i1;
+        v1 = v;  i1 = idx;
+    } else if (sl_better(v, idx, v2, i2)) {
+        v2 = v;  i2 = idx;
+    }
+}
+"""
+
+
 @functools.lru_cache(maxsize=None)
-def _build_shortlist_argmax_conf_kernel(compute_conf: bool, math_mode: str):
-    """Single-TG 256-thread on-GPU reduction over compact shortlist logits `[M_act * 16]`.
-
-    Outputs:
-      - `vocab_id`: `int32[1]` global vocabulary ID `tile_ids[best_idx >> 4] * 16 + (best_idx & 15)`
-      - `conf`: `float32[3]` = `[top1_logit, top2_logit, top1_prob]` (when `compute_conf=True`,
-        computes exact FP32 softmax over shortlist; when `False`, skips Pass 2 and sets `top1_prob = 1.0`).
-    """
-    pass2 = (
+def _build_shortlist_argmax_conf_partial_kernel(
+    compute_conf: bool, is_fp32: bool, math_mode: str
+):
+    """Pass 1 of multi-TG (up to 64 TGs x 128 threads) 1-pass-per-TG online-LSE + argmax + top-2."""
+    if compute_conf:
+        vec8_lse = r"""
+                if (sl_is_nan(v1)) {
+                    sum_exp = v1;
+                } else if (isfinite(v1)) {
+                    if (sum_exp > 0.0f && v1 > prev_m) {
+                        sum_exp *= exp(prev_m - v1);
+                    }
+                    #pragma unroll
+                    for (uint k = 0u; k < 8u; ++k) {
+                        float vk = blk.v[k];
+                        if (vk > -INFINITY) {
+                            sum_exp += exp(vk - v1);
+                        }
+                    }
+                } else if (v1 == INFINITY) {
+                    sum_exp = as_type<float>(0x7FC00000u);
+                }
         """
-    // Pass 2: exact FP32 partition function sum(exp(v - max_v))
-    float psum = 0.0f;
-    for (uint i = tid; i < N; i += 256u) {
-        psum += exp(float(logits[i]) - max_v);
-    }
-    psum = simd_sum(psum);
-    threadgroup float tg_sum[8];
-    if (lane == 0u) tg_sum[sg_id] = psum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        vec4_lse = r"""
+                if (sl_is_nan(v1)) {
+                    sum_exp = v1;
+                } else if (isfinite(v1)) {
+                    if (sum_exp > 0.0f && v1 > prev_m) {
+                        sum_exp *= exp(prev_m - v1);
+                    }
+                    if (blk.x > -INFINITY) sum_exp += exp(blk.x - v1);
+                    if (blk.y > -INFINITY) sum_exp += exp(blk.y - v1);
+                    if (blk.z > -INFINITY) sum_exp += exp(blk.z - v1);
+                    if (blk.w > -INFINITY) sum_exp += exp(blk.w - v1);
+                } else if (v1 == INFINITY) {
+                    sum_exp = as_type<float>(0x7FC00000u);
+                }
+        """
+        scalar_lse = r"""
+                if (sl_is_nan(v1)) {
+                    sum_exp = v1;
+                } else if (isfinite(v1)) {
+                    if (sum_exp > 0.0f && v1 > prev_m) {
+                        sum_exp *= exp(prev_m - v1);
+                    }
+                    if (v > -INFINITY) {
+                        sum_exp += exp(v - v1);
+                    }
+                } else if (v1 == INFINITY) {
+                    sum_exp = as_type<float>(0x7FC00000u);
+                }
+        """
+    else:
+        vec8_lse = ""
+        vec4_lse = ""
+        scalar_lse = ""
 
-    if (tid == 0u) {
-        float tot = 0.0f;
-        for (uint s = 0u; s < 8u; ++s) tot += tg_sum[s];
-        uint global_id = tile_ids[best_idx >> 4] * 16u + (best_idx & 15u);
-        vocab_id[0] = int(global_id);
-        conf[0] = max_v;
-        conf[1] = sec_v;
-        conf[2] = 1.0f / max(tot, 1e-30f);
-    }
+    if not is_fp32:
+        scan_body = f"""
+    const bool aligned16 = sl_ptr_aligned16(logits);
+    if (aligned16) {{
+        for (uint i0 = start + tid * 8u; i0 < stop; i0 += 1024u) {{
+            if (i0 + 8u <= stop) {{
+                sl_f32x8 blk = sl_load_vec8_16b<T>(logits + i0);
+                const float prev_m = v1;
+                #pragma unroll
+                for (uint k = 0u; k < 8u; ++k) {{
+                    sl_top2_insert(v1, i1, v2, i2, blk.v[k], i0 + k);
+                }}
+{vec8_lse}
+            }} else {{
+                for (uint i = i0; i < stop; ++i) {{
+                    float v = static_cast<float>(logits[i]);
+                    const float prev_m = v1;
+                    sl_top2_insert(v1, i1, v2, i2, v, i);
+{scalar_lse}
+                }}
+            }}
+        }}
+    }} else {{
+        for (uint i = start + tid; i < stop; i += 128u) {{
+            float v = static_cast<float>(logits[i]);
+            const float prev_m = v1;
+            sl_top2_insert(v1, i1, v2, i2, v, i);
+{scalar_lse}
+        }}
+    }}
 """
-        if compute_conf
-        else """
-    if (tid == 0u) {
-        uint global_id = tile_ids[best_idx >> 4] * 16u + (best_idx & 15u);
-        vocab_id[0] = int(global_id);
-        conf[0] = max_v;
-        conf[1] = sec_v;
-        conf[2] = 1.0f;
-    }
+    else:
+        scan_body = f"""
+    const bool aligned16 = sl_ptr_aligned16(logits);
+    if (aligned16) {{
+        for (uint i0 = start + tid * 4u; i0 < stop; i0 += 512u) {{
+            if (i0 + 4u <= stop) {{
+                float4 blk = sl_load_vec4_f32(logits + i0);
+                const float prev_m = v1;
+                sl_top2_insert(v1, i1, v2, i2, blk.x, i0 + 0u);
+                sl_top2_insert(v1, i1, v2, i2, blk.y, i0 + 1u);
+                sl_top2_insert(v1, i1, v2, i2, blk.z, i0 + 2u);
+                sl_top2_insert(v1, i1, v2, i2, blk.w, i0 + 3u);
+{vec4_lse}
+            }} else {{
+                for (uint i = i0; i < stop; ++i) {{
+                    float v = static_cast<float>(logits[i]);
+                    const float prev_m = v1;
+                    sl_top2_insert(v1, i1, v2, i2, v, i);
+{scalar_lse}
+                }}
+            }}
+        }}
+    }} else {{
+        for (uint i = start + tid; i < stop; i += 128u) {{
+            float v = static_cast<float>(logits[i]);
+            const float prev_m = v1;
+            sl_top2_insert(v1, i1, v2, i2, v, i);
+{scalar_lse}
+        }}
+    }}
 """
-    )
+
+    if compute_conf:
+        lse_init = "    float sum_exp = 0.0f;"
+        lse_save_thread = "    const float my_m = v1;\n    const float my_sum = sum_exp;"
+        lse_save_sg = "        const float rm = rv1;"
+        sg_lse_reduce = r"""
+    const float sg_m = metal::simd_broadcast(v1, 0u);
+    float scaled_sum = 0.0f;
+    if (sl_is_nan(my_sum) || sl_is_nan(sg_m)) {
+        scaled_sum = as_type<float>(0x7FC00000u);
+    } else if (my_sum > 0.0f && isfinite(sg_m) && isfinite(my_m)) {
+        scaled_sum = my_sum * exp(my_m - sg_m);
+    }
+    float sg_sum = metal::simd_sum(scaled_sum);
+    threadgroup float tg_sum[4];
+    if (lane == 0u) tg_sum[sg_id] = sg_sum;
+"""
+        tg_lse_reduce = r"""
+        float rsum = (lane < 4u) ? tg_sum[lane] : 0.0f;
+        const float tg_m = metal::simd_broadcast(rv1, 0u);
+        float tg_scaled = 0.0f;
+        if (lane < 4u) {
+            if (sl_is_nan(rsum) || sl_is_nan(tg_m)) {
+                tg_scaled = as_type<float>(0x7FC00000u);
+            } else if (rsum > 0.0f && isfinite(tg_m) && isfinite(rm)) {
+                tg_scaled = rsum * exp(rm - tg_m);
+            }
+        }
+        float final_sum = metal::simd_sum(tg_scaled);
+        if (lane == 0u) {
+            part_v1[part] = rv1;
+            part_i1[part] = ri1;
+            part_v2[part] = rv2;
+            part_i2[part] = ri2;
+            part_sum[part] = final_sum;
+        }
+"""
+        output_names = ["part_v1", "part_i1", "part_v2", "part_i2", "part_sum"]
+    else:
+        lse_init = ""
+        lse_save_thread = ""
+        lse_save_sg = ""
+        sg_lse_reduce = ""
+        tg_lse_reduce = r"""
+        if (lane == 0u) {
+            part_v1[part] = rv1;
+            part_i1[part] = ri1;
+            part_v2[part] = rv2;
+            part_i2[part] = ri2;
+        }
+"""
+        output_names = ["part_v1", "part_i1", "part_v2", "part_i2"]
+
     source = f"""
     const uint tid = thread_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
     const uint sg_id = simdgroup_index_in_threadgroup;
+    const uint part = threadgroup_position_in_grid.x;
     const uint N = uint(logits_shape[0]);
+    const uint chunk = uint(bounds[0]);
+    const uint start = part * chunk;
+    const uint stop = min(N, start + chunk);
 
     float v1 = -INFINITY;
     float v2 = -INFINITY;
-    uint i1 = 0u;
+    uint  i1 = 0xFFFFFFFFu;
+    uint  i2 = 0xFFFFFFFFu;
+{lse_init}
+{scan_body}
+{lse_save_thread}
 
-    for (uint i = tid; i < N; i += 256u) {{
-        float v = float(logits[i]);
-        if (v > v1) {{
-            v2 = v1;
-            v1 = v;
-            i1 = i;
-        }} else if (v > v2) {{
-            v2 = v;
-        }}
+    #pragma unroll
+    for (ushort offset = 16u; offset > 0u; offset >>= 1u) {{
+        float ov1 = metal::simd_shuffle_down(v1, offset);
+        uint  oi1 = metal::simd_shuffle_down(i1, offset);
+        float ov2 = metal::simd_shuffle_down(v2, offset);
+        uint  oi2 = metal::simd_shuffle_down(i2, offset);
+        sl_top2_insert(v1, i1, v2, i2, ov1, oi1);
+        sl_top2_insert(v1, i1, v2, i2, ov2, oi2);
     }}
 
-    threadgroup float tg_v1[256];
-    threadgroup float tg_v2[256];
-    threadgroup uint  tg_i1[256];
-    tg_v1[tid] = v1;
-    tg_v2[tid] = v2;
-    tg_i1[tid] = i1;
+    threadgroup float tg_v1[4];
+    threadgroup uint  tg_i1[4];
+    threadgroup float tg_v2[4];
+    threadgroup uint  tg_i2[4];
+    if (lane == 0u) {{
+        tg_v1[sg_id] = v1;
+        tg_i1[sg_id] = i1;
+        tg_v2[sg_id] = v2;
+        tg_i2[sg_id] = i2;
+    }}
+{sg_lse_reduce}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint stride = 128u; stride > 0u; stride >>= 1) {{
-        if (tid < stride) {{
-            float a1 = tg_v1[tid];
-            float a2 = tg_v2[tid];
-            uint  ai = tg_i1[tid];
-            float b1 = tg_v1[tid + stride];
-            float b2 = tg_v2[tid + stride];
-            uint  bi = tg_i1[tid + stride];
-            if (b1 > a1 || (b1 == a1 && bi < ai)) {{
-                tg_v1[tid] = b1;
-                tg_i1[tid] = bi;
-                tg_v2[tid] = max(a1, b2);
-            }} else {{
-                tg_v2[tid] = max(a2, b1);
-            }}
+    if (sg_id == 0u) {{
+        float rv1 = (lane < 4u) ? tg_v1[lane] : -INFINITY;
+        uint  ri1 = (lane < 4u) ? tg_i1[lane] : 0xFFFFFFFFu;
+        float rv2 = (lane < 4u) ? tg_v2[lane] : -INFINITY;
+        uint  ri2 = (lane < 4u) ? tg_i2[lane] : 0xFFFFFFFFu;
+{lse_save_sg}
+        #pragma unroll
+        for (ushort offset = 2u; offset > 0u; offset >>= 1u) {{
+            float ov1 = metal::simd_shuffle_down(rv1, offset);
+            uint  oi1 = metal::simd_shuffle_down(ri1, offset);
+            float ov2 = metal::simd_shuffle_down(rv2, offset);
+            uint  oi2 = metal::simd_shuffle_down(ri2, offset);
+            sl_top2_insert(rv1, ri1, rv2, ri2, ov1, oi1);
+            sl_top2_insert(rv1, ri1, rv2, ri2, ov2, oi2);
         }}
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+{tg_lse_reduce}
     }}
-
-    const float max_v = tg_v1[0];
-    const float sec_v = tg_v2[0];
-    const uint  best_idx = tg_i1[0];
-{pass2}
 """
+    dt_tag = "f32" if is_fp32 else "b16"
     return mx.fast.metal_kernel(
-        name=f"cquant_shortlist_argmax_conf_c{int(compute_conf)}_{math_mode}",
-        input_names=["logits", "tile_ids"],
-        output_names=["vocab_id", "conf"],
+        name=f"cquant_shortlist_argmax_conf_p1_c{int(compute_conf)}_{dt_tag}_{math_mode}",
+        input_names=["logits", "bounds"],
+        output_names=output_names,
         source=source,
+        header=_SHORTLIST_ARGMAX_CONF_HEADER,
         ensure_row_contiguous=True,
         compile_options=_compile_opts(math_mode),
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _build_shortlist_argmax_conf_final_kernel(compute_conf: bool, math_mode: str):
+    """Pass 2 (1 SIMD-group, 32 threads): merges 1..64 partials into `(vocab_id[1], conf[3])`."""
+    if compute_conf:
+        input_names = ["part_v1", "part_i1", "part_v2", "part_i2", "part_sum", "tile_ids"]
+        prob_body = r"""
+    const float global_m = metal::simd_broadcast(v1, 0u);
+    float lsum = 0.0f;
+    for (uint p = lane; p < parts; p += 32u) {
+        float pm = part_v1[p];
+        float ps = part_sum[p];
+        if (sl_is_nan(ps) || sl_is_nan(global_m)) {
+            lsum = as_type<float>(0x7FC00000u);
+        } else if (ps > 0.0f && isfinite(global_m) && isfinite(pm)) {
+            lsum += ps * exp(pm - global_m);
+        }
+    }
+    float tot = metal::simd_sum(lsum);
+    if (lane == 0u) {
+        uint best_idx = (i1 == 0xFFFFFFFFu) ? 0u : i1;
+        uint global_id = tile_ids[best_idx >> 4] * 16u + (best_idx & 15u);
+        vocab_id[0] = int(global_id);
+        conf[0] = v1;
+        conf[1] = v2;
+        conf[2] = sl_is_nan(tot) ? tot : (1.0f / max(tot, 1e-30f));
+    }
+"""
+    else:
+        input_names = ["part_v1", "part_i1", "part_v2", "part_i2", "tile_ids"]
+        prob_body = r"""
+    if (lane == 0u) {
+        uint best_idx = (i1 == 0xFFFFFFFFu) ? 0u : i1;
+        uint global_id = tile_ids[best_idx >> 4] * 16u + (best_idx & 15u);
+        vocab_id[0] = int(global_id);
+        conf[0] = v1;
+        conf[1] = v2;
+        conf[2] = 1.0f;
+    }
+"""
+
+    source = f"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint parts = uint(part_v1_shape[0]);
+
+    float v1 = -INFINITY;
+    float v2 = -INFINITY;
+    uint  i1 = 0xFFFFFFFFu;
+    uint  i2 = 0xFFFFFFFFu;
+
+    for (uint p = lane; p < parts; p += 32u) {{
+        sl_top2_insert(v1, i1, v2, i2, part_v1[p], part_i1[p]);
+        sl_top2_insert(v1, i1, v2, i2, part_v2[p], part_i2[p]);
+    }}
+
+    #pragma unroll
+    for (ushort offset = 16u; offset > 0u; offset >>= 1u) {{
+        float ov1 = metal::simd_shuffle_down(v1, offset);
+        uint  oi1 = metal::simd_shuffle_down(i1, offset);
+        float ov2 = metal::simd_shuffle_down(v2, offset);
+        uint  oi2 = metal::simd_shuffle_down(i2, offset);
+        sl_top2_insert(v1, i1, v2, i2, ov1, oi1);
+        sl_top2_insert(v1, i1, v2, i2, ov2, oi2);
+    }}
+{prob_body}
+"""
+    return mx.fast.metal_kernel(
+        name=f"cquant_shortlist_argmax_conf_p2_c{int(compute_conf)}_{math_mode}",
+        input_names=input_names,
+        output_names=["vocab_id", "conf"],
+        source=source,
+        header=_SHORTLIST_ARGMAX_CONF_HEADER,
+        ensure_row_contiguous=True,
+        compile_options=_compile_opts(math_mode),
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _build_shortlist_argmax_conf_kernel(
+    compute_conf: bool, math_mode: str, is_fp32: bool = False
+):
+    """Return `(pass1_kernel, pass2_kernel)` for multi-TG online-LSE shortlist argmax+conf."""
+    return (
+        _build_shortlist_argmax_conf_partial_kernel(bool(compute_conf), bool(is_fp32), math_mode),
+        _build_shortlist_argmax_conf_final_kernel(bool(compute_conf), math_mode),
     )
 
 
@@ -4069,21 +4380,75 @@ def shortlist_argmax_and_confidence(
     compute_conf: bool = True,
     math_mode: str = "fast",
 ) -> Tuple[mx.array, mx.array]:
-    """Fused on-GPU argmax + global vocab ID mapping + `(top1_logit, top2_logit, top1_prob)`."""
+    """2-pass multi-TG (up to 64 TGs) online-LSE fused argmax + top-2 + confidence.
+
+    Pass 1 scans `shortlist_logits` ONCE with 16-byte vectorized loads (`uint4`/`float4`)
+    across 32-64 threadgroups (for 32K-64K shortlists), maintaining `(max1, idx1, max2,
+    idx2, sum_exp)` via online rescaling. Pass 2 merges the tiny partials in 1 SIMD-group
+    into exact `(vocab_id[1] int32, conf[3] float32 = [top1_logit, top2_logit, top1_prob])`.
+    """
     lg_1d = shortlist_logits.reshape(-1)
+    if lg_1d.dtype not in (mx.bfloat16, mx.float16, mx.float32):
+        lg_1d = lg_1d.astype(mx.float32)
     tids = tile_ids.reshape(-1)
     if tids.dtype != mx.uint32:
         tids = tids.astype(mx.uint32)
-    kernel = _build_shortlist_argmax_conf_kernel(bool(compute_conf), math_mode)
-    vocab_id, conf = kernel(
-        inputs=[lg_1d, tids],
-        template=[],
-        grid=(256, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(1,), (3,)],
-        output_dtypes=[mx.int32, mx.float32],
-    )
+
+    n_elems = int(lg_1d.shape[0])
+    if n_elems <= 1024:
+        chunk = 1024
+        parts = 1
+    elif n_elems <= 65536:
+        chunk = 1024
+        parts = (n_elems + chunk - 1) // chunk
+    else:
+        chunk = (((n_elems + 63) // 64) + 15) // 16 * 16
+        parts = (n_elems + chunk - 1) // chunk
+
+    is_fp32 = lg_1d.dtype == mx.float32
+    eff_conf = bool(compute_conf)
+    k_p1, k_p2 = _build_shortlist_argmax_conf_kernel(eff_conf, math_mode, is_fp32=is_fp32)
+    bounds = mx.array([chunk], dtype=mx.uint32)
+    tmpl = [] if is_fp32 else [("T", lg_1d.dtype)]
+
+    if eff_conf:
+        part_v1, part_i1, part_v2, part_i2, part_sum = k_p1(
+            inputs=[lg_1d, bounds],
+            template=tmpl,
+            grid=(parts * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(parts,), (parts,), (parts,), (parts,), (parts,)],
+            output_dtypes=[mx.float32, mx.uint32, mx.float32, mx.uint32, mx.float32],
+        )
+        vocab_id, conf = k_p2(
+            inputs=[part_v1, part_i1, part_v2, part_i2, part_sum, tids],
+            template=[],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(1,), (3,)],
+            output_dtypes=[mx.int32, mx.float32],
+        )
+    else:
+        part_v1, part_i1, part_v2, part_i2 = k_p1(
+            inputs=[lg_1d, bounds],
+            template=tmpl,
+            grid=(parts * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(parts,), (parts,), (parts,), (parts,)],
+            output_dtypes=[mx.float32, mx.uint32, mx.float32, mx.uint32],
+        )
+        vocab_id, conf = k_p2(
+            inputs=[part_v1, part_i1, part_v2, part_i2, tids],
+            template=[],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(1,), (3,)],
+            output_dtypes=[mx.int32, mx.float32],
+        )
     return vocab_id, conf
+
+
+cquant_shortlist_argmax_conf = shortlist_argmax_and_confidence
 
 
 def _emit_eighth_175_row_stream(r: int, wvar: str, B: int) -> str:
@@ -5169,6 +5534,7 @@ __all__ = [
     "cquant_gemm_small_b",
     "cquant_lm_head_shortlist_gemv",
     "shortlist_argmax_and_confidence",
+    "cquant_shortlist_argmax_conf",
     "cquant_unpack_soa_v5_to_dense",
     "cquant_unpack_soa_to_dense",
     "cquant_unpack_raw_to_dense",

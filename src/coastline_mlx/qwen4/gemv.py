@@ -49,6 +49,15 @@ def qwen4_hc_small_b_enabled() -> bool:
     return resolve_g13_bool_flag("COASTLINE_QWEN4_HC_SMALL_B", default_on_g13=True)
 
 
+def qwen4_hc_prefill_fused_enabled() -> bool:
+    """Return True when `COASTLINE_QWEN4_HC_PREFILL_FUSED` is enabled (fused prefill HC + double-inject; default `'1'`)."""
+    return resolve_g13_bool_flag(
+        "COASTLINE_QWEN4_HC_PREFILL_FUSED",
+        default_on_g13=True,
+        detector=lambda: True,
+    )
+
+
 def _safe_fp16_cast(x: mx.array) -> mx.array:
     """Cast `x` safely to `mx.float16`, clamping to `[-65280, 65280]` (exact in BF16/FP16/FP32) to prevent Inf/NaN."""
     if x.dtype == mx.float16:
@@ -1172,15 +1181,17 @@ def _get_gemm_small_b_sgmm_soa_kernel(bpw_int: int, num_sg: int, mt_per_sg: int 
             """
         return f"""{{
             {dec}
+            *reinterpret_cast<threadgroup half4*>(x_sg + x_r * 16u + x_c) = x_valid
+                ? *reinterpret_cast<const device half4*>(x_lane_row + ulong(kb * 256u + {k_off}u + x_c))
+                : half4(half(0.0f));
             metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
             metal::simdgroup_half8x8 wb00, wb01, wb10, wb11, xa0, xa1;
             metal::simdgroup_load(wb00, w_sg + 0u,   16ul, ulong2(0, 0), true);
             metal::simdgroup_load(wb01, w_sg + 8u,   16ul, ulong2(0, 0), true);
             metal::simdgroup_load(wb10, w_sg + 128u, 16ul, ulong2(0, 0), true);
             metal::simdgroup_load(wb11, w_sg + 136u, 16ul, ulong2(0, 0), true);
-            const device half* _xbase = x + ulong(kb * 256u + {k_off}u);
-            metal::simdgroup_load(xa0, _xbase, ulong(n_cols));
-            metal::simdgroup_load(xa1, _xbase + 8ul, ulong(n_cols));
+            metal::simdgroup_load(xa0, x_sg + 0u, 16ul);
+            metal::simdgroup_load(xa1, x_sg + 8u, 16ul);
             metal::simdgroup_multiply_accumulate(acc0, xa0, wb00, acc0);
             metal::simdgroup_multiply_accumulate(acc1, xa0, wb10, acc1);
             metal::simdgroup_multiply_accumulate(acc0, xa1, wb01, acc0);
@@ -1243,11 +1254,12 @@ def _get_gemm_small_b_sgmm_soa_kernel(bpw_int: int, num_sg: int, mt_per_sg: int 
         uint sk = threadgroup_position_in_grid.y;
         uint m_tiles_total = uint(soa_shape[0]);
         uint kb_total = uint(soa_shape[1]);
-        uint batch_b = b_param[0];
+        uint batch_b = uint(x_shape[0]);
 
         threadgroup uint4 tg_u4[512]; // 8 KB LUT
         threadgroup half* tg_lut = reinterpret_cast<threadgroup half*>(tg_u4);
         threadgroup half w_tg[{num_sg}][256];
+        threadgroup half4 x_tg_h4[{num_sg}][32]; // 256 B/SG guarded 8x16 activation tile (no mx.pad!)
         const device uint4* s4 = reinterpret_cast<const device uint4*>(lut);
         for (uint idx = tid; idx < 512u; idx += {n_threads}u) tg_u4[idx] = s4[idx];
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1260,7 +1272,12 @@ def _get_gemm_small_b_sgmm_soa_kernel(bpw_int: int, num_sg: int, mt_per_sg: int 
         uint m_rows = m_tiles_total * 16u;
         uint local_r = lane >> 1;
         uint local_c0 = (lane & 1u) << 3;
+        uint x_r = lane >> 2;
+        uint x_c = (lane & 3u) << 2;
+        bool x_valid = (x_r < batch_b);
+        const device half* x_lane_row = x_valid ? (x + ulong(x_r) * ulong(n_cols)) : x;
         threadgroup half* w_sg = w_tg[sg];
+        threadgroup half* x_sg = reinterpret_cast<threadgroup half*>(x_tg_h4[sg]);
         threadgroup float* c_sg = reinterpret_cast<threadgroup float*>(w_sg);
 
         for (uint mi = 0u; mi < {mt_per_sg}u; ++mi) {{
@@ -1298,23 +1315,12 @@ def _get_gemm_small_b_sgmm_soa_kernel(bpw_int: int, num_sg: int, mt_per_sg: int 
     """
     return mx.fast.metal_kernel(
         name=f"qwen4_gemm_smallb_sgmm_{bpw_int}_sg{num_sg}_mt{mt_per_sg}_sk{split_k}",
-        input_names=["x", "soa", "lut", "row_alpha", "b_param"],
+        input_names=["x", "soa", "lut", "row_alpha"],
         output_names=["out"],
         source=source,
         header="#include <metal_simdgroup_matrix>\n",
         ensure_row_contiguous=True,
     )
-
-
-_SMALL_B_PARAM_CACHE: Dict[int, mx.array] = {}
-
-
-def _get_small_b_param(b: int) -> mx.array:
-    arr = _SMALL_B_PARAM_CACHE.get(b)
-    if arr is None:
-        arr = mx.array([b], dtype=mx.uint32)
-        _SMALL_B_PARAM_CACHE[b] = arr
-    return arr
 
 
 def cquant_gemm_small_b_soa(
@@ -1333,8 +1339,6 @@ def cquant_gemm_small_b_soa(
     assert 2 <= b <= 8
     x_2d = x_rot.reshape(b, n)
     x_h = x_2d if x_2d.dtype == mx.float16 else x_2d.astype(mx.float16)
-    if b < 8:
-        x_h = mx.pad(x_h, [(0, 8 - b), (0, 0)])
     lut_h = lut if lut.dtype == mx.float16 else lut.astype(mx.float16)
     ra_h = row_alpha if row_alpha.dtype == mx.float16 else row_alpha.astype(mx.float16)
     bpw_int = int(round(float(bpw) * 100))
@@ -1358,7 +1362,7 @@ def cquant_gemm_small_b_soa(
     n_tg_x = (mt + tiles_per_tg - 1) // tiles_per_tg
     out_shape = (sk, b, m) if sk > 1 else (b, m)
     out = k(
-        inputs=[x_h, soa, lut_h, ra_h, _get_small_b_param(b)],
+        inputs=[x_h, soa, lut_h, ra_h],
         grid=(n_tg_x * eff_sg * 32, sk, 1),
         threadgroup=(eff_sg * 32, 1, 1),
         output_shapes=[out_shape],
@@ -2343,9 +2347,8 @@ def _get_moe_smallb_gu_kernel(num_sg: int = 4, mt_per_sg: int = 1, enable_4row: 
         uint prev_lane = (lane + 31u) & 31u;
         uint chunk = threadgroup_position_in_grid.x;
         uint g_gu = threadgroup_position_in_grid.y;
-        uint max_slots = uint(slot_e_shape[0]);
-        bool is_up = (g_gu >= max_slots);
-        uint g = is_up ? (g_gu - max_slots) : g_gu;
+        uint g = g_gu >> 1;
+        bool is_up = (g_gu & 1u) != 0u;
         if (g >= n_active_buf[0]) return;
 
         uint e_idx = uint(slot_e[g]);
@@ -2652,7 +2655,7 @@ def _get_moe_smallb_reduce_kernel():
 
 def cquant_moe_small_b_gpu_soa(
     x_rot_h: mx.array,
-    top_idx: mx.array,
+    top_idx: Optional[mx.array],
     top_val: mx.array,
     signs_i_left: mx.array,
     signs_i_right: mx.array,
@@ -2668,12 +2671,22 @@ def cquant_moe_small_b_gpu_soa(
     down_luts: mx.array,
     down_alpha: mx.array,
     down_cid: mx.array,
+    *,
+    buckets: Optional[Tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]] = None,
+    return_d_out: bool = False,
 ) -> mx.array:
-    """Zero-sync, 100%-deterministic pure-GPU routed MoE for `2 <= N_tok <= 8, top_k=8, 256 experts`."""
+    """Zero-sync, 100%-deterministic pure-GPU routed MoE for `2 <= N_tok <= 8, top_k=8, 256 experts`.
+
+    Args:
+        buckets: optional precomputed `(n_active_out, slot_e, slot_off, slot_cnt, sorted_tok, tok_row_map)`
+            from `qwen4_moe_smallb_route_and_bucket` (skips the bucketing launch; `top_idx` may be `None`).
+        return_d_out: when True, return raw `[N_tok*8, m_dn]` FP32 down outputs directly so callers
+            can fuse `reduce_k8 + shared + inv_Basis_2048 + HC inject` in a single launch.
+    """
     from coastline_mlx.qwen4.basis import fused_moe_rht512_swiglu_rht512
 
     n_tok = int(x_rot_h.shape[0])
-    assert 2 <= n_tok <= 8 and int(top_idx.shape[1]) == 8 and int(gate_soa.shape[0]) == 256
+    assert 2 <= n_tok <= 8 and int(gate_soa.shape[0]) == 256
     p_rows = n_tok * 8
     max_slots = p_rows  # at most N_tok * 8 unique active experts
     mt_gu = int(gate_soa.shape[1])
@@ -2681,19 +2694,23 @@ def cquant_moe_small_b_gpu_soa(
     mt_dn = int(down_soa.shape[1])
     m_dn = mt_dn * 16
 
-    # 1. 1-TG pure-GPU expert bucketing (zero CPU sync!)
-    kb = _get_moe_smallb_bucket_kernel()
-    n_active_buf, slot_e, slot_off, slot_cnt, sorted_tok, tok_row_map = kb(
-        inputs=[top_idx.astype(mx.int32)],
-        grid=(256, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(1,), (max_slots,), (max_slots,), (max_slots,), (p_rows,), (p_rows,)],
-        output_dtypes=[mx.uint32, mx.uint16, mx.uint16, mx.uint16, mx.uint8, mx.uint8],
-    )
+    # 1. 1-TG pure-GPU expert bucketing (or reuse precomputed Wave 2.1 fused route+bucket!)
+    if buckets is not None:
+        n_active_buf, slot_e, slot_off, slot_cnt, sorted_tok, tok_row_map = buckets
+    else:
+        assert top_idx is not None and int(top_idx.shape[1]) == 8
+        kb = _get_moe_smallb_bucket_kernel()
+        n_active_buf, slot_e, slot_off, slot_cnt, sorted_tok, tok_row_map = kb(
+            inputs=[top_idx.astype(mx.int32)],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1,), (max_slots,), (max_slots,), (max_slots,), (p_rows,), (p_rows,)],
+            output_dtypes=[mx.uint32, mx.uint16, mx.uint16, mx.uint16, mx.uint8, mx.uint8],
+        )
 
     use_4row = qwen4_verify_moe_4row_enabled()
 
-    # 2. Lean 8KB-TGEM Gate + Up (canonical reduction + optional 4-row weight reuse)
+    # 2. Lean 8KB-TGEM Gate + Up (interleaved Gate/Up, canonical reduction + optional 4-row reuse)
     gu_sg, gu_mt = 4, 1
     gx_gu = (mt_gu + gu_sg * gu_mt - 1) // (gu_sg * gu_mt)
     k_gu = _get_moe_smallb_gu_kernel(gu_sg, gu_mt, enable_4row=use_4row)
@@ -2727,6 +2744,9 @@ def cquant_moe_small_b_gpu_soa(
         output_dtypes=[mx.float32],
     )[0]
 
+    if return_d_out:
+        return d_out
+
     # 5. Deterministic weighted top-8 reduce (zero atomics!)
     k_red = _get_moe_smallb_reduce_kernel()
     return k_red(
@@ -2739,7 +2759,7 @@ def cquant_moe_small_b_gpu_soa(
 
 
 # ==============================================================================
-# 8. Fused Small-Batch (2 <= N_tok <= 8) HyperConnection Kernels (for DFlash2 Verify)
+# 8. Fused Multi-Row (1 <= N_tok <= 4096) HyperConnection Kernels (Verify & Prefill)
 # ==============================================================================
 
 _HC_SMALL_B_EPS_CACHE: Dict[float, mx.array] = {}
@@ -2754,21 +2774,66 @@ def _get_hc_small_b_eps(eps: float) -> mx.array:
 
 
 @functools.lru_cache(maxsize=None)
-def _get_fused_hc_prologue_8192_small_b_kernel(with_inject: bool, out_fp16: bool):
-    """Multi-row (`grid.y = N_tok`, 512 threads/TG, 32 KB TG SRAM) fused HC prologue for 2 <= N_tok <= 8:
+def _get_fused_hc_prologue_8192_small_b_kernel(
+    with_inject: bool,
+    out_fp16: bool,
+    with_pending: bool = False,
+    write_hyper: bool = False,
+):
+    """Multi-row (`grid.y = N_tok`, 512 threads/TG, 32 KB TG SRAM) fused HC prologue for `1 <= N_tok <= 4096`:
+      0. Optional: pending 4-stream BF16 residual inject `h = T(hyper_in + T(pending_branch * pending_inj))`
+         (writes `hyper_out` only when `write_hyper=True`; `write_hyper=False` skips the 8 MiB DRAM write!)
       1. 4-group (group_size=2048) zero-centered FP32 RMSNorm -> `normed_out[row, 8192]` BF16
       2. Optional: `inj_w[row, s] = 2 * sigmoid((normed_out[row] @ block_inject_w[s]) / 4)` -> BF16
       3. `fwd_Basis_8192(normed_out[row])` -> `normed_rot[row, 8192]` FP16 (or FP32)
     Preserves exact BF16 rounding points matching the `B=1` fused HC prologue.
     """
     scale_8192 = 1.0 / math.sqrt(8192.0)
+    if with_pending:
+        pending_setup = """
+        const device bfloat16_t* pb_row = pending_branch + size_t(row) * 2048ul;
+        const float pend_g = float(pending_inj[size_t(row) * 4ul + stream]);
+        """
+        if write_hyper:
+            pending_setup += "        device bfloat16_t* h_out = hyper_out + base_8192;\n"
+            store_h = "            h_out[col] = bfloat16_t(xv);\n"
+        else:
+            store_h = ""
+        load_raw = f"""
+        float raw_v[16];
+        float sq_sum = 0.0f;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 16u; ++i) {{
+            uint c = i * 32u + lane;
+            uint col = block_off + c;
+            uint b_col = sub_sg * 512u + c;
+            float w_add = float(bfloat16_t(float(pb_row[b_col]) * pend_g));
+            float xv = float(bfloat16_t(float(h_in[col]) + w_add));
+{store_h}            raw_v[i] = xv;
+            sq_sum = metal::fma(xv, xv, sq_sum);
+        }}
+        """
+    else:
+        pending_setup = ""
+        load_raw = """
+        float raw_v[16];
+        float sq_sum = 0.0f;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 16u; ++i) {
+            uint c = i * 32u + lane;
+            float xv = float(h_in[block_off + c]);
+            raw_v[i] = xv;
+            sq_sum = metal::fma(xv, xv, sq_sum);
+        }
+        """
+
     if with_inject:
         inject_body = """
-        device bfloat16_t* iw_row = inj_w + ulong(row) * 4ul;
+        device bfloat16_t* iw_row = inj_w + size_t(row) * 4ul;
         MLX_MTL_PRAGMA_UNROLL
         for (uint j = 0u; j < 4u; ++j) {
             float d_acc = 0.0f;
-            const device bfloat16_t* wj = block_inject_w + ulong(j) * 8192ul + ulong(block_off);
+            const device bfloat16_t* wj = block_inject_w + size_t(j) * 8192ul + size_t(block_off);
             MLX_MTL_PRAGMA_UNROLL
             for (uint i = 0u; i < 16u; ++i) {
                 uint c = i * 32u + lane;
@@ -2804,22 +2869,14 @@ def _get_fused_hc_prologue_8192_small_b_kernel(with_inject: bool, out_fp16: bool
         uint sub_sg = sg & 3u;                       // 0..3 within stream
         uint block_off = sg * 512u;
 
-        ulong base_8192 = ulong(row) * 8192ul;
+        size_t base_8192 = size_t(row) * 8192ul;
         const device bfloat16_t* h_in = hyper_in + base_8192;
         device bfloat16_t* n_out = normed_out + base_8192;
         auto nr_out = normed_rot + base_8192;
+        {pending_setup}
 
         threadgroup float smem[16][512]; // 32 KB (reused for reductions before FWHT)
-
-        float raw_v[16];
-        float sq_sum = 0.0f;
-        MLX_MTL_PRAGMA_UNROLL
-        for (uint i = 0u; i < 16u; ++i) {{
-            uint c = i * 32u + lane;
-            float xv = float(h_in[block_off + c]);
-            raw_v[i] = xv;
-            sq_sum = metal::fma(xv, xv, sq_sum);
-        }}
+        {load_raw}
         float s_sq = metal::simd_sum(sq_sum);
         if (lane == 0u) smem[0][stream * 4u + sub_sg] = s_sq;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2834,10 +2891,10 @@ def _get_fused_hc_prologue_8192_small_b_kernel(with_inject: bool, out_fp16: bool
         for (uint i = 0u; i < 16u; ++i) {{
             uint c = i * 32u + lane;
             uint col = block_off + c;
-            float nv = float(bfloat16_t(raw_v[i] * rrms * hc_norm_w1[col]));
+            float nv = float(bfloat16_t(raw_v[i] * rrms * float(hc_norm_w1[col])));
             norm_v[i] = nv;
             n_out[col] = bfloat16_t(nv);
-            v[i] = nv * signs_8192[col];
+            v[i] = nv * float(signs_8192[col]);
         }}
         {inject_body}
 
@@ -2859,12 +2916,18 @@ def _get_fused_hc_prologue_8192_small_b_kernel(with_inject: bool, out_fp16: bool
         }}
     """
     in_names = ["hyper_in", "hc_norm_w1", "signs_8192", "eps"]
-    out_names = ["normed_out", "normed_rot"]
+    out_names = []
+    if with_pending:
+        in_names.extend(["pending_branch", "pending_inj"])
+        if write_hyper:
+            out_names.append("hyper_out")
+    out_names.extend(["normed_out", "normed_rot"])
     if with_inject:
         in_names.append("block_inject_w")
         out_names.append("inj_w")
+    pend_tag = ("_pw" if write_hyper else "_pno") if with_pending else ""
     return mx.fast.metal_kernel(
-        name=f"qwen4_fused_hc_prologue_8192_smallb_{'inj' if with_inject else 'noinj'}_{'f16' if out_fp16 else 'f32'}",
+        name=f"qwen4_fused_hc_prologue_8192_smallb_{'inj' if with_inject else 'noinj'}_{'f16' if out_fp16 else 'f32'}{pend_tag}",
         input_names=in_names,
         output_names=out_names,
         source=source,
@@ -2881,37 +2944,292 @@ def fused_hc_prologue_8192_small_b(
     block_inject_w: Optional[mx.array] = None,
     *,
     rot_dtype: mx.Dtype = mx.float16,
-) -> Tuple[mx.array, mx.array, Optional[mx.array]]:
-    """Multi-row fused HC norm + optional inject weights + `fwd_Basis_8192` for `2 <= N_tok <= 8`."""
+    pending_branch: Optional[mx.array] = None,
+    pending_inj: Optional[mx.array] = None,
+    write_hyper: bool = True,
+):
+    """Multi-row fused HC norm + optional pending inject + optional inject weights + `fwd_Basis_8192` for `1 <= N_tok <= 4096`.
+
+    When `pending_branch` and `pending_inj` are omitted, returns `(normed_out, normed_rot, inj_w)`
+    (100% backward-compatible). When `pending_branch` + `pending_inj` are provided:
+      - `write_hyper=False` (norm-only mode for Attn HC paired with `fused_hc_double_inject_prologue_8192`):
+        applies the pending injection in registers without writing `hyper_out` and returns
+        `(normed_out, normed_rot, inj_w)`.
+      - `write_hyper=True`: writes `hyper_out` and returns `(hyper_out, normed_out, normed_rot, inj_w)`.
+    """
+    assert (pending_branch is None) == (pending_inj is None), (
+        "pending_branch and pending_inj must be provided together or both omitted"
+    )
     orig_shape = hyper_in.shape
     n_tok = hyper_in.size // 8192
-    assert 1 <= n_tok <= 8 and int(orig_shape[-1]) == 8192
+    assert 1 <= n_tok <= 4096 and int(orig_shape[-1]) == 8192
     out_fp16 = rot_dtype == mx.float16
     eps_arr = _get_hc_small_b_eps(eps)
     x2 = hyper_in.reshape(n_tok, 8192)
     if x2.dtype != mx.bfloat16:
         x2 = x2.astype(mx.bfloat16)
     rot_dt = mx.float16 if out_fp16 else mx.float32
-    if block_inject_w is not None:
+
+    with_pending = pending_branch is not None
+    emit_hyper = with_pending and bool(write_hyper)
+    inputs = [x2, hc_norm_w1, signs_8192, eps_arr]
+    out_shapes = []
+    out_dtypes = []
+    if with_pending:
+        assert pending_branch is not None and pending_inj is not None
+        pb = pending_branch.reshape(n_tok, 2048)
+        if pb.dtype != mx.bfloat16:
+            pb = pb.astype(mx.bfloat16)
+        pi = pending_inj.reshape(n_tok, 4)
+        if pi.dtype != mx.bfloat16:
+            pi = pi.astype(mx.bfloat16)
+        inputs.extend([pb, pi])
+        if emit_hyper:
+            out_shapes.append((n_tok, 8192))
+            out_dtypes.append(mx.bfloat16)
+    out_shapes.extend([(n_tok, 8192), (n_tok, 8192)])
+    out_dtypes.extend([mx.bfloat16, rot_dt])
+    with_inject = block_inject_w is not None
+    if with_inject:
+        assert block_inject_w is not None
         bw = block_inject_w if block_inject_w.dtype == mx.bfloat16 else block_inject_w.astype(mx.bfloat16)
-        k = _get_fused_hc_prologue_8192_small_b_kernel(True, out_fp16)
-        normed_out, normed_rot, inj_w = k(
-            inputs=[x2, hc_norm_w1, signs_8192, eps_arr, bw],
-            grid=(512, n_tok, 1),
-            threadgroup=(512, 1, 1),
-            output_shapes=[(n_tok, 8192), (n_tok, 8192), (n_tok, 4)],
-            output_dtypes=[mx.bfloat16, rot_dt, mx.bfloat16],
-        )
-        return normed_out, normed_rot, inj_w.reshape(*orig_shape[:-1], 4)
-    k = _get_fused_hc_prologue_8192_small_b_kernel(False, out_fp16)
-    normed_out, normed_rot = k(
-        inputs=[x2, hc_norm_w1, signs_8192, eps_arr],
+        inputs.append(bw)
+        out_shapes.append((n_tok, 4))
+        out_dtypes.append(mx.bfloat16)
+
+    k = _get_fused_hc_prologue_8192_small_b_kernel(
+        with_inject, out_fp16, with_pending=with_pending, write_hyper=emit_hyper
+    )
+    res = k(
+        inputs=inputs,
         grid=(512, n_tok, 1),
         threadgroup=(512, 1, 1),
-        output_shapes=[(n_tok, 8192), (n_tok, 8192)],
-        output_dtypes=[mx.bfloat16, rot_dt],
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
     )
-    return normed_out, normed_rot, None
+    idx = 0
+    hyper_out = None
+    if emit_hyper:
+        hyper_out = res[idx].reshape(orig_shape)
+        idx += 1
+    normed_out = res[idx]
+    normed_rot = res[idx + 1]
+    inj_w = res[idx + 2].reshape(*orig_shape[:-1], 4) if with_inject else None
+    if emit_hyper:
+        return hyper_out, normed_out, normed_rot, inj_w
+    return normed_out, normed_rot, inj_w
+
+
+@functools.lru_cache(maxsize=None)
+def _get_fused_hc_double_inject_prologue_8192_kernel(with_inject: bool, out_fp16: bool):
+    """Multi-row (`grid.y = N_tok`, 512 threads/TG, 32 KB TG SRAM) double-inject HC prologue for `1 <= N_tok <= 4096`.
+
+    Ports `Qwen4ExpHCFused`'s `doubleInject` pattern:
+      1. Reads `hyper_in`, `(branch1, inj1)`, `(branch2, inj2)`
+      2. Applies BOTH sequential BF16 injections in registers:
+         `h1 = bfloat16(hyper_in + bfloat16(b1 * g1))`, `h2 = bfloat16(h1 + bfloat16(b2 * g2))`
+      3. Writes `hyper_out = h2` ONCE (eliminates intermediate 8 MiB write + 8 MiB read per layer!)
+      4. Computes 4-group zero-centered RMSNorm (`normed_out`), optional `inj_w`, and `fwd_Basis_8192` (`normed_rot`).
+    """
+    scale_8192 = 1.0 / math.sqrt(8192.0)
+    if with_inject:
+        inject_body = """
+        device bfloat16_t* iw_row = inj_w + size_t(row) * 4ul;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint j = 0u; j < 4u; ++j) {
+            float d_acc = 0.0f;
+            const device bfloat16_t* wj = block_inject_w + size_t(j) * 8192ul + size_t(block_off);
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint i = 0u; i < 16u; ++i) {
+                uint c = i * 32u + lane;
+                d_acc = metal::fma(norm_v[i], float(wj[c]), d_acc);
+            }
+            float s_dot = metal::simd_sum(d_acc);
+            if (lane == 0u) smem[0][j * 16u + sg] = s_dot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 4u) {
+            float tot = 0.0f;
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint s = 0u; s < 16u; ++s) tot += smem[0][tid * 16u + s];
+            float val = 2.0f / (1.0f + metal::exp(-(tot * 0.25f)));
+            iw_row[tid] = bfloat16_t(val);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+    else:
+        inject_body = ""
+
+    if out_fp16:
+        store_rot = f"nr_out[b * 512u + tid] = half(metal::clamp(u[b] * {scale_8192:.9g}f, -65280.0f, 65280.0f));"
+    else:
+        store_rot = f"nr_out[b * 512u + tid] = u[b] * {scale_8192:.9g}f;"
+
+    source = f"""
+        uint tid = thread_position_in_threadgroup.x; // 0..511
+        uint row = threadgroup_position_in_grid.y;   // 0..N_tok-1
+        uint sg = tid >> 5;                          // 0..15 (4 SGs per 2048-stream)
+        uint lane = tid & 31u;
+        uint stream = sg >> 2;                       // 0..3
+        uint sub_sg = sg & 3u;                       // 0..3 within stream
+        uint block_off = sg * 512u;
+
+        size_t base_8192 = size_t(row) * 8192ul;
+        size_t base_2048 = size_t(row) * 2048ul;
+        size_t base_4 = size_t(row) * 4ul;
+        const device bfloat16_t* h_in = hyper_in + base_8192;
+        const device bfloat16_t* b1_row = branch1 + base_2048;
+        const device bfloat16_t* b2_row = branch2 + base_2048;
+        device bfloat16_t* h_out = hyper_out + base_8192;
+        device bfloat16_t* n_out = normed_out + base_8192;
+        auto nr_out = normed_rot + base_8192;
+
+        const float g1 = float(inj1[base_4 + stream]);
+        const float g2 = float(inj2[base_4 + stream]);
+
+        threadgroup float smem[16][512]; // 32 KB (reused for reductions before FWHT)
+
+        float raw_v[16];
+        float sq_sum = 0.0f;
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 16u; ++i) {{
+            uint c = i * 32u + lane;
+            uint col = block_off + c;
+            uint b_col = sub_sg * 512u + c;
+            float w1 = float(bfloat16_t(float(b1_row[b_col]) * g1));
+            float h1 = float(bfloat16_t(float(h_in[col]) + w1));
+            float w2 = float(bfloat16_t(float(b2_row[b_col]) * g2));
+            float h2 = float(bfloat16_t(h1 + w2));
+            h_out[col] = bfloat16_t(h2);
+            raw_v[i] = h2;
+            sq_sum = metal::fma(h2, h2, sq_sum);
+        }}
+        float s_sq = metal::simd_sum(sq_sum);
+        if (lane == 0u) smem[0][stream * 4u + sub_sg] = s_sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float stream_sq = smem[0][stream * 4u + 0u] + smem[0][stream * 4u + 1u] + smem[0][stream * 4u + 2u] + smem[0][stream * 4u + 3u];
+        float rrms = metal::rsqrt(stream_sq * (1.0f / 2048.0f) + eps[0]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float norm_v[16];
+        float v[16];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 16u; ++i) {{
+            uint c = i * 32u + lane;
+            uint col = block_off + c;
+            float nv = float(bfloat16_t(raw_v[i] * rrms * float(norm_w[col])));
+            norm_v[i] = nv;
+            n_out[col] = bfloat16_t(nv);
+            v[i] = nv * float(signs_8192[col]);
+        }}
+        {inject_body}
+
+        fwht_512_unscaled(v, lane);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 16u; ++i) {{
+            uint c = i * 32u + lane;
+            smem[sg][c] = v[i];
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float u[16];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint b = 0u; b < 16u; ++b) u[b] = smem[b][tid];
+        fwht_16_in_reg(u);
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint b = 0u; b < 16u; ++b) {{
+            {store_rot}
+        }}
+    """
+    in_names = ["hyper_in", "branch1", "inj1", "branch2", "inj2", "norm_w", "signs_8192", "eps"]
+    out_names = ["hyper_out", "normed_out", "normed_rot"]
+    if with_inject:
+        in_names.append("block_inject_w")
+        out_names.append("inj_w")
+    return mx.fast.metal_kernel(
+        name=f"qwen4_fused_hc_double_inject_prologue_8192_{'inj' if with_inject else 'noinj'}_{'f16' if out_fp16 else 'f32'}",
+        input_names=in_names,
+        output_names=out_names,
+        source=source,
+        header=_FWHT_POW2_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_hc_double_inject_prologue_8192(
+    hyper_in: mx.array,
+    branch1: mx.array,
+    inj1: mx.array,
+    branch2: mx.array,
+    inj2: mx.array,
+    norm_w: mx.array,
+    signs_right_8192: mx.array,
+    eps: float = 1e-6,
+    out_fp16: bool = False,
+    *,
+    block_inject_w: Optional[mx.array] = None,
+):
+    """Fused double-inject + 4-group zero-centered RMSNorm + `fwd_Basis_8192` for `1 <= N_tok <= 4096`.
+
+    Applies both pending injections in exact sequential BF16 rounding order:
+      `h1 = BF16(hyper_in + BF16(branch1 * inj1))`
+      `h2 = BF16(h1 + BF16(branch2 * inj2))`
+    writing `hyper_out = h2` ONCE (saves 16 MiB DRAM traffic/layer at N=512).
+
+    Note: `norm_w` is the pre-shifted `1.0 + weight` vector (`hc_norm.weight_plus_1`),
+    matching `fused_hc_prologue_8192_small_b` and `Qwen4ZeroCenteredRMSNorm`.
+
+    Returns:
+      - `(hyper_out, normed_out, normed_rot)` when `block_inject_w is None`
+      - `(hyper_out, normed_out, normed_rot, inj_w)` when `block_inject_w is not None`
+    """
+    orig_shape = hyper_in.shape
+    n_tok = hyper_in.size // 8192
+    assert 1 <= n_tok <= 4096 and int(orig_shape[-1]) == 8192
+    eps_arr = _get_hc_small_b_eps(eps)
+    h2 = hyper_in.reshape(n_tok, 8192)
+    if h2.dtype != mx.bfloat16:
+        h2 = h2.astype(mx.bfloat16)
+    b1 = branch1.reshape(n_tok, 2048)
+    if b1.dtype != mx.bfloat16:
+        b1 = b1.astype(mx.bfloat16)
+    i1 = inj1.reshape(n_tok, 4)
+    if i1.dtype != mx.bfloat16:
+        i1 = i1.astype(mx.bfloat16)
+    b2 = branch2.reshape(n_tok, 2048)
+    if b2.dtype != mx.bfloat16:
+        b2 = b2.astype(mx.bfloat16)
+    i2 = inj2.reshape(n_tok, 4)
+    if i2.dtype != mx.bfloat16:
+        i2 = i2.astype(mx.bfloat16)
+
+    rot_dt = mx.float16 if out_fp16 else mx.float32
+    with_inject = block_inject_w is not None
+    inputs = [h2, b1, i1, b2, i2, norm_w, signs_right_8192, eps_arr]
+    out_shapes = [(n_tok, 8192), (n_tok, 8192), (n_tok, 8192)]
+    out_dtypes = [mx.bfloat16, mx.bfloat16, rot_dt]
+    if with_inject:
+        assert block_inject_w is not None
+        bw = block_inject_w if block_inject_w.dtype == mx.bfloat16 else block_inject_w.astype(mx.bfloat16)
+        inputs.append(bw)
+        out_shapes.append((n_tok, 4))
+        out_dtypes.append(mx.bfloat16)
+
+    k = _get_fused_hc_double_inject_prologue_8192_kernel(with_inject, bool(out_fp16))
+    res = k(
+        inputs=inputs,
+        grid=(512, n_tok, 1),
+        threadgroup=(512, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    hyper_out = res[0].reshape(orig_shape)
+    normed_out = res[1]
+    normed_rot = res[2]
+    if with_inject:
+        return hyper_out, normed_out, normed_rot, res[3].reshape(*orig_shape[:-1], 4)
+    return hyper_out, normed_out, normed_rot
 
 
 @functools.lru_cache(maxsize=None)
@@ -2925,7 +3243,7 @@ def _get_fused_hc_mid_rht256_silu_rht256_small_b_kernel(out_fp16: bool):
     source = f"""
         uint lane = thread_position_in_threadgroup.x; // 0..31 (8 floats/lane)
         uint row = threadgroup_position_in_grid.y;    // 0..N_tok-1
-        ulong base_256 = ulong(row) * 256ul;
+        size_t base_256 = size_t(row) * 256ul;
         float v[8];
         MLX_MTL_PRAGMA_UNROLL
         for (uint i = 0u; i < 8u; ++i) {{
@@ -2936,9 +3254,9 @@ def _get_fused_hc_mid_rht256_silu_rht256_small_b_kernel(out_fp16: bool):
         MLX_MTL_PRAGMA_UNROLL
         for (uint i = 0u; i < 8u; ++i) {{
             uint col = i * 32u + lane;
-            float x = (v[i] * 0.0625f * signs_left[col]) * 0.25f;
+            float x = (v[i] * 0.0625f * float(signs_left[col])) * 0.25f;
             float act = float(bfloat16_t(x / (1.0f + metal::exp(-x))));
-            v[i] = act * signs_right[col];
+            v[i] = act * float(signs_right[col]);
         }}
         fwht_256_unscaled(v, lane);
         MLX_MTL_PRAGMA_UNROLL
@@ -2964,9 +3282,9 @@ def fused_hc_mid_rht256_silu_rht256_small_b(
     *,
     out_dtype: mx.Dtype = mx.float16,
 ) -> mx.array:
-    """Multi-row fused `inv_Basis_256 -> silu(x / 4) -> BF16 -> fwd_Basis_256` for `2 <= N_tok <= 8`."""
+    """Multi-row fused `inv_Basis_256 -> silu(x / 4) -> BF16 -> fwd_Basis_256` for `1 <= N_tok <= 4096`."""
     n_tok = down_rot.size // 256
-    assert 1 <= n_tok <= 8
+    assert 1 <= n_tok <= 4096
     out_fp16 = out_dtype == mx.float16
     k = _get_fused_hc_mid_rht256_silu_rht256_small_b_kernel(out_fp16)
     d2 = down_rot.reshape(n_tok, 256)
@@ -2991,8 +3309,8 @@ def _get_fused_hc_epilogue_rht8192_mix_small_b_kernel():
         uint lane = tid & 31u;
         uint block_off = sg * 512u;
 
-        ulong base_8192 = ulong(row) * 8192ul;
-        ulong base_2048 = ulong(row) * 2048ul;
+        size_t base_8192 = size_t(row) * 8192ul;
+        size_t base_2048 = size_t(row) * 2048ul;
         const device float* u_row = up_rot + base_8192;
         const device bfloat16_t* n_row = normed + base_8192;
         device bfloat16_t* m_row = mixed_out + base_2048;
@@ -3025,7 +3343,7 @@ def _get_fused_hc_epilogue_rht8192_mix_small_b_kernel():
             for (uint s = 0u; s < 4u; ++s) {{
                 uint b = s * 4u + sub;
                 uint col = b * 512u + tid;
-                float up_val = u[b] * {scale_8192:.9g}f * signs_left_8192[col];
+                float up_val = u[b] * {scale_8192:.9g}f * float(signs_left_8192[col]);
                 float sig_w = float(bfloat16_t(1.0f / (1.0f + metal::exp(-up_val))));
                 acc += float(bfloat16_t(sig_w * float(n_row[col])));
             }}
@@ -3048,9 +3366,9 @@ def fused_hc_epilogue_rht8192_mix_small_b(
     signs_left_8192: mx.array,
     out_batch_shape: Tuple[int, ...],
 ) -> mx.array:
-    """Multi-row fused `inv_Basis_8192 -> sigmoid(up) * normed -> 4-stream mean` returning `(*out_batch_shape, 2048)` BF16."""
+    """Multi-row fused `inv_Basis_8192 -> sigmoid(up) * normed -> 4-stream mean` returning `(*out_batch_shape, 2048)` BF16 for `1 <= N_tok <= 4096`."""
     n_tok = up_rot.size // 8192
-    assert 1 <= n_tok <= 8
+    assert 1 <= n_tok <= 4096
     k = _get_fused_hc_epilogue_rht8192_mix_small_b_kernel()
     u2 = up_rot.reshape(n_tok, 8192)
     u_in = u2 if u2.dtype == mx.float32 else u2.astype(mx.float32)
@@ -3072,18 +3390,18 @@ def _get_fused_hc_residual_inject_8192_small_b_kernel():
     source = r"""
         uint idx = thread_position_in_grid.x; // 0..2047
         uint row = thread_position_in_grid.y; // 0..N_tok-1
-        ulong h_base = ulong(row) * 8192ul;
-        ulong s_base = ulong(row) * 2048ul;
-        ulong w_base = ulong(row) * 4ul;
+        size_t h_base = size_t(row) * 8192ul;
+        size_t s_base = size_t(row) * 2048ul;
+        size_t w_base = size_t(row) * 4ul;
         float sub = float(sub_out[s_base + idx]);
         float w0 = float(inj_w[w_base + 0u]);
         float w1 = float(inj_w[w_base + 1u]);
         float w2 = float(inj_w[w_base + 2u]);
         float w3 = float(inj_w[w_base + 3u]);
-        hyper_out[h_base + 0u * 2048u + idx] = bfloat16_t(float(hyper_in[h_base + 0u * 2048u + idx]) + float(bfloat16_t(sub * w0)));
-        hyper_out[h_base + 1u * 2048u + idx] = bfloat16_t(float(hyper_in[h_base + 1u * 2048u + idx]) + float(bfloat16_t(sub * w1)));
-        hyper_out[h_base + 2u * 2048u + idx] = bfloat16_t(float(hyper_in[h_base + 2u * 2048u + idx]) + float(bfloat16_t(sub * w2)));
-        hyper_out[h_base + 3u * 2048u + idx] = bfloat16_t(float(hyper_in[h_base + 3u * 2048u + idx]) + float(bfloat16_t(sub * w3)));
+        hyper_out[h_base + 0ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 0ul * 2048ul + idx]) + float(bfloat16_t(sub * w0)));
+        hyper_out[h_base + 1ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 1ul * 2048ul + idx]) + float(bfloat16_t(sub * w1)));
+        hyper_out[h_base + 2ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 2ul * 2048ul + idx]) + float(bfloat16_t(sub * w2)));
+        hyper_out[h_base + 3ul * 2048ul + idx] = bfloat16_t(float(hyper_in[h_base + 3ul * 2048ul + idx]) + float(bfloat16_t(sub * w3)));
     """
     return mx.fast.metal_kernel(
         name="qwen4_fused_hc_residual_8192_smallb",
@@ -3099,10 +3417,10 @@ def fused_hc_residual_inject_8192_small_b(
     sub_out: mx.array,
     inj_w: mx.array,
 ) -> mx.array:
-    """Multi-row fused 4-stream residual injection `(*batch, 8192)` BF16 for `2 <= N_tok <= 8`."""
+    """Multi-row fused 4-stream residual injection `(*batch, 8192)` BF16 for `1 <= N_tok <= 4096`."""
     orig_shape = hyper_in.shape
     n_tok = hyper_in.size // 8192
-    assert 1 <= n_tok <= 8
+    assert 1 <= n_tok <= 4096
     k = _get_fused_hc_residual_inject_8192_small_b_kernel()
     h_in = hyper_in.reshape(n_tok, 8192)
     s_in = sub_out.reshape(n_tok, 2048)

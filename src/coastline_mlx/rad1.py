@@ -71,6 +71,39 @@ def rad1_chain_enabled() -> bool:
     )
 
 
+def rad1_margin_cap_enabled() -> bool:
+    """Return whether top-2 logit margin acceptance capping is enabled.
+
+    Controlled by `COASTLINE_RAD1_MARGIN_CAP` (default `"1"`, disable with `"0"` for A/B).
+    """
+    return os.environ.get("COASTLINE_RAD1_MARGIN_CAP", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def rad1_multi_hit_enabled() -> bool:
+    """Return whether 32-hit multi-occurrence 3-gram indexing with longest backward match is enabled.
+
+    Controlled by `COASTLINE_RAD1_MULTI_HIT` (default `"1"`, disable with `"0"` for A/B).
+    """
+    return os.environ.get("COASTLINE_RAD1_MULTI_HIT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0.0:
+        return 1.0 / (1.0 + math.exp(-x))
+    ex = math.exp(x)
+    return ex / (1.0 + ex)
+
+
 def can_use_sparse_topk(top_k: int, vocab_size: int) -> bool:
     """Return True when exact sparse top-k sampling/verification should be used."""
     tk = int(top_k)
@@ -97,6 +130,19 @@ class StatefulPromptLookup:
         off to immediately re-lock onto the original span.
     """
 
+    MAX_CANDIDATES: int = 32
+    MAX_BACKWARD_MATCH: int = 64
+    LONG_ENTER_MATCH: int = 12
+    SHORT_ENTER_MATCH: int = 6
+    TINY_ENTER_MATCH: int = 3
+    TINY_CONFIDENCE: float = 0.5
+    REALIGN_LOOKBACK: int = 8
+    REALIGN_WINDOW: int = 8
+    LONG_MISSES_BEFORE_QUIET: int = 4
+    LONG_QUIET_ROUNDS: int = 8
+    SHORT_MISSES_BEFORE_QUIET: int = 2
+    SHORT_QUIET_ROUNDS: int = 16
+
     def __init__(
         self,
         *,
@@ -104,23 +150,46 @@ class StatefulPromptLookup:
         max_ngram: int = 4,
         resume_window: int = 64,
         resume_near: int = 8,
+        max_hits_per_ngram: int = 32,
+        max_backward_match: int = 64,
     ) -> None:
         self.min_ngram = max(1, int(min_ngram))
         self.max_ngram = max(self.min_ngram, int(max_ngram))
         self.resume_window = max(0, int(resume_window))
         self.resume_near = max(1, int(resume_near))
+        self.max_hits_per_ngram = max(1, int(max_hits_per_ngram))
+        self.max_backward_match = max(3, int(max_backward_match))
 
         self._copy: Optional[Tuple[int, int]] = None  # (ctx_len_at_proposal, src_start)
         self._copy_misses: int = 0
         self._indexed_end: int = 0  # exclusive end of already-indexed prefix
-        self._tables: Dict[int, Dict[Tuple[int, ...], int]] = {
+        self._tables: Dict[int, Dict[Tuple[int, ...], Any]] = {
             g: {} for g in range(self.min_ngram, self.max_ngram + 1)
         }
+        # Separate cooldown/miss state for long (>= 12) vs short (< 12) neural-gated matches.
+        self._long_misses: int = 0
+        self._long_quiet: int = 0
+        self._short_misses: int = 0
+        self._short_quiet: int = 0
+        self._last_proposal_kind: str = ""
+
+    @property
+    def long_paused(self) -> bool:
+        return self._long_quiet > 0
+
+    @property
+    def short_paused(self) -> bool:
+        return self._short_quiet > 0
 
     def reset(self) -> None:
         self._copy = None
         self._copy_misses = 0
         self._indexed_end = 0
+        self._long_misses = 0
+        self._long_quiet = 0
+        self._short_misses = 0
+        self._short_quiet = 0
+        self._last_proposal_kind = ""
         for tbl in self._tables.values():
             tbl.clear()
 
@@ -129,17 +198,88 @@ class StatefulPromptLookup:
 
         Stopping at `len(context) - 1` guarantees every indexed occurrence has at
         least one following token in `context` and never self-matches the live tail.
+        When `COASTLINE_RAD1_MULTI_HIT=1` (default), `g == 3` keeps up to
+        `max_hits_per_ngram` (32) newest ending positions per 3-gram for longest
+        backward match scoring up to 64 tokens.
         """
         target_end = len(context) - 1
         if target_end <= self._indexed_end:
             return
+        multi_hit = rad1_multi_hit_enabled()
         start_end = max(self._indexed_end + 1, self.min_ngram)
         for end in range(start_end, target_end + 1):
             for g in range(self.min_ngram, self.max_ngram + 1):
                 if end >= g:
                     key = tuple(context[end - g : end])
-                    self._tables[g][key] = end
+                    tbl = self._tables[g]
+                    if g == 3 and multi_hit:
+                        hits = tbl.get(key)
+                        if hits is None:
+                            hits = deque(maxlen=self.max_hits_per_ngram)
+                            tbl[key] = hits
+                        elif isinstance(hits, int):
+                            hits = deque([hits], maxlen=self.max_hits_per_ngram)
+                            tbl[key] = hits
+                        hits.append(end)
+                    else:
+                        tbl[key] = end
         self._indexed_end = target_end
+
+    @staticmethod
+    def _iter_hits_newest(entry: Any) -> List[int]:
+        if entry is None:
+            return []
+        if isinstance(entry, int):
+            return [entry]
+        return list(reversed(entry))
+
+    def _best_backward_match(
+        self,
+        context: Sequence[int],
+        *,
+        tail_end: Optional[int] = None,
+        min_match: int = 3,
+        require_next_not: Optional[int] = None,
+    ) -> Tuple[Optional[int], int]:
+        """Score up to 32 newest 3-gram occurrences by longest backward match (up to 64 tokens).
+
+        Returns `(best_end_exclusive, best_length)` where `context[best_end_exclusive:]`
+        follows the matched span, or `(None, 0)` if no occurrence reaches `min_match`.
+        """
+        ctx_len = len(context)
+        t_end = ctx_len if tail_end is None else int(tail_end)
+        if t_end < 3 or 3 not in self._tables:
+            return None, 0
+        key = tuple(context[t_end - 3 : t_end])
+        entry = self._tables[3].get(key)
+        if entry is None:
+            return None, 0
+
+        best_end: Optional[int] = None
+        best_len = 0
+        examined = 0
+        max_b = self.max_backward_match
+        max_c = self.max_hits_per_ngram
+        for end in self._iter_hits_newest(entry):
+            if end >= t_end or end >= ctx_len or end < 3:
+                continue
+            examined += 1
+            if examined > max_c:
+                break
+            if require_next_not is not None and int(context[end]) == int(require_next_not):
+                continue
+            length = 3
+            cap = min(max_b, end, t_end)
+            while length < cap and context[end - 1 - length] == context[t_end - 1 - length]:
+                length += 1
+            if length > best_len:
+                best_end = end
+                best_len = length
+                if best_len >= max_b:
+                    break
+        if best_end is None or best_len < int(min_match):
+            return None, 0
+        return best_end, best_len
 
     def _follow(self, context: Sequence[int]) -> Optional[int]:
         if self._copy is None:
@@ -184,14 +324,210 @@ class StatefulPromptLookup:
     def _search(self, context: Sequence[int], min_g: Optional[int] = None) -> Optional[int]:
         ctx_len = len(context)
         lo = self.min_ngram if min_g is None else max(self.min_ngram, int(min_g))
+        if rad1_multi_hit_enabled() and 3 in self._tables and ctx_len > max(3, lo):
+            best_end, _ = self._best_backward_match(context, min_match=max(3, lo))
+            if best_end is not None and best_end < ctx_len:
+                return best_end
         for g in range(self.max_ngram, lo - 1, -1):
             if ctx_len <= g:
                 continue
             key = tuple(context[ctx_len - g : ctx_len])
-            hit = self._tables[g].get(key)
-            if hit is not None and hit < ctx_len:
-                return hit
+            entry = self._tables[g].get(key)
+            for hit in self._iter_hits_newest(entry):
+                if hit < ctx_len:
+                    return hit
         return None
+
+    def _realigned_proposal(
+        self,
+        context: Sequence[int],
+        limit: int,
+        *,
+        neural_first_token: int,
+        long_enter_match: int,
+        minimum_copy: int,
+        realign_lookback: int,
+        realign_window: int,
+    ) -> Tuple[List[int], Optional[int]]:
+        """Re-lock onto a copied stretch within `±realign_window` after a short edit break."""
+        ctx_len = len(context)
+        if limit < minimum_copy or ctx_len <= long_enter_match + 3 or 3 not in self._tables:
+            return [], None
+
+        tail = ctx_len - 1
+        found: Optional[Tuple[int, int, int]] = None  # (since, hit_end_excl, replaced_tok)
+        for since in range(max(0, int(realign_lookback)) + 1):
+            prefix_excl = tail - since
+            if prefix_excl < long_enter_match + 1:
+                break
+            replaced = int(context[tail - since])
+            hit_end, hit_len = self._best_backward_match(
+                context,
+                tail_end=prefix_excl,
+                min_match=long_enter_match,
+                require_next_not=replaced,
+            )
+            if hit_end is not None and hit_len >= long_enter_match:
+                found = (since, hit_end, replaced)
+                break
+
+        if found is None:
+            return [], None
+
+        since, hit_end_excl, replaced = found
+        nominal = hit_end_excl + 1 + since
+        win = max(1, int(realign_window))
+        low = max(1, nominal - win)
+        high = min(ctx_len - minimum_copy, nominal + win, tail - 1)
+        if low > high:
+            return [], None
+
+        target_tok = int(neural_first_token)
+        best_start = -1
+        best_key: Optional[Tuple[int, int, int]] = None
+        for q in range(low, high + 1):
+            if int(context[q]) != target_tok:
+                continue
+            back = 0
+            while back < since and q - 1 - back >= 0 and context[tail - back] == context[q - 1 - back]:
+                back += 1
+            fits = (q - 1 - since) >= 0 and int(context[q - 1 - since]) == replaced
+            cand_key = (-back, 0 if fits else 1, abs(q - nominal))
+            if best_key is None or cand_key < best_key:
+                best_start = q
+                best_key = cand_key
+
+        if best_start < 0:
+            return [], None
+        end = min(ctx_len, best_start + int(limit))
+        if (end - best_start) < minimum_copy:
+            return [], None
+        return [int(t) for t in context[best_start:end]], best_start
+
+    def propose_with_neural_gate(
+        self,
+        context: Sequence[int],
+        limit: int,
+        *,
+        neural_first_token: Optional[int] = None,
+        neural_prob: Optional[float] = None,
+        long_enter_match: int = LONG_ENTER_MATCH,
+        short_enter_match: int = SHORT_ENTER_MATCH,
+        tiny_enter_match: int = TINY_ENTER_MATCH,
+        tiny_confidence: float = TINY_CONFIDENCE,
+        minimum_copy: int = 2,
+        realign_lookback: int = REALIGN_LOOKBACK,
+        realign_window: int = REALIGN_WINDOW,
+    ) -> Tuple[List[int], str]:
+        """Propose context-copy drafts with neural slot-0 agreement gating for short/realigned matches.
+
+        Returns `(draft_tokens, match_kind)` where `match_kind` is:
+          - `"long"`: >= `long_enter_match` (default 12) backward match (no neural agreement needed)
+          - `"short"`: `short_enter_match..long_enter_match-1` (default 6..11) confirmed by neural slot-0 agreement
+          - `"tiny"`: `tiny_enter_match..short_enter_match-1` (default 3..5) confirmed by neural slot-0 agreement AND `neural_prob >= tiny_confidence` (default 0.5)
+          - `"realigned"`: post-edit `±8` realignment after a `>= 12`-token pre-edit match confirmed by neural slot-0 token (`neural_prob >= tiny_confidence` when provided)
+          - `""`: no eligible copy proposal.
+        """
+        ctx_len = len(context)
+        lim = int(limit)
+        min_c = max(1, int(minimum_copy))
+        if lim < min_c or ctx_len < max(3, int(tiny_enter_match)) + 1:
+            return [], ""
+        self._sync_index(context)
+
+        if self._long_quiet > 0:
+            return [], ""
+
+        best_end, best_len = self._best_backward_match(context, min_match=max(3, int(tiny_enter_match)))
+        if best_end is not None and best_len >= int(long_enter_match):
+            end = min(best_end + lim, ctx_len)
+            if (end - best_end) >= min_c:
+                self._copy = (ctx_len, best_end)
+                self._copy_misses = 0
+                self._last_proposal_kind = "long"
+                return [int(t) for t in context[best_end:end]], "long"
+
+        # Short (6..11) and tiny (3..5) matches are gated by independent `_short_quiet`
+        # so noisy short matches never cool down long copies.
+        if self._short_quiet == 0 and best_end is not None:
+            end = min(best_end + lim, ctx_len)
+            if (end - best_end) >= min_c:
+                first_tok = int(context[best_end])
+                if best_len >= int(short_enter_match):
+                    if neural_first_token is None or int(neural_first_token) == first_tok:
+                        self._copy = (ctx_len, best_end)
+                        self._copy_misses = 0
+                        self._last_proposal_kind = "short"
+                        return [int(t) for t in context[best_end:end]], "short"
+                elif best_len >= int(tiny_enter_match):
+                    if (
+                        neural_first_token is not None
+                        and int(neural_first_token) == first_tok
+                        and neural_prob is not None
+                        and math.isfinite(float(neural_prob))
+                        and float(neural_prob) >= float(tiny_confidence)
+                    ):
+                        self._copy = (ctx_len, best_end)
+                        self._copy_misses = 0
+                        self._last_proposal_kind = "tiny"
+                        return [int(t) for t in context[best_end:end]], "tiny"
+
+        # Post-edit ±8 realignment confirmed by neural slot-0 token.
+        if neural_first_token is not None and (
+            neural_prob is None
+            or (math.isfinite(float(neural_prob)) and float(neural_prob) >= float(tiny_confidence))
+        ):
+            realigned, r_start = self._realigned_proposal(
+                context,
+                lim,
+                neural_first_token=int(neural_first_token),
+                long_enter_match=int(long_enter_match),
+                minimum_copy=min_c,
+                realign_lookback=int(realign_lookback),
+                realign_window=int(realign_window),
+            )
+            if realigned and r_start is not None:
+                self._copy = (ctx_len, r_start)
+                self._copy_misses = 0
+                self._last_proposal_kind = "realigned"
+                return realigned, "realigned"
+
+        return [], ""
+
+    def observe_gated_outcome(self, accepted: int, match_kind: Optional[str] = None) -> None:
+        """Record verification outcome for a neural-gated copy with separate long vs short cooldowns.
+
+        `"tiny"` and `"realigned"` matches never cool down either source; `"short"` misses only
+        affect `_short_quiet` and never pause long copies.
+        """
+        kind = self._last_proposal_kind if match_kind is None else str(match_kind)
+        acc = int(accepted)
+        if kind in ("tiny", "realigned", ""):
+            return
+        if kind == "short":
+            if acc > 0:
+                self._short_misses = 0
+                return
+            self._short_misses += 1
+            if self._short_misses >= self.SHORT_MISSES_BEFORE_QUIET:
+                self._short_misses = 0
+                self._short_quiet = self.SHORT_QUIET_ROUNDS
+            return
+        if kind == "long":
+            if acc > 0:
+                self._long_misses = 0
+                return
+            self._long_misses += 1
+            if self._long_misses >= self.LONG_MISSES_BEFORE_QUIET:
+                self._long_misses = 0
+                self._long_quiet = self.LONG_QUIET_ROUNDS
+
+    def note_gated_round_without_copy(self) -> None:
+        """Advance quiet cooldown counters by one non-copy round."""
+        if self._long_quiet > 0:
+            self._long_quiet -= 1
+        elif self._short_quiet > 0:
+            self._short_quiet -= 1
 
     def propose(
         self,
@@ -376,12 +712,32 @@ class SourceReach:
     last_full_accept: bool = False
     consecutive_zeros: int = 0
 
-    def expected_emit(self, k: int, *, regime: Optional[int] = None) -> float:
-        """Expected total tokens emitted (`accepted + 1`) for a draft of length `k`."""
+    def expected_emit(
+        self,
+        k: int,
+        *,
+        regime: Optional[int] = None,
+        last_top2_margin: Optional[float] = None,
+    ) -> float:
+        """Expected total tokens emitted (`accepted + 1`) for a draft of length `k`.
+
+        When `last_top2_margin` is finite and `>= 0` (and `COASTLINE_RAD1_MARGIN_CAP=1`),
+        caps slot-0 predicted acceptance by `sigmoid(margin / 2.0)` and slot-1 by
+        `sigmoid(margin / 3.0)` (matching `CBv2MTPMarginalDepthPolicy`).
+        """
         if k <= 0:
             return 1.0
         reg = (1 if self.last_full_accept else 0) if regime is None else int(regime)
         arr = self.probs[reg]
+        cap_margin: Optional[float] = None
+        if (
+            last_top2_margin is not None
+            and rad1_margin_cap_enabled()
+            and math.isfinite(float(last_top2_margin))
+            and float(last_top2_margin) >= 0.0
+        ):
+            cap_margin = float(last_top2_margin)
+
         # `p_d` is conditional P(accept depth d | accepted 0..d-1); `joint *= p_d`
         # already produces geometric decay across depth, so unseen depths keep a
         # flat conditional prior (no double-exponential decay!).
@@ -394,10 +750,25 @@ class SourceReach:
                 p_d = arr[-1] * (0.98 if reg == 1 else 0.94)
             else:
                 p_d = self.prior
+            if cap_margin is not None:
+                if d == 0:
+                    p_d = min(p_d, _sigmoid(cap_margin / 2.0))
+                elif d == 1:
+                    p_d = min(p_d, _sigmoid(cap_margin / 3.0))
             p_d = min(max(p_d, 0.02), 0.99)
             joint *= p_d
             total += joint
         return total
+
+    def relax_toward_prior(self, steps: int = 1, rate: float = 1.0 / 64.0) -> None:
+        """Relax acceptance estimates toward `self.prior` during plain-step pauses."""
+        n_steps = int(steps)
+        if n_steps <= 0:
+            return
+        keep = (1.0 - float(rate)) ** n_steps
+        for arr in self.probs:
+            for d in range(len(arr)):
+                arr[d] = self.prior + (arr[d] - self.prior) * keep
 
     def observe(self, drafted: int, accepted: int) -> None:
         if drafted <= 0:
@@ -447,6 +818,9 @@ class EmpiricalSpecController:
     RISE: float = 0.10
     FALL: float = 0.30
     STALE_STEPS: int = 96
+    COLD_OUTLIER_FACTOR: float = 1.5
+    SNAP_DOWN_FRACTION: float = 0.5
+    PRIOR_RELAX_RATE: float = 1.0 / 64.0
 
     def __init__(
         self,
@@ -502,6 +876,7 @@ class EmpiricalSpecController:
         self._pause_backoff: int = 1
         self._reprobe_due: bool = False
         self._shadow_drafts: Dict[str, Tuple[int, List[int]]] = {}  # source -> (ctx_len, tokens)
+        self._last_top2_margin: Optional[float] = None
 
         # Diagnostics
         self.lookup_rounds: int = 0
@@ -618,7 +993,52 @@ class EmpiricalSpecController:
             return max(0.0, self._rollback_sec / self._plain_sec)
         return self._prior_rollback_ratio
 
-    def record_plain_step(self, step_sec: float) -> None:
+    def set_last_top2_margin(self, margin: Optional[float]) -> None:
+        """Store the latest finite non-negative target top-2 logit margin (`top1 - top2`)."""
+        if margin is None:
+            self._last_top2_margin = None
+            return
+        m = float(margin)
+        if math.isfinite(m) and m >= 0.0:
+            self._last_top2_margin = m
+
+    def is_cold_outlier(self, width: int, sample_ratio: Optional[float] = None) -> bool:
+        """Return True when `sample_ratio` (or stored ratio for `width`) violates warm monotonic/sublinear bounds."""
+        w = max(1, int(width))
+        if w <= 1:
+            return False
+        if sample_ratio is None:
+            entry = self._ratios.get(w)
+            if entry is None:
+                return False
+            r = float(entry[0])
+        else:
+            r = float(sample_ratio)
+        if not math.isfinite(r) or r <= 0.0:
+            return True
+        factor = self.COLD_OUTLIER_FACTOR
+        if r >= factor * float(w):
+            return True
+        for other_w, (other_r, _) in self._ratios.items():
+            if other_w == w or other_r <= 0.0:
+                continue
+            if other_w < w and (r * float(other_w)) >= (factor * float(w) * other_r):
+                return True
+            if other_w > w and r >= (factor * other_r):
+                return True
+        return False
+
+    def record_plain_step(
+        self,
+        step_sec: float,
+        *,
+        last_top2_margin: Optional[float] = None,
+    ) -> None:
+        if last_top2_margin is not None:
+            self.set_last_top2_margin(last_top2_margin)
+        # Slowly relax stalled acceptance estimates toward prior during plain-step pauses.
+        for src in self.reach.values():
+            src.relax_toward_prior(steps=1, rate=self.PRIOR_RELAX_RATE)
         if step_sec <= 0.0:
             return
         if 1 not in self._seen_widths:
@@ -626,7 +1046,10 @@ class EmpiricalSpecController:
             if self._plain_sec is None:
                 self._plain_sec = step_sec
             return
-        self._plain_sec = self._ema(self._plain_sec, step_sec)
+        if self._plain_sec is not None and step_sec < self.SNAP_DOWN_FRACTION * self._plain_sec:
+            self._plain_sec = step_sec
+        else:
+            self._plain_sec = self._ema(self._plain_sec, step_sec)
         self._steps += 1
 
     def record_discarded_draft(
@@ -666,23 +1089,42 @@ class EmpiricalSpecController:
         draft_sec: float = 0.0,
         draft_k: Optional[int] = None,
         rollback_sec: float = 0.0,
+        last_top2_margin: Optional[float] = None,
     ) -> None:
         """Record measured latency and acceptance for one speculative verify cycle."""
+        if last_top2_margin is not None:
+            self.set_last_top2_margin(last_top2_margin)
         w = max(1, int(width))
         if verify_sec > 0.0:
             if w not in self._seen_widths:
                 self._seen_widths.add(w)
             elif w == 1:
-                self._plain_sec = self._ema(self._plain_sec, verify_sec)
+                if (
+                    self._plain_sec is not None
+                    and verify_sec < self.SNAP_DOWN_FRACTION * self._plain_sec
+                ):
+                    self._plain_sec = verify_sec
+                else:
+                    self._plain_sec = self._ema(self._plain_sec, verify_sec)
             elif self._plain_sec is None:
                 # Anchor plain_sec from the first WARM measurement (not cold 1st step!)
                 # so steady-state width `w` never gets an artificially low ratio.
                 est_ratio = self._prior_ratios.get(w, 1.0 + self._prior_slope * (w - 1))
                 self._plain_sec = verify_sec / max(est_ratio, 1.0)
             elif self._plain_sec > 1e-6:
+                sample_ratio = verify_sec / self._plain_sec
                 cur_r = self._ratios[w][0] if w in self._ratios else None
-                new_r = self._ema(cur_r, verify_sec / self._plain_sec)
-                self._ratios[w] = (max(1.0, new_r), self._steps)
+                if cur_r is not None and sample_ratio < self.SNAP_DOWN_FRACTION * cur_r:
+                    # Immediate snap-down when a stale/cold estimate drops by > 2x.
+                    self._ratios[w] = (max(1.0, sample_ratio), self._steps)
+                elif (
+                    cur_r is not None and sample_ratio > self.COLD_OUTLIER_FACTOR * cur_r
+                ) or self.is_cold_outlier(w, sample_ratio):
+                    # Reject cold compile / OS stall spikes violating warm ratio bounds.
+                    pass
+                else:
+                    new_r = self._ema(cur_r, sample_ratio)
+                    self._ratios[w] = (max(1.0, new_r), self._steps)
 
         if source == "neural":
             if draft_sec > 0.0:
@@ -739,7 +1181,43 @@ class EmpiricalSpecController:
         for source in done:
             del self._shadow_drafts[source]
 
-    def expected_throughput_gain(self, source: str, k: int, *, regime: Optional[int] = None) -> float:
+    def record_step(
+        self,
+        *,
+        width: int,
+        step_sec: float,
+        source: str = "neural",
+        drafted: int = 0,
+        accepted: int = 0,
+        draft_sec: float = 0.0,
+        draft_k: Optional[int] = None,
+        rollback_sec: float = 0.0,
+        last_top2_margin: Optional[float] = None,
+    ) -> None:
+        """Unified step recorder delegating to `record_plain_step` (`width <= 1`) or `record_verify_step`."""
+        if int(width) <= 1 and int(drafted) <= 0:
+            self.record_plain_step(step_sec, last_top2_margin=last_top2_margin)
+            return
+        self.record_verify_step(
+            width=width,
+            verify_sec=step_sec,
+            source=source,
+            drafted=drafted,
+            accepted=accepted,
+            draft_sec=draft_sec,
+            draft_k=draft_k,
+            rollback_sec=rollback_sec,
+            last_top2_margin=last_top2_margin,
+        )
+
+    def expected_throughput_gain(
+        self,
+        source: str,
+        k: int,
+        *,
+        regime: Optional[int] = None,
+        last_top2_margin: Optional[float] = None,
+    ) -> float:
         """Expected tokens/sec multiplier vs plain `B = 1` for verifying `k` tokens.
 
         Computes `E[emitted(k)] / ((T_verify(k + 1) + D(k) + T_rollback) / T_plain)`.
@@ -747,7 +1225,12 @@ class EmpiricalSpecController:
         if k <= 0:
             return 1.0
         src = self.reach[source]
-        e_emit = src.expected_emit(k, regime=regime)
+        eff_margin = (
+            last_top2_margin
+            if last_top2_margin is not None
+            else (self._last_top2_margin if source == "neural" else None)
+        )
+        e_emit = src.expected_emit(k, regime=regime, last_top2_margin=eff_margin)
         draft_r = self.neural_draft_cost_ratio(k) if source == "neural" else 0.0
         total_cost = self.width_cost_ratio(k + 1) + draft_r + self.rollback_cost_ratio()
         return e_emit / max(total_cost, 1e-6)
@@ -760,8 +1243,11 @@ class EmpiricalSpecController:
         min_k: int = 1,
         regime: Optional[int] = None,
         allow_pause: bool = True,
+        last_top2_margin: Optional[float] = None,
     ) -> Tuple[int, float]:
         """Select optimal draft length `k* in {0} U [min_k..max_k]` maximizing expected TPS."""
+        if last_top2_margin is not None:
+            self.set_last_top2_margin(last_top2_margin)
         hi = max(0, int(max_k))
         if hi == 0:
             return 0, 1.0
@@ -770,7 +1256,9 @@ class EmpiricalSpecController:
         best_gain = self._min_gain_margin if allow_pause else 0.0
         lo = max(1, int(min_k))
         for k in range(lo, hi + 1):
-            gain = self.expected_throughput_gain(source, k, regime=regime)
+            gain = self.expected_throughput_gain(
+                source, k, regime=regime, last_top2_margin=last_top2_margin
+            )
             if gain > best_gain:
                 best_gain = gain
                 best_k = k
@@ -778,6 +1266,26 @@ class EmpiricalSpecController:
         if best_k == 0 and allow_pause:
             return 0, 1.0
         return best_k, best_gain
+
+    def choose_plan(
+        self,
+        source: str,
+        max_k: int,
+        *,
+        min_k: int = 1,
+        regime: Optional[int] = None,
+        allow_pause: bool = True,
+        last_top2_margin: Optional[float] = None,
+    ) -> Tuple[int, float]:
+        """Alias for `choose_optimal_k(..., last_top2_margin=...)`."""
+        return self.choose_optimal_k(
+            source,
+            max_k,
+            min_k=min_k,
+            regime=regime,
+            allow_pause=allow_pause,
+            last_top2_margin=last_top2_margin,
+        )
 
     def should_pause_neural(self) -> bool:
         """Check whether neural drafting is currently in an exponential backoff pause."""
@@ -881,6 +1389,9 @@ class EmpiricalSpecController:
             "discarded_draft_sec": round(self.discarded_draft_sec, 4),
             "lookup_drafted": self.lookup_drafted,
             "lookup_accepted": self.lookup_accepted,
+            "last_top2_margin": (
+                round(self._last_top2_margin, 3) if self._last_top2_margin is not None else None
+            ),
         }
 
 
@@ -953,12 +1464,22 @@ def propose_chain_suffix(
                 if not tbl:
                     continue
                 key = tuple(virtual_tail[v_len - g : v_len])
-                hit = tbl.get(key)
-                if hit is not None and 0 <= hit < ctx_len:
-                    end = min(hit + extra_cap, ctx_len)
-                    extra = [int(t) for t in context_tokens[hit:end]]
-                    if extra:
-                        return extra, "prompt"
+                entry = tbl.get(key)
+                if entry is not None:
+                    hit: Optional[int] = None
+                    if isinstance(entry, int):
+                        if 0 <= entry < ctx_len:
+                            hit = entry
+                    else:
+                        for cand in reversed(entry):
+                            if 0 <= cand < ctx_len:
+                                hit = int(cand)
+                                break
+                    if hit is not None:
+                        end = min(hit + extra_cap, ctx_len)
+                        extra = [int(t) for t in context_tokens[hit:end]]
+                        if extra:
+                            return extra, "prompt"
 
     # 2. Fall back to cross-request rolling session index (thread-safe read-only query)
     if session_index is not None:
@@ -1351,6 +1872,8 @@ __all__ = [
     "SPARSE_TOPK_MAX",
     "sparse_sample_enabled",
     "rad1_chain_enabled",
+    "rad1_margin_cap_enabled",
+    "rad1_multi_hit_enabled",
     "can_use_sparse_topk",
     "StatefulPromptLookup",
     "CrossRequestSessionIndex",

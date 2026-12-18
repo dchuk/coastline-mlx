@@ -278,31 +278,56 @@ def test_qwen4_forward_hidden_per_layer_eval(monkeypatch: pytest.MonkeyPatch) ->
     cache = model.make_cache()
 
     eval_calls = 0
+    async_eval_calls = 0
     real_eval = mx.eval
+    real_async_eval = mx.async_eval
 
     def _counting_eval(*args: Any, **kwargs: Any):
         nonlocal eval_calls
         eval_calls += 1
         return real_eval(*args, **kwargs)
 
+    def _counting_async_eval(*args: Any, **kwargs: Any):
+        nonlocal async_eval_calls
+        async_eval_calls += 1
+        return real_async_eval(*args, **kwargs)
+
     ids_512 = mx.zeros((1, 512), dtype=mx.int32)
     ids_64 = mx.zeros((1, 64), dtype=mx.int32)
 
-    with mock.patch.object(qwen4_model_mod.mx, "eval", side_effect=_counting_eval):
+    with (
+        mock.patch.object(qwen4_model_mod.mx, "eval", side_effect=_counting_eval),
+        mock.patch.object(qwen4_model_mod.mx, "async_eval", side_effect=_counting_async_eval),
+    ):
         monkeypatch.setenv("COASTLINE_QWEN4_GPU_MOE_PREFILL", "1")
+        # Default Wave 3 sliding-window async eval (window=2): 3 async_evals + 1 bounded sync drain
+        monkeypatch.delenv("COASTLINE_QWEN4_PREFILL_ASYNC_WINDOW", raising=False)
         eval_calls = 0
+        async_eval_calls = 0
         out = model.forward_hidden(ids_512, cache=cache)
-        assert eval_calls == 3, f"Expected 3 per-layer evals at T=512, got {eval_calls}"
+        assert async_eval_calls == 3, f"Expected 3 per-layer async_evals at T=512, got {async_eval_calls}"
+        assert eval_calls == 1, f"Expected 1 bounded sync eval at T=512 (window=2, 3 layers), got {eval_calls}"
+        assert out.shape == (1, 512, 512)
+
+        # Explicit sync per-layer fallback (window=0): 3 sync evals, 0 async_evals
+        monkeypatch.setenv("COASTLINE_QWEN4_PREFILL_ASYNC_WINDOW", "0")
+        eval_calls = 0
+        async_eval_calls = 0
+        out = model.forward_hidden(ids_512, cache=cache)
+        assert eval_calls == 3, f"Expected 3 per-layer evals at T=512 (window=0), got {eval_calls}"
+        assert async_eval_calls == 0
         assert out.shape == (1, 512, 512)
 
         eval_calls = 0
+        async_eval_calls = 0
         _ = model.forward_hidden(ids_64, cache=None)
-        assert eval_calls == 0, f"Expected 0 per-layer evals at T=64, got {eval_calls}"
+        assert eval_calls == 0 and async_eval_calls == 0, f"Expected 0 per-layer evals at T=64, got {eval_calls}/{async_eval_calls}"
 
         monkeypatch.setenv("COASTLINE_QWEN4_GPU_MOE_PREFILL", "0")
         eval_calls = 0
+        async_eval_calls = 0
         _ = model.forward_hidden(ids_512, cache=None)
-        assert eval_calls == 0, f"Expected 0 per-layer evals when disabled, got {eval_calls}"
+        assert eval_calls == 0 and async_eval_calls == 0, f"Expected 0 per-layer evals when disabled, got {eval_calls}/{async_eval_calls}"
 
 
 # ==============================================================================

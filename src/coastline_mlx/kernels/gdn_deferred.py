@@ -33,6 +33,11 @@ from mlx_lm.models.gated_delta import (
     gated_delta_ops as mlx_lm_gated_delta_ops,
 )
 
+from coastline_mlx.kernels.gdn_prefill_opt import (
+    fused_gdn_replay_fold_packed,
+    gdn_state_only_fold_enabled,
+)
+
 # Safety cap on chained consecutive partial-accept pending replay steps.
 MAX_DEFERRED_REPLAY: int = 8
 
@@ -404,8 +409,22 @@ def replay_gated_delta_state(
         return state_in
 
     if can_use_deferred_gdn_kernel(Dk):
-        # State update in the Gated Delta Rule has zero dependence on `q`; passing `k_rep`
-        # as a zero-allocation placeholder avoids keeping `q_rep` alive in pending replay.
+        if (
+            gdn_state_only_fold_enabled()
+            and Dk == 128
+            and Dv == 128
+            and g_rep.ndim == 3
+            and state_in.dtype == mx.float32
+            and Hv % Hk == 0
+        ):
+            return fused_gdn_replay_fold_packed(
+                k_rep,
+                v_rep,
+                g_rep,
+                beta_rep,
+                state_in,
+            )
+        # Fallback when state-only fold is disabled or for non-128 dims / vector g / non-FP32 state.
         v_r = v_rep if v_rep.dtype == k_rep.dtype else v_rep.astype(k_rep.dtype)
         g_r = _ensure_fp32(g_rep)
         b_r = _ensure_fp32(beta_rep)

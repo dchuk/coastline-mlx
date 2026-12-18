@@ -21,6 +21,7 @@ Verified `RadixArk/Qwen4-35B-A3B-Dflash2` weight contract:
 
 from __future__ import annotations
 
+import bisect
 import gc
 import inspect
 import json
@@ -36,8 +37,14 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from coastline_mlx.kernels.parallel_argmax import parallel_argmax, parallel_topk
+from coastline_mlx.kernels.parallel_argmax import (
+    parallel_argmax,
+    parallel_argmax_top2,
+    parallel_topk,
+    qwen4_valid_vocab,
+)
 from coastline_mlx.mtp import (
+    DEFAULT_MANDATORY_SPECIAL_TILES,
     StreamStep,
     _compute_filtered_probs,
     _eval_prefill_cache,
@@ -51,6 +58,7 @@ from coastline_mlx.rad1 import (
     StatefulPromptLookup,
     propose_free_lookup,
 )
+from coastline_mlx.runtime_qos import MacOSWorkInterval, get_shared_cpu_preramp
 
 DFLASH_DEFAULT_REPO_ID: str = "RadixArk/Qwen4-35B-A3B-Dflash2"
 
@@ -77,6 +85,24 @@ def dflash_shortlist_enabled() -> bool:
 def dflash_parallel_topk_enabled() -> bool:
     """Return True unless disabled via `COASTLINE_DFLASH_PARALLEL_TOPK=0`."""
     raw = os.environ.get("COASTLINE_DFLASH_PARALLEL_TOPK", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def dflash_conf_trunc_enabled() -> bool:
+    """Return True unless confidence-gated verify truncation is disabled via `COASTLINE_DFLASH_CONF_TRUNC=0`."""
+    raw = os.environ.get("COASTLINE_DFLASH_CONF_TRUNC", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def dflash_gap_reorder_enabled() -> bool:
+    """Return True unless post-verify GapReorder is disabled via `COASTLINE_DFLASH_GAP_REORDER=0`."""
+    raw = os.environ.get("COASTLINE_DFLASH_GAP_REORDER", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def dflash_static_prefix_shortlist_enabled() -> bool:
+    """Return True unless static-prefix + dynamic-tail shortlist is disabled via `COASTLINE_DFLASH_STATIC_PREFIX_SHORTLIST=0`."""
+    raw = os.environ.get("COASTLINE_DFLASH_STATIC_PREFIX_SHORTLIST", "1").strip().lower()
     return raw not in ("0", "false", "no", "off")
 
 
@@ -757,6 +783,7 @@ class SelectedDraftPath:
     tokens: List[int]
     candidate_ids: List[List[int]]
     q_rows: List[List[float]]
+    slot0_prob: Optional[float] = None
 
 
 def walk_lattice(
@@ -776,7 +803,7 @@ def walk_lattice(
     slots = len(cand_ids)
     k = len(cand_ids[0]) if slots > 0 else 0
     if slots == 0 or k == 0:
-        return SelectedDraftPath(tokens=[], candidate_ids=[], q_rows=[])
+        return SelectedDraftPath(tokens=[], candidate_ids=[], q_rows=[], slot0_prob=None)
 
     pair_np = np.asarray(pair_scores, dtype=np.float32).reshape(slots, k, k)
     greedy = float(temperature) <= 0.0
@@ -784,6 +811,7 @@ def walk_lattice(
 
     tokens: List[int] = []
     q_rows: List[List[float]] = []
+    slot0_prob: Optional[float] = None
     prev_idx = 0
 
     for s in range(slots):
@@ -798,6 +826,14 @@ def walk_lattice(
                 if row_scores[c] > best_score:
                     best = c
                     best_score = row_scores[c]
+            if s == 0:
+                if math.isfinite(best_score):
+                    denom = sum(
+                        math.exp(v - best_score) for v in row_scores if math.isfinite(v)
+                    )
+                    slot0_prob = (1.0 / denom) if denom > 0.0 else 1.0
+                else:
+                    slot0_prob = None
             q_row = [0.0] * k
             q_row[best] = 1.0
             chosen = best
@@ -831,6 +867,8 @@ def walk_lattice(
                     break
             if chosen < 0:
                 chosen = k - 1
+            if s == 0:
+                slot0_prob = float(probs[chosen])
             q_row = probs
 
         tokens.append(int(cand_ids[s][chosen]))
@@ -841,6 +879,7 @@ def walk_lattice(
         tokens=tokens,
         candidate_ids=[[int(x) for x in row] for row in cand_ids],
         q_rows=q_rows,
+        slot0_prob=slot0_prob,
     )
 
 
@@ -1450,10 +1489,20 @@ class DFlashAdaptiveController:
         self.l1_ema_al: float = 1.0
         self.l1_ema_secs: Optional[float] = None
         self.ema_accept: float = float(default_step_time_ratio)
+        self.last_top2_margin: Optional[float] = None
 
     @property
     def use_dflash(self) -> bool:
         return (not self.enabled) or self.active_dflash
+
+    def update_margin(self, margin: Optional[float]) -> None:
+        """Record the latest target top-2 logit margin (`top1 - top2`) at the carry position."""
+        if margin is None:
+            self.last_top2_margin = None
+            return
+        m = float(margin)
+        if math.isfinite(m) and m >= 0.0:
+            self.last_top2_margin = m
 
     def _reset_dflash_window(self) -> None:
         self.df_win_steps = 0
@@ -1799,7 +1848,7 @@ def _sample_dense_probs_mx(probs: mx.array, rng: Any) -> int:
     return min(idx, int(probs_np.shape[0]) - 1)
 
 
-def _sample_single_logits_row(
+def _sample_single_logits_row_with_margin(
     logits_1d: mx.array,
     *,
     temp: float,
@@ -1807,17 +1856,29 @@ def _sample_single_logits_row(
     top_k: int,
     rng: Optional[Any],
     extra_eval: Optional[mx.array] = None,
-) -> int:
-    """Sample one token from a `[V]` logits vector using exact `(temp, top_p, top_k)`."""
-    if temp <= 0.0:
-        tok_arr = parallel_argmax(logits_1d, axis=-1)
-        if extra_eval is not None:
-            mx.eval(tok_arr, extra_eval)
-        else:
-            mx.eval(tok_arr)
-        return int(tok_arr.item())
+) -> Tuple[int, Optional[float]]:
+    """Sample one token from a `[V]` logits vector and return `(token_id, top2_margin_or_None)`.
 
+    In greedy mode (`temp <= 0.0`), runs single-pass `parallel_argmax_top2` with zero-copy
+    Qwen4 reserved-token masking (`valid_vocab = 248077` when `V == 248320`) so both
+    exact argmax and the top-2 logit margin are computed in ONE DRAM read.
+    """
     vocab = int(logits_1d.shape[-1])
+    if temp <= 0.0:
+        valid_v = qwen4_valid_vocab(vocab)
+        tok_arr, v1_arr, v2_arr = parallel_argmax_top2(
+            logits_1d, axis=-1, valid_vocab=valid_v
+        )
+        if extra_eval is not None:
+            mx.eval(tok_arr, v1_arr, v2_arr, extra_eval)
+        else:
+            mx.eval(tok_arr, v1_arr, v2_arr)
+        v1 = float(v1_arr.item())
+        v2 = float(v2_arr.item())
+        margin_raw = v1 - v2
+        margin = margin_raw if (math.isfinite(margin_raw) and margin_raw >= 0.0) else None
+        return int(tok_arr.item()), margin
+
     tk = int(top_k)
     if 0 < tk < vocab:
         scaled = logits_1d.astype(mx.float32) / float(temp)
@@ -1829,14 +1890,248 @@ def _sample_single_logits_row(
         else:
             mx.eval(idx, vals)
         dist = _sparse_dist_from_topk_row(idx.tolist(), vals.tolist(), top_p=float(top_p))
-        return _sample_sparse_dist(dist, rng)
+        return _sample_sparse_dist(dist, rng), None
 
     probs = _compute_filtered_probs(logits_1d, temp=temp, top_p=top_p, top_k=0)
     if extra_eval is not None:
         mx.eval(probs, extra_eval)
     else:
         mx.eval(probs)
-    return _sample_dense_probs_mx(probs, rng)
+    return _sample_dense_probs_mx(probs, rng), None
+
+
+def _sample_single_logits_row(
+    logits_1d: mx.array,
+    *,
+    temp: float,
+    top_p: float,
+    top_k: int,
+    rng: Optional[Any],
+    extra_eval: Optional[mx.array] = None,
+) -> int:
+    """Sample one token from a `[V]` logits vector using exact `(temp, top_p, top_k)`."""
+    tok, _ = _sample_single_logits_row_with_margin(
+        logits_1d,
+        temp=temp,
+        top_p=top_p,
+        top_k=top_k,
+        rng=rng,
+        extra_eval=extra_eval,
+    )
+    return tok
+
+
+_STATIC_PREFIX_SHORTLIST_CACHE: Dict[int, Tuple[mx.array, mx.array]] = {}
+
+
+def _get_static_prefix_shortlist_arrays(base_tiles: int) -> Tuple[mx.array, mx.array]:
+    """Return cached static `[0..base_tiles)` tile IDs (`uint32`) and row IDs (`int32`)."""
+    n_base = max(1, int(base_tiles))
+    cached = _STATIC_PREFIX_SHORTLIST_CACHE.get(n_base)
+    if cached is not None:
+        return cached
+    p_tiles = mx.arange(n_base, dtype=mx.uint32)
+    p_rows = mx.arange(n_base * 16, dtype=mx.int32)
+    mx.eval(p_tiles, p_rows)
+    if len(_STATIC_PREFIX_SHORTLIST_CACHE) < 8:
+        _STATIC_PREFIX_SHORTLIST_CACHE[n_base] = (p_tiles, p_rows)
+    return p_tiles, p_rows
+
+
+class DFlashStaticPrefixShortlist:
+    """Static base-prefix `[0..base_size)` + tiny sorted dynamic tail shortlist manager.
+
+    Avoids sorting and reallocating all 3,072+ base tiles (`49,152` rows) whenever a new
+    rare token `>= base_size` appears: keeps `[0..base_tiles)` static and updates only
+    the small dynamic tail (`>= base_tiles`) via `bisect.insort`.
+    """
+
+    def __init__(
+        self,
+        initial_tokens: Sequence[int],
+        vocab_size: int,
+        *,
+        base_size: int = DFLASH_SHORTLIST_BASE_SIZE,
+        extra_special_ids: Optional[Sequence[int] | Set[int]] = None,
+    ) -> None:
+        self.vocab_size = int(vocab_size)
+        self.max_tiles = self.vocab_size // 16
+        if self.max_tiles <= 0:
+            raise ValueError(f"vocab_size must be >= 16, got {vocab_size}")
+        self.base_tiles = min(max(int(base_size) // 16, 1), self.max_tiles)
+        self._prefix_tiles, self._prefix_row_ids = _get_static_prefix_shortlist_arrays(
+            self.base_tiles
+        )
+
+        tail_set: Set[int] = set()
+        for st in DEFAULT_MANDATORY_SPECIAL_TILES:
+            if self.base_tiles <= st < self.max_tiles:
+                tail_set.add(int(st))
+        if extra_special_ids is not None:
+            for tid in extra_special_ids:
+                mt = int(tid) // 16
+                if self.base_tiles <= mt < self.max_tiles:
+                    tail_set.add(mt)
+        for tid in initial_tokens:
+            mt = int(tid) // 16
+            if self.base_tiles <= mt < self.max_tiles:
+                tail_set.add(mt)
+
+        self._tail_set: Set[int] = tail_set
+        self._tail_sorted: List[int] = sorted(tail_set)
+        self._tiles: mx.array = self._prefix_tiles
+        self._row_ids: mx.array = self._prefix_row_ids
+        self._rebuild_tail(eval_now=True)
+
+    def _rebuild_tail(self, *, eval_now: bool = False) -> None:
+        if not self._tail_sorted:
+            self._tiles = self._prefix_tiles
+            self._row_ids = self._prefix_row_ids
+            return
+        tail_tiles = mx.array(self._tail_sorted, dtype=mx.uint32)
+        tail_rows = shortlist_tiles_to_row_ids(tail_tiles).astype(mx.int32)
+        self._tiles = mx.concatenate([self._prefix_tiles, tail_tiles], axis=0)
+        self._row_ids = mx.concatenate([self._prefix_row_ids, tail_rows], axis=0)
+        if eval_now:
+            mx.eval(self._tiles, self._row_ids)
+
+    @property
+    def tiles(self) -> mx.array:
+        return self._tiles
+
+    @property
+    def row_ids(self) -> mx.array:
+        return self._row_ids
+
+    @property
+    def tail_tiles(self) -> List[int]:
+        return list(self._tail_sorted)
+
+    def extend(self, new_tokens: Sequence[int]) -> bool:
+        """Add any unseen dynamic tail tiles (`>= base_tiles`) without touching the static prefix."""
+        added = False
+        base_t = self.base_tiles
+        max_t = self.max_tiles
+        tail_set = self._tail_set
+        tail_sorted = self._tail_sorted
+        for tid in new_tokens:
+            mt = int(tid) // 16
+            if base_t <= mt < max_t and mt not in tail_set:
+                tail_set.add(mt)
+                bisect.insort(tail_sorted, mt)
+                added = True
+        if added:
+            self._rebuild_tail(eval_now=False)
+        return added
+
+
+class GapReorderBuffer:
+    """Defer dropping stale verify MLX arrays until after the next GPU round is queued.
+
+    Mirrors `CBv2MTPGapReorder`: freeing a stale MLX graph costs host time on the
+    critical serial path between GPU readback and next GPU submission; holding refs
+    until after the next step's work is queued removes that destruction cost from the
+    inter-round GPU bubble without changing any computed value.
+    """
+
+    def __init__(self) -> None:
+        self._held: List[Any] = []
+
+    def hold(self, *items: Any) -> None:
+        for item in items:
+            if item is not None:
+                self._held.append(item)
+
+    def release(self) -> int:
+        n = len(self._held)
+        if n:
+            self._held.clear()
+        return n
+
+    def __len__(self) -> int:
+        return len(self._held)
+
+
+def _async_eval_ring(ring: DFlashKvRing) -> None:
+    """Queue non-blocking GPU evaluation of updated `DFlashKvRing` KV arrays."""
+    if not hasattr(mx, "async_eval"):
+        return
+    arrs: List[mx.array] = []
+    for k, v in ring.layers:
+        if k is not None:
+            arrs.append(k)
+        if v is not None:
+            arrs.append(v)
+    if arrs:
+        mx.async_eval(*arrs)
+
+
+def compute_conf_truncated_props(
+    eff_props: int,
+    *,
+    slot0_prob: Optional[float],
+    last_top2_margin: Optional[float],
+    rad1_ctrl: Optional[EmpiricalSpecController] = None,
+    controller: Optional[DFlashAdaptiveController] = None,
+) -> int:
+    """Confidence-gated verify window truncation (`COASTLINE_DFLASH_CONF_TRUNC`, default `"1"`).
+
+    When neural slot-0 confidence or previous target top-2 margin indicates very low
+    expected acceptance AND the adaptive controller / RAD-1 controller agrees, truncates
+    the neural verify draft length (e.g. `2..4` instead of `7`) while remaining 100% lossless.
+    """
+    n = int(eff_props)
+    if n <= 2 or not dflash_conf_trunc_enabled():
+        return n
+    if controller is not None and not controller.enabled:
+        return n
+
+    p0 = (
+        float(slot0_prob)
+        if (slot0_prob is not None and math.isfinite(float(slot0_prob)))
+        else None
+    )
+    margin = (
+        float(last_top2_margin)
+        if (
+            last_top2_margin is not None
+            and math.isfinite(float(last_top2_margin))
+            and float(last_top2_margin) >= 0.0
+        )
+        else None
+    )
+    if p0 is None and margin is None:
+        return n
+
+    k_rad1: Optional[int] = None
+    if rad1_ctrl is not None:
+        k_opt, _ = rad1_ctrl.choose_optimal_k(
+            "neural",
+            n,
+            min_k=1,
+            allow_pause=False,
+            last_top2_margin=margin,
+        )
+        k_rad1 = int(k_opt)
+
+    if p0 is not None and p0 < 0.30 and (margin is None or margin < 2.0):
+        if k_rad1 is not None:
+            if k_rad1 <= 4:
+                return max(2, min(n, max(2, k_rad1)))
+        elif controller is None or controller.enabled:
+            return min(n, 2)
+
+    if p0 is not None and p0 < 0.50 and margin is not None and margin < 1.5:
+        if k_rad1 is not None:
+            if k_rad1 < n:
+                return max(2, min(n, min(4, k_rad1)))
+        elif controller is None or controller.enabled:
+            return min(n, 4)
+
+    if margin is not None and margin < 0.75 and k_rad1 is not None and k_rad1 < n:
+        return max(2, min(n, max(k_rad1, 3)))
+
+    return n
 
 
 def _verify_stochastic_logits(
@@ -2043,7 +2338,10 @@ def speculative_stream_generate_qwen4_dflash(
     ingested_gen_tokens: List[int] = []
     deferred_taps: List[mx.array] = []
     deferred_tap_tokens: int = 0
-    pending_verify: Optional[Tuple[List[int], Optional[mx.array], int]] = None
+    # (verify_toks, verify_taps, emitted_drafts, pre_ring_snap_if_eager_ring)
+    pending_verify: Optional[
+        Tuple[List[int], Optional[mx.array], int, Optional[DFlashRingSnapshot]]
+    ] = None
     post_prefill_snap: Optional[Any] = None
     post_prefill_ring_snap: Optional[Any] = None
     extra_checkpoints: List[Tuple[Any, Optional[Any]]] = []
@@ -2086,7 +2384,14 @@ def speculative_stream_generate_qwen4_dflash(
         rng = random.Random(seed_val)
 
     t_gen_start = 0.0
+    preramp = get_shared_cpu_preramp()
+    work_interval = MacOSWorkInterval(name="com.coastline.qwen4.dflash")
+    gap_holder = GapReorderBuffer()
+    gap_reorder = dflash_gap_reorder_enabled()
     try:
+        preramp.notify_work_start()
+        work_interval.enter()
+
         # 1. Chunked suffix prefill capturing target taps ONLY for trailing <= max_ctx_tokens,
         # honoring any Warm Start `checkpoint_offsets` (e.g. system+tools boundary or periodic marks).
         t_prefill_start = time.perf_counter()
@@ -2164,13 +2469,14 @@ def speculative_stream_generate_qwen4_dflash(
 
         assert last_hidden is not None
         first_logits = model.lm_head(last_hidden)
-        first_tok = _sample_single_logits_row(
+        first_tok, last_top2_margin = _sample_single_logits_row_with_margin(
             first_logits[0, 0],
             temp=temp,
             top_p=top_p,
             top_k=top_k,
             rng=rng,
         )
+        work_interval.restart_period()
         if first_tok not in eos_set and int(max_tokens) > 1:
             _prefetch_engram_tokens(model, target_cache, [first_tok])
         _materialize_target_cache(target_cache)
@@ -2205,6 +2511,7 @@ def speculative_stream_generate_qwen4_dflash(
             return
 
         controller = DFlashAdaptiveController(first_token=first_tok, enabled=adaptive_l1)
+        controller.update_margin(last_top2_margin)
         prompt_lookup = StatefulPromptLookup(min_ngram=2, max_ngram=4) if enable_rad1 else None
         rad1_ctrl = (
             EmpiricalSpecController(
@@ -2220,6 +2527,8 @@ def speculative_stream_generate_qwen4_dflash(
             if enable_rad1
             else None
         )
+        if rad1_ctrl is not None and last_top2_margin is not None:
+            rad1_ctrl.set_last_top2_margin(last_top2_margin)
         context_tokens: List[int] = [int(x) for x in prompt_arr.tolist()] + [int(first_tok)]
         cur_tok = first_tok
         _pass_ids_np = bool(
@@ -2228,6 +2537,7 @@ def speculative_stream_generate_qwen4_dflash(
         )
 
         # Zero-RAM draft vocab shortlist (target verification ALWAYS runs full 248K vocab -> 100% lossless!)
+        static_shortlist: Optional[DFlashStaticPrefixShortlist] = None
         shortlist_tiles: Optional[mx.array] = None
         shortlist_row_ids: Optional[mx.array] = None
         shortlist_tile_set: Set[int] = set()
@@ -2247,19 +2557,34 @@ def speculative_stream_generate_qwen4_dflash(
                     THINK_CLOSE_ID,
                     *CODE_FENCE_IDS,
                 }
-                shortlist_tiles = build_draft_shortlist_tiles(
-                    context_tokens,
-                    lm_vocab,
-                    base_size=DFLASH_SHORTLIST_BASE_SIZE,
-                    extra_special_ids=extra_special,
-                )
-                shortlist_row_ids = shortlist_tiles_to_row_ids(shortlist_tiles).astype(mx.int32)
-                mx.eval(shortlist_tiles, shortlist_row_ids)
-                shortlist_tile_set = {int(x) for x in shortlist_tiles.tolist()}
-                shortlist_max_tiles = lm_vocab // 16
+                if dflash_static_prefix_shortlist_enabled():
+                    static_shortlist = DFlashStaticPrefixShortlist(
+                        context_tokens,
+                        lm_vocab,
+                        base_size=DFLASH_SHORTLIST_BASE_SIZE,
+                        extra_special_ids=extra_special,
+                    )
+                    shortlist_tiles = static_shortlist.tiles
+                    shortlist_row_ids = static_shortlist.row_ids
+                else:
+                    shortlist_tiles = build_draft_shortlist_tiles(
+                        context_tokens,
+                        lm_vocab,
+                        base_size=DFLASH_SHORTLIST_BASE_SIZE,
+                        extra_special_ids=extra_special,
+                    )
+                    shortlist_row_ids = shortlist_tiles_to_row_ids(shortlist_tiles).astype(mx.int32)
+                    mx.eval(shortlist_tiles, shortlist_row_ids)
+                    shortlist_tile_set = {int(x) for x in shortlist_tiles.tolist()}
+                    shortlist_max_tiles = lm_vocab // 16
 
         def _maybe_extend_shortlist(new_toks: Sequence[int]) -> None:
             nonlocal shortlist_tiles, shortlist_row_ids
+            if static_shortlist is not None:
+                if static_shortlist.extend(new_toks):
+                    shortlist_tiles = static_shortlist.tiles
+                    shortlist_row_ids = static_shortlist.row_ids
+                return
             if shortlist_tiles is None:
                 return
             added = False
@@ -2322,7 +2647,7 @@ def speculative_stream_generate_qwen4_dflash(
                     )
                 )
                 lg_1 = model.lm_head(h_1)
-                next_tok = _sample_single_logits_row(
+                next_tok, last_top2_margin = _sample_single_logits_row_with_margin(
                     lg_1[0, 0],
                     temp=temp,
                     top_p=top_p,
@@ -2330,12 +2655,16 @@ def speculative_stream_generate_qwen4_dflash(
                     rng=rng,
                     extra_eval=taps_1,
                 )
+                work_interval.restart_period()
+                if gap_reorder:
+                    gap_holder.release()
                 if next_tok not in eos_set and (gen_count + 1) < int(max_tokens):
                     _prefetch_engram_tokens(model, target_cache, [next_tok])
                 step_elapsed = time.perf_counter() - t_step0
                 stats.l1_ms += step_elapsed * 1000.0
+                controller.update_margin(last_top2_margin)
                 if rad1_ctrl is not None:
-                    rad1_ctrl.record_plain_step(step_elapsed)
+                    rad1_ctrl.record_plain_step(step_elapsed, last_top2_margin=last_top2_margin)
 
                 # `cur_tok` is already committed in `target_cache` before yielding `next_tok`.
                 ingested_gen_tokens.append(cur_tok)
@@ -2381,6 +2710,7 @@ def speculative_stream_generate_qwen4_dflash(
             t_step0 = time.perf_counter()
             draft_source = "lookup" if lookup_draft_toks is not None else "neural"
             draft_elapsed = 0.0
+            slot0_prob: Optional[float] = None
             if lookup_draft_toks is not None:
                 draft_toks = lookup_draft_toks
                 cand_ids_for_ver = [[d] for d in draft_toks]
@@ -2401,6 +2731,21 @@ def speculative_stream_generate_qwen4_dflash(
                 draft_toks = path.tokens[:active_props]
                 cand_ids_for_ver = path.candidate_ids[:active_props]
                 q_rows_for_ver = path.q_rows[:active_props]
+                slot0_prob = path.slot0_prob
+
+                # Confidence-gated verify window truncation (lossless; only when adaptive policy enabled).
+                if controller.enabled and len(draft_toks) > 2:
+                    trunc_props = compute_conf_truncated_props(
+                        len(draft_toks),
+                        slot0_prob=slot0_prob,
+                        last_top2_margin=last_top2_margin,
+                        rad1_ctrl=rad1_ctrl,
+                        controller=controller,
+                    )
+                    if trunc_props < len(draft_toks):
+                        draft_toks = draft_toks[:trunc_props]
+                        cand_ids_for_ver = cand_ids_for_ver[:trunc_props]
+                        q_rows_for_ver = q_rows_for_ver[:trunc_props]
 
             eff_props = len(draft_toks)
             verify_toks = [cur_tok, *draft_toks]
@@ -2423,15 +2768,29 @@ def speculative_stream_generate_qwen4_dflash(
                 )
             )
             verify_logits = model.lm_head(h_ver)
+            # Release previous round's held verify arrays only AFTER the next GPU graph is built.
+            if gap_reorder:
+                gap_holder.release()
 
             if temp <= 0.0:
-                target_preds = parallel_argmax(verify_logits[0], axis=-1)
+                valid_v = qwen4_valid_vocab(int(verify_logits.shape[-1]))
+                target_preds, target_v1, target_v2 = parallel_argmax_top2(
+                    verify_logits[0], axis=-1, valid_vocab=valid_v
+                )
                 if verify_taps is not None:
-                    mx.eval(target_preds, verify_taps)
+                    mx.eval(target_preds, target_v1, target_v2, verify_taps)
                 else:
-                    mx.eval(target_preds)
+                    mx.eval(target_preds, target_v1, target_v2)
+                work_interval.restart_period()
                 pred_list = [int(x) for x in target_preds.tolist()]
+                v1_list = target_v1.tolist()
+                v2_list = target_v2.tolist()
                 n_accepted, bonus_or_fix = verify_greedy_chain(draft_toks, pred_list)
+                carry_row = min(n_accepted, len(pred_list) - 1)
+                margin_raw = float(v1_list[carry_row]) - float(v2_list[carry_row])
+                last_top2_margin = (
+                    margin_raw if (math.isfinite(margin_raw) and margin_raw >= 0.0) else None
+                )
             else:
                 assert rng is not None
                 n_accepted, bonus_or_fix = _verify_stochastic_logits(
@@ -2445,6 +2804,8 @@ def speculative_stream_generate_qwen4_dflash(
                     top_k=top_k,
                     rng=rng,
                 )
+                work_interval.restart_period()
+                last_top2_margin = None
             ver_elapsed = time.perf_counter() - t_v0
             stats.verify_ms += ver_elapsed * 1000.0
 
@@ -2458,6 +2819,7 @@ def speculative_stream_generate_qwen4_dflash(
             if n_accepted < len(stats.accepted_hist):
                 stats.accepted_hist[n_accepted] += 1
 
+            controller.update_margin(last_top2_margin)
             if rad1_ctrl is not None:
                 rad1_ctrl.record_verify_step(
                     width=len(verify_toks),
@@ -2466,14 +2828,64 @@ def speculative_stream_generate_qwen4_dflash(
                     drafted=eff_props,
                     accepted=n_accepted,
                     draft_sec=draft_elapsed,
+                    last_top2_margin=last_top2_margin,
                 )
 
-            # Yield accepted drafts + bonus/fix BEFORE committing rollback so mid-block EOS
-            # or consumer `break` / `gen.close()` commits ONLY `keep = emitted_drafts + 1` tokens!
+            # Pre-compute planned block stop / keep count for GapReorder.
+            planned_stop = False
+            planned_emitted_drafts = 0
+            sim_gen = gen_count
+            for idx_d in range(n_accepted):
+                sim_gen += 1
+                if draft_toks[idx_d] in eos_set or sim_gen >= int(max_tokens):
+                    planned_stop = True
+                    break
+                planned_emitted_drafts += 1
+            if not planned_stop:
+                sim_gen += 1
+                if bonus_or_fix in eos_set or sim_gen >= int(max_tokens):
+                    planned_stop = True
+            planned_keep = planned_emitted_drafts + 1
+
+            # GapReorder: hold stale verify arrays and queue rollback + drafter ring async_eval
+            # BEFORE yielding StreamSteps / detokenization so the GPU stays busy during host yield.
+            eager_ring_done = False
+            eager_cache_done = False
+            pre_ring_snap: Optional[DFlashRingSnapshot] = None
+            if gap_reorder:
+                gap_holder.hold(h_ver, verify_logits, verify_ids)
+                t_rb0 = time.perf_counter()
+                eager_cache_done = (planned_keep == 1) or (
+                    cache is None and cache_state_out is None
+                )
+                if eager_cache_done:
+                    target_cache.rollback(planned_keep, len(verify_toks))
+                    ingested_gen_tokens.extend(verify_toks[:planned_keep])
+                if verify_taps is not None:
+                    if not eager_cache_done:
+                        pre_ring_snap = dflash_ring.snapshot()
+                    drafter.append_context_hidden(
+                        verify_taps[:, :planned_keep, :],
+                        dflash_ring,
+                        lazy=(not planned_stop),
+                    )
+                    if not planned_stop:
+                        _async_eval_ring(dflash_ring)
+                    eager_ring_done = True
+                stats.rollback_ms += (time.perf_counter() - t_rb0) * 1000.0
+                if not planned_stop:
+                    _prefetch_engram_tokens(model, target_cache, [bonus_or_fix])
+
+            # Yield accepted drafts + bonus/fix while preserving exact mid-block EOS and
+            # consumer `break` / `gen.close()` cache/ring rollback semantics.
             stop = False
             emitted_drafts = 0
             step_emitted: List[int] = []
-            pending_verify = (verify_toks, verify_taps, 0)
+            pending_verify = (
+                None
+                if eager_cache_done
+                else (verify_toks, verify_taps, 0, pre_ring_snap)
+            )
 
             for idx_d in range(n_accepted):
                 d_tok = draft_toks[idx_d]
@@ -2494,7 +2906,8 @@ def speculative_stream_generate_qwen4_dflash(
                     stop = True
                     break
                 emitted_drafts += 1
-                pending_verify = (verify_toks, verify_taps, emitted_drafts)
+                if not eager_cache_done:
+                    pending_verify = (verify_toks, verify_taps, emitted_drafts, pre_ring_snap)
 
             if not stop:
                 gen_count += 1
@@ -2513,15 +2926,17 @@ def speculative_stream_generate_qwen4_dflash(
                 if bonus_or_fix in eos_set or gen_count >= int(max_tokens):
                     stop = True
 
-            t_rb0 = time.perf_counter()
-            keep = emitted_drafts + 1
-            target_cache.rollback(keep, len(verify_toks))
-            ingested_gen_tokens.extend(verify_toks[:keep])
-            if verify_taps is not None:
-                kept_taps = verify_taps[:, :keep, :]
-                drafter.append_context_hidden(kept_taps, dflash_ring, lazy=(not stop))
-            pending_verify = None
-            stats.rollback_ms += (time.perf_counter() - t_rb0) * 1000.0
+            if not eager_cache_done or not eager_ring_done:
+                t_rb0 = time.perf_counter()
+                keep = emitted_drafts + 1
+                if not eager_cache_done:
+                    target_cache.rollback(keep, len(verify_toks))
+                    ingested_gen_tokens.extend(verify_toks[:keep])
+                if not eager_ring_done and verify_taps is not None:
+                    kept_taps = verify_taps[:, :keep, :]
+                    drafter.append_context_hidden(kept_taps, dflash_ring, lazy=(not stop))
+                pending_verify = None
+                stats.rollback_ms += (time.perf_counter() - t_rb0) * 1000.0
 
             if draft_source == "neural":
                 switched = (not stop) and controller.observe_dflash(
@@ -2554,7 +2969,8 @@ def speculative_stream_generate_qwen4_dflash(
             _maybe_extend_shortlist(step_emitted)
             if stop:
                 break
-            _prefetch_engram_tokens(model, target_cache, [cur_tok])
+            if not gap_reorder:
+                _prefetch_engram_tokens(model, target_cache, [cur_tok])
             if stats.dflash_cycles % 32 == 0:
                 mx.clear_cache()
 
@@ -2562,17 +2978,22 @@ def speculative_stream_generate_qwen4_dflash(
         _clear_engram_prefetch(model)
         if pending_verify is not None:
             t_rb0 = time.perf_counter()
-            v_toks, v_taps, e_drafts = pending_verify
+            v_toks, v_taps, e_drafts, pre_snap = pending_verify
             keep = e_drafts + 1
             target_cache.rollback(keep, len(v_toks))
             ingested_gen_tokens.extend(v_toks[:keep])
+            if pre_snap is not None:
+                dflash_ring.rewind(pre_snap)
             if v_taps is not None:
                 drafter.append_context_hidden(v_taps[:, :keep, :], dflash_ring, lazy=False)
             pending_verify = None
             stats.rollback_ms += (time.perf_counter() - t_rb0) * 1000.0
 
+        gap_holder.release()
         _flush_deferred_taps()
         dflash_ring.materialize()
+        work_interval.exit()
+        preramp.notify_work_done()
 
         if t_gen_start > 0.0:
             stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
@@ -2591,6 +3012,9 @@ __all__ = [
     "DFLASH_SHORTLIST_BASE_SIZE",
     "dflash_shortlist_enabled",
     "dflash_parallel_topk_enabled",
+    "dflash_conf_trunc_enabled",
+    "dflash_gap_reorder_enabled",
+    "dflash_static_prefix_shortlist_enabled",
     "resolve_dflash_quant",
     "DFlashConfig",
     "DFlashRingSnapshot",
@@ -2604,6 +3028,9 @@ __all__ = [
     "load_qwen4_dflash",
     "DFlashAdaptiveController",
     "DFlashSpecStats",
+    "DFlashStaticPrefixShortlist",
+    "GapReorderBuffer",
+    "compute_conf_truncated_props",
     "verify_greedy_chain",
     "verify_stochastic_chain_sparse",
     "speculative_stream_generate_qwen4_dflash",

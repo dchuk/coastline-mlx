@@ -1024,11 +1024,15 @@ def moe_9slot(*args: mx.array) -> Tuple[mx.array, mx.array]:
 
 _MOE_SPLIT_V2_HEADER = _MEGAKERNEL_HEADER + r"""
 // Fast exact 1-SG (32 lanes x 8 floats = 256) softmax + Top-8 + normalize in registers.
+// Supports EARLY_RANKS: non-writer TGs stop after `max_k = slot + 1` passes and skip
+// `w_sum` weight normalization while staying 100% bit-exact on `tg_exp_ids[0..max_k-1]`.
 inline void sg0_softmax_top8_v2(
     const device float* router_logits,
     uint lane,
     threadgroup uint* tg_exp_ids,
-    threadgroup float* tg_exp_w)
+    threadgroup float* tg_exp_w,
+    uint max_k = 8u,
+    bool need_weights = true)
 {
     float lg[8];
     float lmax = -INFINITY;
@@ -1051,7 +1055,7 @@ inline void sg0_softmax_top8_v2(
     for (uint i = 0u; i < 8u; ++i) lg[i] *= inv_sum;
 
     float w_sum = 0.0f;
-    for (uint k = 0u; k < 8u; ++k) {
+    for (uint k = 0u; k < max_k; ++k) {
         float bv = -1.0f;
         uint bi = 0u;
         MLX_MTL_PRAGMA_UNROLL
@@ -1064,15 +1068,21 @@ inline void sg0_softmax_top8_v2(
         uint winner = metal::simd_min(cand);
         if (lane == 0u) {
             tg_exp_ids[k] = winner;
-            tg_exp_w[k] = gbv;
+            if (need_weights) {
+                tg_exp_w[k] = gbv;
+            }
         }
-        w_sum += gbv;
-        MLX_MTL_PRAGMA_UNROLL
-        for (uint i = 0u; i < 8u; ++i) {
-            if (i * 32u + lane == winner) lg[i] = -2.0f;
+        if (need_weights) {
+            w_sum += gbv;
+        }
+        if (k + 1u < max_k) {
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint i = 0u; i < 8u; ++i) {
+                if (i * 32u + lane == winner) lg[i] = -2.0f;
+            }
         }
     }
-    if (lane == 0u) {
+    if (need_weights && lane == 0u) {
         float inv_w = 1.0f / w_sum;
         for (uint k = 0u; k < 8u; ++k) tg_exp_w[k] *= inv_w;
     }
@@ -1208,7 +1218,10 @@ def _get_moe_v2_k1_top8_gate_up(num_sg: int = 4, mt_per_sg: int = 1):
         threadgroup float tg_ws[8];
 
         if (sg == 0u && proj_id < 16u) {{
-            sg0_softmax_top8_v2(router_logits, lane, tg_ids, tg_ws);
+            const bool is_writer = (chunk == 0u && proj_id == 0u);
+            const uint slot = proj_id & 7u;
+            const uint max_k = is_writer ? 8u : (slot + 1u);
+            sg0_softmax_top8_v2(router_logits, lane, tg_ids, tg_ws, max_k, is_writer);
         }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

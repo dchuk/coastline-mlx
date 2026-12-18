@@ -1469,19 +1469,30 @@ def _get_kernel_qknorm_rope_decode(
     k_stride = num_kv_heads * head_dim
 
     if rotary_dim == 0:
-        rope_block = "(void)theta_buf; (void)offset;"
+        rope_precompute = "(void)log2_theta_buf; (void)offset;"
+        rope_apply = ""
     elif rotary_dim % 64 == 0:
         pairs_per_lane = rotary_dim // 64
-        inv_rot_str = f"{1.0 / float(rotary_dim):.17g}f"
-        rope_block = f"""
-            const float off_f = float(offset);
-            const float theta = theta_buf[0];
+        inv_half_rot_str = f"{1.0 / float(rotary_dim // 2):.17g}f"
+        rope_precompute = f"""
+        const float off_f = float(offset);
+        const float log2_theta = log2_theta_buf[0];
+        float rope_c[{pairs_per_lane}];
+        float rope_s[{pairs_per_lane}];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint p = 0u; p < {pairs_per_lane}u; ++p) {{
+            uint d_pair = p * 32u + lane;
+            float dd = float(d_pair) * {inv_half_rot_str};
+            float freq = off_f * metal::precise::exp2(-dd * log2_theta);
+            rope_c[p] = metal::fast::cos(freq);
+            rope_s[p] = metal::fast::sin(freq);
+        }}
+        """
+        rope_apply = f"""
             MLX_MTL_PRAGMA_UNROLL
             for (uint p = 0u; p < {pairs_per_lane}u; ++p) {{
-                uint d_pair = p * 32u + lane;
-                float freq = off_f * metal::pow(theta, -float(2u * d_pair) * {inv_rot_str});
-                float c = metal::cos(freq);
-                float s = metal::sin(freq);
+                float c = rope_c[p];
+                float s = rope_s[p];
                 float x0 = v[p];
                 float x1 = v[p + {pairs_per_lane}u];
                 v[p] = metal::fma(x0, c, -x1 * s);
@@ -1490,21 +1501,28 @@ def _get_kernel_qknorm_rope_decode(
         """
     elif rotary_dim in (2, 4, 8, 16, 32):
         half_rot = rotary_dim // 2
-        inv_rot_str = f"{1.0 / float(rotary_dim):.17g}f"
-        rope_block = f"""
-            const float off_f = float(offset);
-            const float theta = theta_buf[0];
+        inv_half_rot_str = f"{1.0 / float(half_rot):.17g}f"
+        rope_precompute = f"""
+        const float off_f = float(offset);
+        const float log2_theta = log2_theta_buf[0];
+        float rope_c = 1.0f;
+        float rope_s = 0.0f;
+        if (lane < {rotary_dim}u) {{
+            uint d_pair = (lane < {half_rot}u) ? lane : (lane - {half_rot}u);
+            float dd = float(d_pair) * {inv_half_rot_str};
+            float freq = off_f * metal::precise::exp2(-dd * log2_theta);
+            rope_c = metal::fast::cos(freq);
+            rope_s = metal::fast::sin(freq);
+        }}
+        """
+        rope_apply = f"""
             float x0 = v[0];
             float x_partner = metal::simd_shuffle_xor(x0, ushort({half_rot}));
             if (lane < {rotary_dim}u) {{
-                uint d_pair = (lane < {half_rot}u) ? lane : (lane - {half_rot}u);
-                float freq = off_f * metal::pow(theta, -float(2u * d_pair) * {inv_rot_str});
-                float c = metal::cos(freq);
-                float s = metal::sin(freq);
                 if (lane < {half_rot}u) {{
-                    v[0] = metal::fma(x0, c, -x_partner * s);
+                    v[0] = metal::fma(x0, rope_c, -x_partner * rope_s);
                 }} else {{
-                    v[0] = metal::fma(x0, c, x_partner * s);
+                    v[0] = metal::fma(x0, rope_c, x_partner * rope_s);
                 }}
             }}
         """
@@ -1518,6 +1536,9 @@ def _get_kernel_qknorm_rope_decode(
         const uint tg_x = threadgroup_position_in_grid.x;
         const uint b_idx = threadgroup_position_in_grid.y;
         const uint lane = thread_index_in_simdgroup;
+
+        // Precompute RoPE trig before row loads to overlap SFU latency with DRAM reads.
+        {rope_precompute}
 
         if (tg_x < {num_q_heads}u) {{
             const uint h = tg_x;
@@ -1546,7 +1567,7 @@ def _get_kernel_qknorm_rope_decode(
                 T_QW rw = q_norm_w1[d];
                 v[k] = (v[k] * inv_rms) * float(rw);
             }}
-            {rope_block}
+            {rope_apply}
             MLX_MTL_PRAGMA_UNROLL
             for (uint k = 0u; k < {elems}u; ++k) {{
                 uint d = lane + k * 32u;
@@ -1576,7 +1597,7 @@ def _get_kernel_qknorm_rope_decode(
                 T_KW rw = k_norm_w1[d];
                 v[k] = (v[k] * inv_rms) * float(rw);
             }}
-            {rope_block}
+            {rope_apply}
             MLX_MTL_PRAGMA_UNROLL
             for (uint k = 0u; k < {elems}u; ++k) {{
                 uint d = lane + k * 32u;
@@ -1593,7 +1614,7 @@ def _get_kernel_qknorm_rope_decode(
             "q_norm_w1",
             "k_norm_w1",
             "eps_buf",
-            "theta_buf",
+            "log2_theta_buf",
             "offset",
         ],
         output_names=["q_out", "k_out", "gate_out"],
@@ -1714,6 +1735,7 @@ def fused_qknorm_rope_decode(
     q_2d = q_and_gate.reshape(B, q_gate_dim)
     k_2d = k.reshape(B, k_dim)
     total_heads = num_q_heads + num_kv_heads
+    log2_theta = math.log2(float(rope_theta)) if rotary_dim > 0 else 0.0
 
     kernel = _get_kernel_qknorm_rope_decode(
         num_q_heads, num_kv_heads, head_dim, rotary_dim
@@ -1725,7 +1747,7 @@ def fused_qknorm_rope_decode(
             q_norm_w1,
             k_norm_w1,
             _get_f32_buf(eps),
-            _get_f32_buf(rope_theta),
+            _get_f32_buf(log2_theta),
             offset_arg,
         ],
         output_shapes=[
@@ -1755,9 +1777,10 @@ def _get_kernel_qknorm_rope_multi(
 ):
     """Build cached multi-token Q/Gate split + QK-norm + transpose + partial NeoX RoPE kernel.
 
-    Grid: `((num_q_heads + num_kv_heads) * 32, B * L, 1)`, threadgroup: `(32, 1, 1)`.
-    Applies position `offset + t` for each token `t = 0 .. L - 1` and writes transposed
-    `queries [B, Hq, L, D]`, `keys [B, Hkv, L, D]`, and `gate [B, L, Hq * D]` in one launch.
+    Grid: `((num_q_heads + num_kv_heads) * 32, L, B)`, threadgroup: `(32, 1, 1)`.
+    Handles arbitrary prefill sequence lengths (up to `L >= 16384`) with 64-bit `ulong`
+    indexing, precomputed `precise::exp2(-dd * log2_theta)` + `fast::cos/sin` overlapped
+    with row loads, and zero threadgroup memory / zero barriers.
     """
     elems = head_dim // 32
     inv_head_dim_str = f"{1.0 / float(head_dim):.17g}f"
@@ -1766,19 +1789,30 @@ def _get_kernel_qknorm_rope_multi(
     k_stride = num_kv_heads * head_dim
 
     if rotary_dim == 0:
-        rope_block = "(void)theta_buf; (void)offset;"
+        rope_precompute = "(void)log2_theta_buf; (void)offset;"
+        rope_apply = ""
     elif rotary_dim % 64 == 0:
         pairs_per_lane = rotary_dim // 64
-        inv_rot_str = f"{1.0 / float(rotary_dim):.17g}f"
-        rope_block = f"""
-            const float off_f = float(offset + int(t));
-            const float theta = theta_buf[0];
+        inv_half_rot_str = f"{1.0 / float(rotary_dim // 2):.17g}f"
+        rope_precompute = f"""
+        const float off_f = float(offset + int(t));
+        const float log2_theta = log2_theta_buf[0];
+        float rope_c[{pairs_per_lane}];
+        float rope_s[{pairs_per_lane}];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint p = 0u; p < {pairs_per_lane}u; ++p) {{
+            uint d_pair = p * 32u + lane;
+            float dd = float(d_pair) * {inv_half_rot_str};
+            float freq = off_f * metal::precise::exp2(-dd * log2_theta);
+            rope_c[p] = metal::fast::cos(freq);
+            rope_s[p] = metal::fast::sin(freq);
+        }}
+        """
+        rope_apply = f"""
             MLX_MTL_PRAGMA_UNROLL
             for (uint p = 0u; p < {pairs_per_lane}u; ++p) {{
-                uint d_pair = p * 32u + lane;
-                float freq = off_f * metal::pow(theta, -float(2u * d_pair) * {inv_rot_str});
-                float c = metal::cos(freq);
-                float s = metal::sin(freq);
+                float c = rope_c[p];
+                float s = rope_s[p];
                 float x0 = v[p];
                 float x1 = v[p + {pairs_per_lane}u];
                 v[p] = metal::fma(x0, c, -x1 * s);
@@ -1787,21 +1821,28 @@ def _get_kernel_qknorm_rope_multi(
         """
     elif rotary_dim in (2, 4, 8, 16, 32):
         half_rot = rotary_dim // 2
-        inv_rot_str = f"{1.0 / float(rotary_dim):.17g}f"
-        rope_block = f"""
-            const float off_f = float(offset + int(t));
-            const float theta = theta_buf[0];
+        inv_half_rot_str = f"{1.0 / float(half_rot):.17g}f"
+        rope_precompute = f"""
+        const float off_f = float(offset + int(t));
+        const float log2_theta = log2_theta_buf[0];
+        float rope_c = 1.0f;
+        float rope_s = 0.0f;
+        if (lane < {rotary_dim}u) {{
+            uint d_pair = (lane < {half_rot}u) ? lane : (lane - {half_rot}u);
+            float dd = float(d_pair) * {inv_half_rot_str};
+            float freq = off_f * metal::precise::exp2(-dd * log2_theta);
+            rope_c = metal::fast::cos(freq);
+            rope_s = metal::fast::sin(freq);
+        }}
+        """
+        rope_apply = f"""
             float x0 = v[0];
             float x_partner = metal::simd_shuffle_xor(x0, ushort({half_rot}));
             if (lane < {rotary_dim}u) {{
-                uint d_pair = (lane < {half_rot}u) ? lane : (lane - {half_rot}u);
-                float freq = off_f * metal::pow(theta, -float(2u * d_pair) * {inv_rot_str});
-                float c = metal::cos(freq);
-                float s = metal::sin(freq);
                 if (lane < {half_rot}u) {{
-                    v[0] = metal::fma(x0, c, -x_partner * s);
+                    v[0] = metal::fma(x0, rope_c, -x_partner * rope_s);
                 }} else {{
-                    v[0] = metal::fma(x0, c, x_partner * s);
+                    v[0] = metal::fma(x0, rope_c, x_partner * rope_s);
                 }}
             }}
         """
@@ -1813,18 +1854,21 @@ def _get_kernel_qknorm_rope_multi(
 
     source = f"""
         const uint tg_x = threadgroup_position_in_grid.x;
-        const uint bt_idx = threadgroup_position_in_grid.y;
+        const uint t = threadgroup_position_in_grid.y;
+        const uint b_idx = threadgroup_position_in_grid.z;
         const uint lane = thread_index_in_simdgroup;
 
-        const uint L_len = uint(q_and_gate_shape[1]);
-        const uint b_idx = bt_idx / L_len;
-        const uint t = bt_idx % L_len;
+        const ulong L_len = ulong(q_and_gate_shape[1]);
+        const ulong bt_idx = ulong(b_idx) * L_len + ulong(t);
+
+        // Precompute RoPE trig before row loads to overlap SFU latency with DRAM reads.
+        {rope_precompute}
 
         if (tg_x < {num_q_heads}u) {{
             const uint h = tg_x;
-            const ulong in_head_base = ulong(bt_idx) * {q_gate_stride}ul + ulong(h) * {2 * head_dim}ul;
-            const ulong gate_head_base = ulong(bt_idx) * {q_stride}ul + ulong(h) * {head_dim}ul;
-            const ulong q_out_head_base = ((ulong(b_idx) * {num_q_heads}ul + ulong(h)) * ulong(L_len) + ulong(t)) * {head_dim}ul;
+            const ulong in_head_base = bt_idx * {q_gate_stride}ul + ulong(h) * {2 * head_dim}ul;
+            const ulong gate_head_base = bt_idx * {q_stride}ul + ulong(h) * {head_dim}ul;
+            const ulong q_out_head_base = ((ulong(b_idx) * {num_q_heads}ul + ulong(h)) * L_len + ulong(t)) * {head_dim}ul;
 
             float v[{elems}];
             float local_sq = 0.0f;
@@ -1848,7 +1892,7 @@ def _get_kernel_qknorm_rope_multi(
                 T_QW rw = q_norm_w1[d];
                 v[k] = (v[k] * inv_rms) * float(rw);
             }}
-            {rope_block}
+            {rope_apply}
             MLX_MTL_PRAGMA_UNROLL
             for (uint k = 0u; k < {elems}u; ++k) {{
                 uint d = lane + k * 32u;
@@ -1856,8 +1900,8 @@ def _get_kernel_qknorm_rope_multi(
             }}
         }} else {{
             const uint kh = tg_x - {num_q_heads}u;
-            const ulong k_in_head_base = ulong(bt_idx) * {k_stride}ul + ulong(kh) * {head_dim}ul;
-            const ulong k_out_head_base = ((ulong(b_idx) * {num_kv_heads}ul + ulong(kh)) * ulong(L_len) + ulong(t)) * {head_dim}ul;
+            const ulong k_in_head_base = bt_idx * {k_stride}ul + ulong(kh) * {head_dim}ul;
+            const ulong k_out_head_base = ((ulong(b_idx) * {num_kv_heads}ul + ulong(kh)) * L_len + ulong(t)) * {head_dim}ul;
 
             float v[{elems}];
             float local_sq = 0.0f;
@@ -1879,7 +1923,7 @@ def _get_kernel_qknorm_rope_multi(
                 T_KW rw = k_norm_w1[d];
                 v[k] = (v[k] * inv_rms) * float(rw);
             }}
-            {rope_block}
+            {rope_apply}
             MLX_MTL_PRAGMA_UNROLL
             for (uint k = 0u; k < {elems}u; ++k) {{
                 uint d = lane + k * 32u;
@@ -1896,7 +1940,7 @@ def _get_kernel_qknorm_rope_multi(
             "q_norm_w1",
             "k_norm_w1",
             "eps_buf",
-            "theta_buf",
+            "log2_theta_buf",
             "offset",
         ],
         output_names=["q_out", "k_out", "gate_out"],
@@ -1919,10 +1963,11 @@ def fused_qknorm_rope_multi(
     head_dim: int = 256,
     rotary_dim: int = 64,
 ) -> Tuple[mx.array, mx.array, mx.array]:
-    """Fused multi-step (`L >= 1`) Q/Gate split + QK-norm + transpose + partial NeoX RoPE.
+    """Fused multi-step (`L >= 1`, including prefill up to `L >= 16384`) Q/Gate split + QK-norm + transpose + partial NeoX RoPE.
 
     Applies position `offset + t` for each token `t = 0 .. L - 1` across `B * L` tokens
-    in a single zero-barrier Metal kernel launch.
+    in a single zero-barrier Metal kernel launch with 64-bit `ulong` offsets and
+    precomputed `precise::exp2` + `fast::cos/sin` RoPE trig.
 
     Args:
         q_and_gate: `[B, L, num_q_heads * 2 * head_dim]` (or `[B, L, num_q_heads, 2 * head_dim]`
@@ -2017,6 +2062,7 @@ def fused_qknorm_rope_multi(
     q_3d = q_and_gate.reshape(B, L, q_gate_dim)
     k_3d = k.reshape(B, L, k_dim)
     total_heads = num_q_heads + num_kv_heads
+    log2_theta = math.log2(float(rope_theta)) if rotary_dim > 0 else 0.0
 
     kernel = _get_kernel_qknorm_rope_multi(
         num_q_heads, num_kv_heads, head_dim, rotary_dim
@@ -2028,7 +2074,7 @@ def fused_qknorm_rope_multi(
             q_norm_w1,
             k_norm_w1,
             _get_f32_buf(eps),
-            _get_f32_buf(rope_theta),
+            _get_f32_buf(log2_theta),
             offset_arg,
         ],
         output_shapes=[
@@ -2037,7 +2083,7 @@ def fused_qknorm_rope_multi(
             (B, L, num_q_heads * head_dim),
         ],
         output_dtypes=[q_3d.dtype, k_3d.dtype, q_3d.dtype],
-        grid=(total_heads * 32, B * L, 1),
+        grid=(total_heads * 32, L, B),
         threadgroup=(32, 1, 1),
         template=[
             ("T_Q", q_3d.dtype),

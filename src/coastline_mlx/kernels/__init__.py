@@ -40,8 +40,15 @@ from coastline_mlx.kernels.gemv import (
     cquant_gemv_v5_hyb_200,
     cquant_linear_rot,
     cquant_lm_head_shortlist_gemv,
+    cquant_shortlist_argmax_conf,
     cquant_unpack_soa_v5_to_dense,
     shortlist_argmax_and_confidence,
+)
+from coastline_mlx.kernels.parallel_argmax import (
+    parallel_argmax,
+    parallel_argmax_top2,
+    parallel_topk,
+    qwen4_valid_vocab,
 )
 from coastline_mlx.kernels.transforms import (
     BACKBONE_LEFT_SEED,
@@ -108,6 +115,11 @@ __all__ = [
     "cquant_gemv_v5_hyb_200",
     "cquant_gemm_small_b",
     "cquant_lm_head_shortlist_gemv",
+    "cquant_shortlist_argmax_conf",
     "shortlist_argmax_and_confidence",
     "cquant_unpack_soa_v5_to_dense",
+    "parallel_argmax",
+    "parallel_argmax_top2",
+    "parallel_topk",
+    "qwen4_valid_vocab",
 ]

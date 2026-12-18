@@ -12,6 +12,7 @@ import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Callable, Dict, Generator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -47,6 +48,11 @@ from coastline_mlx.qwen4 import (
     warmup_qwen4_engine,
 )
 from coastline_mlx.rad1 import CrossRequestSessionIndex
+from coastline_mlx.runtime_qos import (
+    CPUPreramp,
+    get_shared_cpu_preramp,
+    shutdown_shared_cpu_preramp,
+)
 from coastline_mlx.tool_parsing import (
     Inkling2StreamParser,
     ParsedToolCall,
@@ -1413,6 +1419,7 @@ class CoastlineEngine:
             if not aborted and self._session_index is not None:
                 self._session_index.ingest(target_ids)
             mx.clear_cache()
+            get_shared_cpu_preramp().notify_work_done()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         rounded_ms = round(elapsed_ms, 2)
@@ -2046,6 +2053,7 @@ class CoastlineEngine:
             if self._session_index is not None and not was_cancelled:
                 self._session_index.ingest(list(prompt_ids) + generated_ids)
             mx.clear_cache()
+            get_shared_cpu_preramp().notify_work_done()
 
     async def _generate_complete_details(
         self,
@@ -2789,11 +2797,22 @@ def create_app(
             if orig and orig not in eff_cors_origins:
                 eff_cors_origins.append(orig)
 
+    cpu_preramp: CPUPreramp = get_shared_cpu_preramp()
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            cpu_preramp.shutdown()
+
     app = FastAPI(
         title="Coastline MLX Server",
         version="0.3.4",
         description="OpenAI & Anthropic-compatible Apple Silicon MLX inference server by inductive.ml",
+        lifespan=_lifespan,
     )
+    app.state.cpu_preramp = cpu_preramp
 
     # Middleware order (Starlette executes LIFO: Host check -> CORS -> API key auth -> route).
     if eff_api_key is not None:
@@ -2956,6 +2975,7 @@ def create_app(
     @app.post("/v1/prefill")
     async def prefill_endpoint(req: PrefillRequest):
         """Zero-Wait prefill endpoint: warms HotSessionPool + SSD cache before client submits."""
+        cpu_preramp.notify_work_start()
         eng = await _resolve_engine(req.model)
         if req.messages:
             tools_disabled = isinstance(req.tool_choice, str) and req.tool_choice.strip().lower() == "none"
@@ -3000,6 +3020,7 @@ def create_app(
     async def chat_completions(req: ChatCompletionRequest, request: Request):
         if not req.messages:
             raise HTTPException(status_code=400, detail="messages must be non-empty")
+        cpu_preramp.notify_work_start()
 
         eng = await _resolve_engine(req.model)
         tools_disabled = isinstance(req.tool_choice, str) and req.tool_choice.strip().lower() == "none"
@@ -3255,6 +3276,7 @@ def create_app(
         prompt_text = req.prompt[0] if isinstance(req.prompt, list) else req.prompt
         if not prompt_text:
             raise HTTPException(status_code=400, detail="prompt must be non-empty")
+        cpu_preramp.notify_work_start()
 
         eng = await _resolve_engine(req.model)
         prompt_ids = eng.encode_prompt(prompt_text)
@@ -3403,6 +3425,7 @@ def create_app(
         """Anthropic `/v1/messages` endpoint (streaming & non-streaming, thinking & tool_use)."""
         if not req.messages:
             raise HTTPException(status_code=400, detail="messages must be non-empty")
+        cpu_preramp.notify_work_start()
 
         eng = await _resolve_engine(req.model)
         chat_msgs = _anthropic_to_chat_messages(req.system, req.messages)
@@ -3718,6 +3741,7 @@ def run_server(
     try:
         uvicorn.run(app, host=host, port=int(port), log_level="info")
     finally:
+        shutdown_shared_cpu_preramp()
         if isinstance(engine, ModelRegistry):
             engine.close_all()
         elif hasattr(engine, "close"):

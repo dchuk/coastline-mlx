@@ -946,15 +946,22 @@ def test_warmup_qwen4_engine_standalone_and_dflash() -> None:
     # Synthetic prompt must never include eos_token_id=17!
     assert 17 not in model.seen_tokens[0]
 
-    # 2. Warmup with DFlash2 drafter (exercises tapped B=8 verify + append + propose + rollback(1, 8))
+    # 2. Warmup with DFlash2 drafter (exercises tapped B=8 verify + append + propose + rollback(1, 8)
+    #    plus B=4 confidence-truncated verify + rollback(1, 4))
     model2 = _MockWarmupModel(vocab_size=256, hidden_size=16, eos_token_id=17)
     drafter = _MockWarmupDrafter()
     timings2 = warmup_qwen4_engine(model2, drafter=drafter, prefill_len=16, decode_steps=2)
 
     assert timings2["dflash_ms"] >= 0.0
-    assert len(model2.tapped_calls) == 1
+    assert len(model2.tapped_calls) == 2
     assert model2.tapped_calls[0] == {
         "shape": (1, 8),
+        "tap_layers": [19, 23, 27, 31, 35],
+        "tap_mode": "post_next_hc_mix",
+        "capture_snapshots": True,
+    }
+    assert model2.tapped_calls[1] == {
+        "shape": (1, 4),
         "tap_layers": [19, 23, 27, 31, 35],
         "tap_mode": "post_next_hc_mix",
         "capture_snapshots": True,
@@ -962,7 +969,7 @@ def test_warmup_qwen4_engine_standalone_and_dflash() -> None:
     assert drafter.append_calls == 1
     assert drafter.propose_calls == 1
     assert drafter.last_anchor == 5
-    assert model2.rollback_log == [(1, 8)]
+    assert model2.rollback_log == [(1, 8), (1, 4)]
 
 
 def test_hot_session_pool_post_prefill_checkpoint_handles_template_strip() -> None:
