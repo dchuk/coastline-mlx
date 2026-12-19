@@ -346,6 +346,7 @@ def _get_smallb_route_and_bucket_kernel():
             float w_sum = 0.0f;
             uint my_id = 0u;
             float my_val = 0.0f;
+            uint used_small_mask = 0u;
             MLX_MTL_PRAGMA_UNROLL
             for (uint k = 0u; k < 8u; ++k) {
                 float bv = -1.0f;
@@ -353,19 +354,36 @@ def _get_smallb_route_and_bucket_kernel():
                 MLX_MTL_PRAGMA_UNROLL
                 for (uint i = 0u; i < 8u; ++i) {
                     uint idx = i * 32u + lane;
-                    if (lg[i] > bv) {
+                    if (metal::isfinite(lg[i]) && lg[i] > bv) {
                         bv = lg[i];
                         bi = idx;
                     }
                 }
                 float gbv = metal::simd_max(bv);
-                uint cand = (bv == gbv) ? bi : 0xFFFFFFFFu;
-                uint winner = metal::simd_min(cand);
+                uint winner;
+                float w_val;
+                if (metal::isfinite(gbv) && gbv >= 0.0f) {
+                    uint cand = (bv == gbv) ? bi : 0xFFFFFFFFu;
+                    winner = metal::simd_min(cand);
+                    w_val = gbv;
+                } else {
+                    winner = k;
+                    for (uint cand_e = 0u; cand_e < 8u; ++cand_e) {
+                        if ((used_small_mask & (1u << cand_e)) == 0u) {
+                            winner = cand_e;
+                            break;
+                        }
+                    }
+                    w_val = 0.0f;
+                }
+                if (winner < 8u) {
+                    used_small_mask |= (1u << winner);
+                }
                 if (lane == k) {
                     my_id = winner;
-                    my_val = gbv;
+                    my_val = w_val;
                 }
-                w_sum += gbv;
+                w_sum += w_val;
                 if (k < 7u) {
                     MLX_MTL_PRAGMA_UNROLL
                     for (uint i = 0u; i < 8u; ++i) {
@@ -378,7 +396,7 @@ def _get_smallb_route_and_bucket_kernel():
             if (lane < 8u) {
                 uint pair_idx = tok * 8u + lane;
                 s_idx[pair_idx] = uint16_t(my_id);
-                top_val[pair_idx] = NORM_TOPK ? (my_val / w_sum) : my_val;
+                top_val[pair_idx] = NORM_TOPK ? ((w_sum > 0.0f) ? (my_val / w_sum) : 0.0f) : my_val;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -780,6 +798,7 @@ def _get_prefill_softmax_topk_kernel():
         float w_sum = 0.0f;
         int my_id = 0;
         float my_val = 0.0f;
+        uint used_small_mask = 0u;
         MLX_MTL_PRAGMA_UNROLL
         for (uint k = 0u; k < uint(TOP_K); ++k) {
             float bv = -1.0f;
@@ -787,19 +806,36 @@ def _get_prefill_softmax_topk_kernel():
             MLX_MTL_PRAGMA_UNROLL
             for (uint i = 0u; i < 8u; ++i) {
                 uint idx = i * 32u + lane;
-                if (lg[i] > bv) {
+                if (metal::isfinite(lg[i]) && lg[i] > bv) {
                     bv = lg[i];
                     bi = idx;
                 }
             }
             float gbv = metal::simd_max(bv);
-            uint cand = (bv == gbv) ? bi : 0xFFFFFFFFu;
-            uint winner = metal::simd_min(cand);
+            uint winner;
+            float w_val;
+            if (metal::isfinite(gbv) && gbv >= 0.0f) {
+                uint cand = (bv == gbv) ? bi : 0xFFFFFFFFu;
+                winner = metal::simd_min(cand);
+                w_val = gbv;
+            } else {
+                winner = k;
+                for (uint cand_e = 0u; cand_e < uint(TOP_K); ++cand_e) {
+                    if ((used_small_mask & (1u << cand_e)) == 0u) {
+                        winner = cand_e;
+                        break;
+                    }
+                }
+                w_val = 0.0f;
+            }
+            if (winner < uint(TOP_K)) {
+                used_small_mask |= (1u << winner);
+            }
             if (lane == k) {
                 my_id = int(winner);
-                my_val = gbv;
+                my_val = w_val;
             }
-            w_sum += gbv;
+            w_sum += w_val;
             if (k + 1u < uint(TOP_K)) {
                 MLX_MTL_PRAGMA_UNROLL
                 for (uint i = 0u; i < 8u; ++i) {
@@ -812,7 +848,7 @@ def _get_prefill_softmax_topk_kernel():
         if (lane < uint(TOP_K)) {
             size_t dst = size_t(row) * size_t(TOP_K) + size_t(lane);
             top_idx[dst] = my_id;
-            top_val[dst] = NORM_TOPK ? (my_val / w_sum) : my_val;
+            top_val[dst] = NORM_TOPK ? ((w_sum > 0.0f) ? (my_val / w_sum) : 0.0f) : my_val;
         }
     """
     return mx.fast.metal_kernel(

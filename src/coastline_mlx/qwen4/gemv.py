@@ -780,22 +780,36 @@ def _get_fused_moe_router_topk8_kernel():
             uint top_idx[8];
             float top_val[8];
             float sum_top = 0.0f;
+            uint used_small_mask = 0u;
             for (uint k = 0u; k < 8u; ++k) {
                 float best_v = -1.0f;
                 uint best_i = 0u;
                 for (uint e = 0u; e < 256u; ++e) {
                     float v = logits[e];
-                    if (v > best_v) {
+                    if (metal::isfinite(v) && v > best_v) {
                         best_v = v;
                         best_i = e;
                     }
+                }
+                if (!(metal::isfinite(best_v) && best_v >= 0.0f)) {
+                    best_i = k;
+                    for (uint cand_e = 0u; cand_e < 8u; ++cand_e) {
+                        if ((used_small_mask & (1u << cand_e)) == 0u) {
+                            best_i = cand_e;
+                            break;
+                        }
+                    }
+                    best_v = 0.0f;
+                }
+                if (best_i < 8u) {
+                    used_small_mask |= (1u << best_i);
                 }
                 top_idx[k] = best_i;
                 top_val[k] = best_v;
                 sum_top += best_v;
                 logits[best_i] = -2.0f;
             }
-            float inv_sum = 1.0f / sum_top;
+            float inv_sum = (sum_top > 0.0f) ? (1.0f / sum_top) : 0.0f;
             for (uint k = 0u; k < 8u; ++k) {
                 expert_ids[k] = uint16_t(top_idx[k]);
                 expert_weights[k] = top_val[k] * inv_sum;

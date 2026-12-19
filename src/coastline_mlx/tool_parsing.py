@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 
 @dataclass
@@ -397,6 +397,69 @@ def _coerce_xml_param_value(raw_val: str, schema_type: Optional[str]) -> Any:
     return parsed
 
 
+def is_valid_param_key(key: str) -> bool:
+    """Return True if `key` is a valid Qwen4 XML parameter name (non-empty, no whitespace or tag/JSON delimiters)."""
+    if not key:
+        return False
+    for ch in key:
+        if ch.isspace() or ch in ('"', "'", "<", "{", "}"):
+            return False
+    return True
+
+
+def _strip_optional_code_fence(text: str) -> str:
+    """Strip an outer markdown fenced code block (e.g. ````json ... ````) if present."""
+    if not text.startswith("```"):
+        return text
+    rest = text[3:]
+    nl = rest.find("\n")
+    if nl == -1:
+        return text
+    body = rest[nl + 1 :]
+    if body.endswith("```"):
+        return body[:-3].strip()
+    return text
+
+
+def _extract_declared_tool_names(declared_tools: Optional[Sequence[Any]]) -> Set[str]:
+    names: Set[str] = set()
+    if not declared_tools:
+        return names
+    for item in declared_tools:
+        if isinstance(item, str):
+            s = item.strip()
+            if s:
+                names.add(s)
+        elif isinstance(item, Mapping):
+            fn = item.get("function") if isinstance(item.get("function"), Mapping) else item
+            raw_n = fn.get("name")
+            if isinstance(raw_n, str) and raw_n.strip():
+                names.add(raw_n.strip())
+    return names
+
+
+def _find_line_anchored_param(
+    val: str,
+    known_keys: Optional[Mapping[str, Any]] = None,
+) -> Optional[int]:
+    """Find next line-anchored `\\n<parameter=KEY>` tag starting a subsequent parameter when `</parameter>` was omitted."""
+    scan = 0
+    marker = "\n<parameter="
+    open_tag = "<parameter="
+    while True:
+        rel = val.find(marker, scan)
+        if rel == -1:
+            return None
+        tag_pos = rel + 1
+        after = val[tag_pos + len(open_tag) :]
+        gt = after.find(">")
+        if gt != -1:
+            cand_key = after[:gt].strip()
+            if is_valid_param_key(cand_key) and (known_keys is None or cand_key in known_keys):
+                return tag_pos
+        scan = tag_pos + 1
+
+
 def _parse_qwen4_xml_parameters(
     body: str,
     param_types: Optional[Mapping[str, str]] = None,
@@ -404,6 +467,7 @@ def _parse_qwen4_xml_parameters(
     args: Dict[str, Any] = {}
     cursor = body
     pt = param_types or {}
+    known_keys = pt if pt else None
     open_tag = "<parameter="
     close_tag = "</parameter>"
     while True:
@@ -415,6 +479,9 @@ def _parse_qwen4_xml_parameters(
         if gt == -1:
             break
         key = after_tag[:gt].strip()
+        if not is_valid_param_key(key):
+            cursor = after_tag[gt + 1 :]
+            continue
         val_start = after_tag[gt + 1 :]
         if val_start.startswith("\r\n"):
             val_start = val_start[2:]
@@ -422,18 +489,74 @@ def _parse_qwen4_xml_parameters(
             val_start = val_start[1:]
 
         close_idx = val_start.find(close_tag)
-        if close_idx == -1:
-            break
-        raw_val = val_start[:close_idx]
+        if close_idx != -1:
+            raw_val = val_start[:close_idx]
+            next_cursor = val_start[close_idx + len(close_tag) :]
+        else:
+            next_p = _find_line_anchored_param(val_start, known_keys)
+            if next_p is not None:
+                raw_val = val_start[:next_p]
+                next_cursor = val_start[next_p:]
+            else:
+                raw_val = val_start
+                next_cursor = ""
         if raw_val.endswith("\r\n"):
             raw_val = raw_val[:-2]
         elif raw_val.endswith("\n"):
             raw_val = raw_val[:-1]
 
-        if key:
-            args[key] = _coerce_xml_param_value(raw_val, pt.get(key))
-        cursor = val_start[close_idx + len(close_tag) :]
+        args[key] = _coerce_xml_param_value(raw_val, pt.get(key))
+        cursor = next_cursor
     return args
+
+
+def _parse_json_tool_call_fallback(
+    trimmed: str,
+    call_id: str,
+    declared_names: Set[str],
+) -> Optional[ParsedToolCall]:
+    try:
+        obj = json.loads(trimmed)
+    except Exception:
+        return None
+    if not isinstance(obj, Mapping):
+        return None
+    raw_name = obj.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    name = raw_name.strip()
+    if declared_names and name not in declared_names:
+        return None
+
+    raw_args: Any = None
+    has_args_key = False
+    for key in ("arguments", "parameters", "input", "args"):
+        if key in obj:
+            raw_args = obj[key]
+            has_args_key = True
+            break
+
+    if not has_args_key or raw_args is None:
+        args: Dict[str, Any] = {}
+    elif isinstance(raw_args, Mapping):
+        args = dict(raw_args)
+    elif isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            args = {}
+        else:
+            try:
+                parsed_args = json.loads(s)
+            except Exception:
+                return None
+            if not isinstance(parsed_args, Mapping):
+                return None
+            args = dict(parsed_args)
+    else:
+        return None
+
+    args_json = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
+    return ParsedToolCall(id=call_id, name=name, arguments=args, arguments_json=args_json)
 
 
 def parse_qwen4_tool_call(
@@ -441,13 +564,20 @@ def parse_qwen4_tool_call(
     call_id: str,
     *,
     param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+    declared_tools: Optional[Sequence[Any]] = None,
 ) -> Optional[ParsedToolCall]:
     """Parse `<function=name>...</function>` (Qwen4) or JSON `{"name":...,"arguments":...}` (Qwen3.8)."""
-    trimmed = inner.strip("\r\n ")
+    trimmed = _strip_optional_code_fence(inner.strip())
     if not trimmed:
         return None
 
-    # 1. Official Qwen4 XML-ish protocol: <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
+    declared_names = _extract_declared_tool_names(declared_tools)
+
+    # 1. JSON fallback (Qwen3.8 / Hermes / fenced JSON `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`)
+    if trimmed.startswith("{"):
+        return _parse_json_tool_call_fallback(trimmed, call_id, declared_names)
+
+    # 2. Official Qwen4 XML-ish protocol: <function=name>\n<parameter=k>\nv\n</parameter>\n</function>
     if trimmed.startswith("<function="):
         after_open = trimmed[len("<function=") :]
         name_end = after_open.find(">")
@@ -456,28 +586,31 @@ def parse_qwen4_tool_call(
         name = after_open[:name_end].strip()
         if not name:
             return None
-        after_name = after_open[name_end + 1 :].lstrip("\r\n")
-        fn_close = after_name.rfind("</function>")
-        params_body = after_name[:fn_close] if fn_close != -1 else after_name
-        pt = (param_types_by_tool or {}).get(name)
+        body_raw = after_open[name_end + 1 :].lstrip("\r\n")
+        # Only strip a true outer closing `</function>` tag (never match literal `"</function>"`
+        # inside a parameter value editing XML/code files).
+        body_rstripped = body_raw.rstrip()
+        if body_rstripped.endswith("</function>"):
+            params_body = body_rstripped.removesuffix("</function>")
+        elif declared_names:
+            if name in declared_names:
+                params_body = body_raw
+            else:
+                return None
+        elif "<parameter=" in body_raw or not body_raw.strip():
+            params_body = body_raw
+        else:
+            return None
+
+        eff_pt_map = param_types_by_tool
+        if eff_pt_map is None and declared_tools:
+            dict_tools = [t for t in declared_tools if isinstance(t, Mapping)]
+            if dict_tools:
+                eff_pt_map = extract_tool_param_types(dict_tools)
+        pt = (eff_pt_map or {}).get(name)
         args = _parse_qwen4_xml_parameters(params_body, param_types=pt)
         args_json = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
         return ParsedToolCall(id=call_id, name=name, arguments=args, arguments_json=args_json)
-
-    # 2. JSON fallback (Qwen3.8 / Hermes `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`)
-    if trimmed.startswith("{"):
-        try:
-            obj = json.loads(trimmed)
-        except Exception:
-            return None
-        if isinstance(obj, Mapping) and isinstance(obj.get("name"), str) and obj["name"].strip():
-            name = obj["name"].strip()
-            raw_args = obj.get("arguments")
-            if raw_args is None and "args" in obj:
-                raw_args = obj.get("args")
-            args = parse_arguments_to_dict(raw_args)
-            args_json = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
-            return ParsedToolCall(id=call_id, name=name, arguments=args, arguments_json=args_json)
 
     return None
 
@@ -597,11 +730,22 @@ class QwenStreamParser:
         starts_in_thinking: bool = False,
         parse_tools: bool = True,
         param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+        declared_tools: Optional[Sequence[Any]] = None,
         call_id_prefix: Optional[str] = None,
     ) -> None:
         self.tokenizer = tokenizer
         self.parse_tools = bool(parse_tools)
-        self.param_types_by_tool = param_types_by_tool or {}
+        self._declared_tools_raw: Optional[List[Any]] = (
+            list(declared_tools) if declared_tools is not None else None
+        )
+        self.declared_tool_names: Set[str] = _extract_declared_tool_names(declared_tools)
+        if param_types_by_tool is not None:
+            self.param_types_by_tool: Mapping[str, Mapping[str, str]] = param_types_by_tool
+        elif declared_tools:
+            dict_tools = [t for t in declared_tools if isinstance(t, Mapping)]
+            self.param_types_by_tool = extract_tool_param_types(dict_tools) if dict_tools else {}
+        else:
+            self.param_types_by_tool = {}
         self.call_id_prefix = call_id_prefix or f"call_{uuid.uuid4().hex[:12]}"
 
         self.think_open_id = _lookup_token_id(tokenizer, "<think>")
@@ -614,12 +758,54 @@ class QwenStreamParser:
         self.seg_emitted: int = 0
         self._text_pending: str = ""
         self._tool_text_buf: str = ""
+        # Shadow-capture `<tool_call>...</tool_call>` blocks mentioned while `mode == "thinking"`
+        # (discarded immediately on `</think>`, recovered ONLY on voluntary EOS if no visible output).
+        self._shadow_in_tool: bool = False
+        self._shadow_tool_buf: str = ""
+        self._shadow_tool_bodies: List[str] = []
+        self._has_non_ws_content: bool = False
         # Buffer whitespace right after </think> (strip before content or tool call), or at start
         # when tools are enabled (drop if pure tool-call turn, else preserve before real text).
         self._strip_leading_ws: bool = bool(starts_in_thinking)
         self._hold_leading_ws: bool = bool(parse_tools) and not bool(starts_in_thinking)
         self._leading_ws_buf: str = ""
         self.emitted_tool_calls: int = 0
+
+    def _clear_shadow_tools(self) -> None:
+        self._shadow_in_tool = False
+        self._shadow_tool_buf = ""
+        self._shadow_tool_bodies.clear()
+
+    def _has_recoverable_shadow_tool(self) -> bool:
+        if not self.parse_tools:
+            return False
+        if self._declared_tools_raw is not None and not self.declared_tool_names:
+            return False
+        candidates: List[str] = list(self._shadow_tool_bodies)
+        if self._shadow_in_tool and self._shadow_tool_buf:
+            candidates.append(self._shadow_tool_buf)
+        for raw in candidates:
+            parsed = parse_qwen4_tool_call(
+                raw,
+                call_id="",
+                param_types_by_tool=self.param_types_by_tool,
+                declared_tools=self._declared_tools_raw,
+            )
+            if parsed is not None and (
+                not self.declared_tool_names or parsed.name in self.declared_tool_names
+            ):
+                return True
+        return False
+
+    def has_visible_output_or_tool(self, *, pending_stop_text: str = "") -> bool:
+        """Return True if non-whitespace visible content, a live/emitted tool call, or recoverable shadow tool exists."""
+        return bool(
+            self.emitted_tool_calls > 0
+            or (self.mode == "tool_call" and bool(self._tool_text_buf.strip()))
+            or self._has_non_ws_content
+            or any(not c.isspace() for c in pending_stop_text)
+            or self._has_recoverable_shadow_tool()
+        )
 
     def _next_call_id(self) -> str:
         cid = f"{self.call_id_prefix}_{self.emitted_tool_calls}"
@@ -631,6 +817,8 @@ class QwenStreamParser:
             return
         if self.mode == "thinking":
             res.reasoning += text
+            if self._shadow_in_tool:
+                self._shadow_tool_buf += text
         elif self.mode == "tool_call":
             self._tool_text_buf += text
         else:
@@ -643,6 +831,8 @@ class QwenStreamParser:
                 self._hold_leading_ws = False
                 self._leading_ws_buf = ""
                 res.content += stripped
+                if any(not c.isspace() for c in stripped):
+                    self._has_non_ws_content = True
             elif self._hold_leading_ws:
                 if not text.strip(" \t\r\n"):
                     self._leading_ws_buf += text
@@ -650,26 +840,47 @@ class QwenStreamParser:
                 self._hold_leading_ws = False
                 prefix = self._leading_ws_buf
                 self._leading_ws_buf = ""
-                res.content += prefix + text
+                added = prefix + text
+                res.content += added
+                if any(not c.isspace() for c in added):
+                    self._has_non_ws_content = True
             else:
                 res.content += text
+                if not self._has_non_ws_content and any(not c.isspace() for c in text):
+                    self._has_non_ws_content = True
+
+    def _try_parse_and_emit_tool(
+        self,
+        raw_body: str,
+        res: StreamParseResult,
+        *,
+        require_declared: bool = False,
+    ) -> bool:
+        parsed = parse_qwen4_tool_call(
+            raw_body,
+            call_id=f"{self.call_id_prefix}_{self.emitted_tool_calls}",
+            param_types_by_tool=self.param_types_by_tool,
+            declared_tools=self._declared_tools_raw,
+        )
+        if parsed is None:
+            return False
+        if require_declared and self._declared_tools_raw is not None:
+            if parsed.name not in self.declared_tool_names:
+                return False
+        self.emitted_tool_calls += 1
+        res.tool_calls.append(parsed)
+        return True
 
     def _complete_tool_call(self, raw_body: str, res: StreamParseResult) -> None:
         self._leading_ws_buf = ""
         self._strip_leading_ws = True
         self._hold_leading_ws = False
-        parsed = parse_qwen4_tool_call(
-            raw_body,
-            call_id=f"{self.call_id_prefix}_{self.emitted_tool_calls}",
-            param_types_by_tool=self.param_types_by_tool,
-        )
-        if parsed is not None:
-            self.emitted_tool_calls += 1
-            res.tool_calls.append(parsed)
-        else:
+        if not self._try_parse_and_emit_tool(raw_body, res, require_declared=False):
             # Malformed tool call: preserve text as content so nothing is silently dropped
             self._strip_leading_ws = False
-            res.content += f"<tool_call>{raw_body}</tool_call>"
+            fallback_txt = f"<tool_call>{raw_body}</tool_call>"
+            res.content += fallback_txt
+            self._has_non_ws_content = True
 
     def _process_text(self, chunk: str, res: StreamParseResult, *, final: bool = False) -> None:
         buf = self._text_pending + chunk
@@ -699,20 +910,35 @@ class QwenStreamParser:
                 if hit_tag == "<think>" and self.mode != "tool_call":
                     self.mode = "thinking"
                 elif hit_tag == "</think>" and self.mode == "thinking":
+                    self._clear_shadow_tools()
                     self.mode = "content"
                     self._strip_leading_ws = True
                     self._hold_leading_ws = False
                     self._leading_ws_buf = ""
-                elif hit_tag == "<tool_call>" and self.parse_tools and self.mode != "tool_call":
+                elif hit_tag == "<tool_call>" and self.parse_tools and self.mode == "content":
                     self.mode = "tool_call"
                     self._tool_text_buf = ""
                     self._leading_ws_buf = ""
                     self._hold_leading_ws = False
+                elif hit_tag == "<tool_call>" and self.mode == "thinking":
+                    # NEVER transition directly from thinking -> live tool_call: keep in reasoning
+                    # and shadow-capture for voluntary-EOS recovery if `</think>` is omitted.
+                    res.reasoning += hit_tag
+                    if self.parse_tools:
+                        self._shadow_in_tool = True
+                        self._shadow_tool_buf = ""
                 elif hit_tag == "</tool_call>" and self.mode == "tool_call":
                     raw = self._tool_text_buf
                     self._tool_text_buf = ""
                     self.mode = "content"
                     self._complete_tool_call(raw, res)
+                elif hit_tag == "</tool_call>" and self.mode == "thinking" and self._shadow_in_tool:
+                    self._shadow_in_tool = False
+                    raw = self._shadow_tool_buf
+                    self._shadow_tool_buf = ""
+                    if raw:
+                        self._shadow_tool_bodies.append(raw)
+                    res.reasoning += hit_tag
                 else:
                     # Tag out-of-context (e.g., stray </think> in content): emit verbatim
                     self._emit_to_mode(hit_tag, res)
@@ -751,27 +977,49 @@ class QwenStreamParser:
 
         if self.think_close_id is not None and tid == self.think_close_id and self.mode == "thinking":
             self._flush_segment(res)
+            self._clear_shadow_tools()
             self.mode = "content"
             self._strip_leading_ws = True
             self._hold_leading_ws = False
             self._leading_ws_buf = ""
             return res
 
-        if self.parse_tools and self.tool_open_id is not None and tid == self.tool_open_id and self.mode != "tool_call":
-            self._flush_segment(res)
-            self.mode = "tool_call"
-            self._tool_text_buf = ""
-            self._leading_ws_buf = ""
-            self._hold_leading_ws = False
-            return res
+        if self.tool_open_id is not None and tid == self.tool_open_id:
+            if self.parse_tools and self.mode == "content":
+                self._flush_segment(res)
+                self.mode = "tool_call"
+                self._tool_text_buf = ""
+                self._leading_ws_buf = ""
+                self._hold_leading_ws = False
+                return res
+            if self.mode == "thinking":
+                # NEVER transition directly from thinking -> live tool_call: keep inside reasoning
+                # and shadow-capture when tools are enabled.
+                self._flush_segment(res)
+                res.reasoning += "<tool_call>"
+                if self.parse_tools:
+                    self._shadow_in_tool = True
+                    self._shadow_tool_buf = ""
+                return res
 
-        if self.tool_close_id is not None and tid == self.tool_close_id and self.mode == "tool_call":
-            self._flush_segment(res)
-            raw = self._tool_text_buf
-            self._tool_text_buf = ""
-            self.mode = "content"
-            self._complete_tool_call(raw, res)
-            return res
+        if self.tool_close_id is not None and tid == self.tool_close_id:
+            if self.mode == "tool_call":
+                self._flush_segment(res)
+                raw = self._tool_text_buf
+                self._tool_text_buf = ""
+                self.mode = "content"
+                self._complete_tool_call(raw, res)
+                return res
+            if self.mode == "thinking":
+                self._flush_segment(res)
+                if self._shadow_in_tool:
+                    self._shadow_in_tool = False
+                    raw = self._shadow_tool_buf
+                    self._shadow_tool_buf = ""
+                    if raw:
+                        self._shadow_tool_bodies.append(raw)
+                res.reasoning += "</tool_call>"
+                return res
 
         # Regular token: decode incrementally in current segment
         self.seg_ids.append(tid)
@@ -782,16 +1030,52 @@ class QwenStreamParser:
             self._process_text(delta, res, final=False)
         return res
 
-    def finish(self) -> StreamParseResult:
+    def finish(self, voluntary_eos: bool = True) -> StreamParseResult:
         res = StreamParseResult()
         self._flush_segment(res)
+        can_recover = bool(
+            voluntary_eos
+            and self.parse_tools
+            and self.emitted_tool_calls == 0
+            and not self._has_non_ws_content
+            and not res.content.strip()
+        )
         if self.mode == "tool_call" and self._tool_text_buf:
-            # Truncated tool call (e.g. max_tokens hit mid-call): emit as content
             raw = self._tool_text_buf
             self._tool_text_buf = ""
             self.mode = "content"
-            res.content += f"<tool_call>{raw}"
-        elif self._leading_ws_buf and self.emitted_tool_calls == 0 and not res.content:
+            recovered = can_recover and self._try_parse_and_emit_tool(
+                raw, res, require_declared=False
+            )
+            if not recovered:
+                # Truncated (`max_tokens`) or malformed tool call: emit as content, never execute!
+                res.content += f"<tool_call>{raw}"
+                self._has_non_ws_content = True
+        elif self.mode == "tool_call":
+            self.mode = "content"
+
+        if (
+            voluntary_eos
+            and self.parse_tools
+            and self.emitted_tool_calls == 0
+            and not self._has_non_ws_content
+            and not res.content.strip()
+        ):
+            if self._shadow_in_tool:
+                self._shadow_in_tool = False
+                raw = self._shadow_tool_buf
+                self._shadow_tool_buf = ""
+                if raw:
+                    self._shadow_tool_bodies.append(raw)
+            if self._shadow_tool_bodies and (
+                self._declared_tools_raw is None or bool(self.declared_tool_names)
+            ):
+                bodies = list(self._shadow_tool_bodies)
+                self._shadow_tool_bodies.clear()
+                for raw in bodies:
+                    self._try_parse_and_emit_tool(raw, res, require_declared=True)
+
+        if self._leading_ws_buf and self.emitted_tool_calls == 0 and not res.content:
             # If the model produced only whitespace after </think> and no tool calls, keep empty
             self._leading_ws_buf = ""
         return res
@@ -968,6 +1252,8 @@ __all__ = [
     "reorder_consecutive_tool_results",
     "apply_preserve_thinking",
     "normalize_qwen4_reasoning_controls",
+    "is_valid_param_key",
+    "_strip_optional_code_fence",
     "parse_qwen4_tool_call",
     "parse_inkling2_tool_call",
     "QwenStreamParser",

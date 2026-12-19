@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import functools
 import os
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import mlx.core as mx
 from mlx_lm.models.base import create_causal_mask
@@ -426,7 +426,7 @@ def tq4_unpack(
 # zero-loop 256-thread parallel 1-block KV staging (`1.06 KB` TG SRAM), and 4-token block
 # online-softmax (1 `fast::exp2` alpha & 1 accumulator rescale per 4 tokens).
 # Runtime params = [l_q, k_cap, k_sel, past_len]; scale_arr = [scale].
-_TQ4_ATTN_P1_SRC = r"""
+_TQ4_ATTN_P1_TEMPLATE = r"""
   constexpr int GQA = 8;
   constexpr int NB = D / 64;
   constexpr int C_TOK = D / 2;
@@ -448,6 +448,7 @@ _TQ4_ATTN_P1_SRC = r"""
   const uint lane = thread_index_in_simdgroup;
   const uint tid = sg * 32u + lane;
   const uint q_h = kv_h * uint(GQA) + sg;
+__TREE_DECL__
 
   // 1-block 16B-aligned TG staging (D=256, COMPRESS=4 -> 1,088 B = 1.06 KB SRAM; 0 LUT SRAM!).
   threadgroup uint4 kc_u4[COMPRESS * U4_PER_TOK];
@@ -490,7 +491,7 @@ _TQ4_ATTN_P1_SRC = r"""
   //   complete blocks: [0 .. complete_blks), strictly disjoint from incomplete tail
   //   incomplete tail: [complete_blks * COMPRESS .. q_end)
   const int q_end = past_len + int(q_idx) + 1;
-  const int complete_blks = q_end / COMPRESS;
+__COMPLETE_BLKS__
   const int n_iter = (HAS_SPARSE == 1) ? k_sel : complete_blks;
   const int b_start = (int(sp) * n_iter) / SPLITS;
   const int b_end = ((int(sp) + 1) * n_iter) / SPLITS;
@@ -539,6 +540,7 @@ _TQ4_ATTN_P1_SRC = r"""
     // 4-token block online-softmax: 1 `alpha` exp2 + 1 accumulator rescale per 4 tokens.
     int t = 0;
     for (; t + 4 <= COMPRESS; t += 4) {
+__BLK4_TREE_VIS__
       float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
       MLX_MTL_PRAGMA_UNROLL
       for (int b = 0; b < NB; ++b) {
@@ -556,19 +558,7 @@ _TQ4_ATTN_P1_SRC = r"""
         dot2 = metal::fma(metal::fma(qa[b], kTq4Centroids[bk2 & 0x0Fu], qb[b] * kTq4Centroids[bk2 >> 4]), sk2, dot2);
         dot3 = metal::fma(metal::fma(qa[b], kTq4Centroids[bk3 & 0x0Fu], qb[b] * kTq4Centroids[bk3 >> 4]), sk3, dot3);
       }
-      const float d0 = metal::simd_sum(dot0) * scale;
-      const float d1 = metal::simd_sum(dot1) * scale;
-      const float d2 = metal::simd_sum(dot2) * scale;
-      const float d3 = metal::simd_sum(dot3) * scale;
-      const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));
-      const float new_m = metal::max(m, m4);
-      const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2((m - new_m) * M_LOG2E_F);
-      const float p0 = metal::fast::exp2((d0 - new_m) * M_LOG2E_F);
-      const float p1 = metal::fast::exp2((d1 - new_m) * M_LOG2E_F);
-      const float p2 = metal::fast::exp2((d2 - new_m) * M_LOG2E_F);
-      const float p3 = metal::fast::exp2((d3 - new_m) * M_LOG2E_F);
-      l = l * alpha + (p0 + p1 + p2 + p3);
-      m = new_m;
+__BLK4_SOFTMAX__
       MLX_MTL_PRAGMA_UNROLL
       for (int b = 0; b < NB; ++b) {
         const size_t v_off = size_t(b) * 32u + size_t(lane);
@@ -593,6 +583,7 @@ _TQ4_ATTN_P1_SRC = r"""
       }
     }
     for (; t < COMPRESS; ++t) {
+__BLK1_TREE_SKIP__
       float dot = 0.0f;
       MLX_MTL_PRAGMA_UNROLL
       for (int b = 0; b < NB; ++b) {
@@ -618,63 +609,7 @@ _TQ4_ATTN_P1_SRC = r"""
   }
 
   // Last split handles the exact causal incomplete tail [complete_blks * COMPRESS .. q_end).
-  if (int(sp) == SPLITS - 1) {
-    const int tail_start = complete_blks * COMPRESS;
-    const int tail_len = q_end - tail_start;
-    if (tail_len > 0) {
-      const uint tail_u32 = uint(tail_len) * U32_PER_TOK;
-      if (kv_u32_ok && U32_PER_BLK == 128u) {
-        if (tid < tail_u32) {
-          kc_u32[tid] = reinterpret_cast<const device uint*>(kc_head)[size_t(tail_start) * size_t(U32_PER_TOK) + size_t(tid)];
-        } else if (tid >= 128u && (tid - 128u) < tail_u32) {
-          const uint u = tid - 128u;
-          vc_u32[u] = reinterpret_cast<const device uint*>(vc_head)[size_t(tail_start) * size_t(U32_PER_TOK) + size_t(u)];
-        }
-      } else if (kv_u32_ok) {
-        for (uint u = tid; u < tail_u32; u += 256u) {
-          const size_t pos_u32 = size_t(tail_start) * size_t(U32_PER_TOK) + size_t(u);
-          kc_u32[u] = reinterpret_cast<const device uint*>(kc_head)[pos_u32];
-          vc_u32[u] = reinterpret_cast<const device uint*>(vc_head)[pos_u32];
-        }
-      } else {
-        for (uint idx = tid; idx < uint(tail_len * C_TOK); idx += 256u) {
-          const size_t byte_idx = size_t(tail_start) * size_t(C_TOK) + size_t(idx);
-          kc[idx] = kc_head[byte_idx];
-          vc[idx] = vc_head[byte_idx];
-        }
-      }
-      const uint tail_scales = uint(tail_len * NB);
-      for (uint idx = tid; idx < tail_scales; idx += 256u) {
-        const size_t idx_s = size_t(tail_start) * size_t(NB) + size_t(idx);
-        ks[idx] = ks_head[idx_s];
-        vs[idx] = vs_head[idx_s];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      for (int t = 0; t < tail_len; ++t) {
-        float dot = 0.0f;
-        MLX_MTL_PRAGMA_UNROLL
-        for (int b = 0; b < NB; ++b) {
-          const uint8_t bk = kc[size_t(t) * size_t(C_TOK) + size_t(b) * 32u + size_t(lane)];
-          const float sk = float(ks[size_t(t) * size_t(NB) + size_t(b)]);
-          dot = metal::fma(metal::fma(qa[b], kTq4Centroids[bk & 0x0Fu], qb[b] * kTq4Centroids[bk >> 4]), sk, dot);
-        }
-        dot = metal::simd_sum(dot) * scale;
-        const float new_m = metal::max(m, dot);
-        const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2((m - new_m) * M_LOG2E_F);
-        const float p = metal::fast::exp2((dot - new_m) * M_LOG2E_F);
-        l = l * alpha + p;
-        m = new_m;
-        MLX_MTL_PRAGMA_UNROLL
-        for (int b = 0; b < NB; ++b) {
-          const uint8_t bv = vc[size_t(t) * size_t(C_TOK) + size_t(b) * 32u + size_t(lane)];
-          const float ps = p * float(vs[size_t(t) * size_t(NB) + size_t(b)]);
-          acca[b] = metal::fma(acca[b], alpha, ps * kTq4Centroids[bv & 0x0Fu]);
-          accb[b] = metal::fma(accb[b], alpha, ps * kTq4Centroids[bv >> 4]);
-        }
-      }
-    }
-  }
+__TAIL_BLOCK__
 
   if (SPLITS == 1) {
     const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
@@ -703,6 +638,151 @@ _TQ4_ATTN_P1_SRC = r"""
     }
   }
 """
+
+
+def _make_tq4_attn_p1_source(has_tree: bool = False) -> str:
+    tail_stage = r"""
+      const uint tail_u32 = uint(tail_len) * U32_PER_TOK;
+      if (kv_u32_ok && U32_PER_BLK == 128u) {
+        if (tid < tail_u32) {
+          kc_u32[tid] = reinterpret_cast<const device uint*>(kc_head)[size_t(tail_start) * size_t(U32_PER_TOK) + size_t(tid)];
+        } else if (tid >= 128u && (tid - 128u) < tail_u32) {
+          const uint u = tid - 128u;
+          vc_u32[u] = reinterpret_cast<const device uint*>(vc_head)[size_t(tail_start) * size_t(U32_PER_TOK) + size_t(u)];
+        }
+      } else if (kv_u32_ok) {
+        for (uint u = tid; u < tail_u32; u += 256u) {
+          const size_t pos_u32 = size_t(tail_start) * size_t(U32_PER_TOK) + size_t(u);
+          kc_u32[u] = reinterpret_cast<const device uint*>(kc_head)[pos_u32];
+          vc_u32[u] = reinterpret_cast<const device uint*>(vc_head)[pos_u32];
+        }
+      } else {
+        for (uint idx = tid; idx < uint(tail_len * C_TOK); idx += 256u) {
+          const size_t byte_idx = size_t(tail_start) * size_t(C_TOK) + size_t(idx);
+          kc[idx] = kc_head[byte_idx];
+          vc[idx] = vc_head[byte_idx];
+        }
+      }
+      const uint tail_scales = uint(tail_len * NB);
+      for (uint idx = tid; idx < tail_scales; idx += 256u) {
+        const size_t idx_s = size_t(tail_start) * size_t(NB) + size_t(idx);
+        ks[idx] = ks_head[idx_s];
+        vs[idx] = vs_head[idx_s];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    """
+    tail_step = r"""
+        float dot = 0.0f;
+        MLX_MTL_PRAGMA_UNROLL
+        for (int b = 0; b < NB; ++b) {
+          const uint8_t bk = kc[size_t(t) * size_t(C_TOK) + size_t(b) * 32u + size_t(lane)];
+          const float sk = float(ks[size_t(t) * size_t(NB) + size_t(b)]);
+          dot = metal::fma(metal::fma(qa[b], kTq4Centroids[bk & 0x0Fu], qb[b] * kTq4Centroids[bk >> 4]), sk, dot);
+        }
+        dot = metal::simd_sum(dot) * scale;
+        const float new_m = metal::max(m, dot);
+        const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2((m - new_m) * M_LOG2E_F);
+        const float p = metal::fast::exp2((dot - new_m) * M_LOG2E_F);
+        l = l * alpha + p;
+        m = new_m;
+        MLX_MTL_PRAGMA_UNROLL
+        for (int b = 0; b < NB; ++b) {
+          const uint8_t bv = vc[size_t(t) * size_t(C_TOK) + size_t(b) * 32u + size_t(lane)];
+          const float ps = p * float(vs[size_t(t) * size_t(NB) + size_t(b)]);
+          acca[b] = metal::fma(acca[b], alpha, ps * kTq4Centroids[bv & 0x0Fu]);
+          accb[b] = metal::fma(accb[b], alpha, ps * kTq4Centroids[bv >> 4]);
+        }
+    """
+    if has_tree:
+        tree_decl = "  const uint q_tmask = tree_mask[q_idx];"
+        complete_blks = "  const int complete_blks = (HAS_SPARSE == 1) ? (past_len / COMPRESS) : (q_end / COMPRESS);"
+        blk4_vis = (
+            "      const int tp0 = blk * COMPRESS + t + 0;\n"
+            "      const int tp1 = blk * COMPRESS + t + 1;\n"
+            "      const int tp2 = blk * COMPRESS + t + 2;\n"
+            "      const int tp3 = blk * COMPRESS + t + 3;\n"
+            "      const bool v0 = (tp0 < past_len) || ((uint(tp0 - past_len) < 32u) && (((q_tmask >> uint(tp0 - past_len)) & 1u) != 0u));\n"
+            "      const bool v1 = (tp1 < past_len) || ((uint(tp1 - past_len) < 32u) && (((q_tmask >> uint(tp1 - past_len)) & 1u) != 0u));\n"
+            "      const bool v2 = (tp2 < past_len) || ((uint(tp2 - past_len) < 32u) && (((q_tmask >> uint(tp2 - past_len)) & 1u) != 0u));\n"
+            "      const bool v3 = (tp3 < past_len) || ((uint(tp3 - past_len) < 32u) && (((q_tmask >> uint(tp3 - past_len)) & 1u) != 0u));\n"
+            "      if (!(v0 || v1 || v2 || v3)) continue;"
+        )
+        blk4_sm = (
+            "      const float d0 = v0 ? (metal::simd_sum(dot0) * scale) : -INFINITY;\n"
+            "      const float d1 = v1 ? (metal::simd_sum(dot1) * scale) : -INFINITY;\n"
+            "      const float d2 = v2 ? (metal::simd_sum(dot2) * scale) : -INFINITY;\n"
+            "      const float d3 = v3 ? (metal::simd_sum(dot3) * scale) : -INFINITY;\n"
+            "      const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));\n"
+            "      const float new_m = metal::max(m, m4);\n"
+            "      const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2((m - new_m) * M_LOG2E_F);\n"
+            "      const float p0 = v0 ? metal::fast::exp2((d0 - new_m) * M_LOG2E_F) : 0.0f;\n"
+            "      const float p1 = v1 ? metal::fast::exp2((d1 - new_m) * M_LOG2E_F) : 0.0f;\n"
+            "      const float p2 = v2 ? metal::fast::exp2((d2 - new_m) * M_LOG2E_F) : 0.0f;\n"
+            "      const float p3 = v3 ? metal::fast::exp2((d3 - new_m) * M_LOG2E_F) : 0.0f;\n"
+            "      l = l * alpha + (p0 + p1 + p2 + p3);\n"
+            "      m = new_m;"
+        )
+        blk1_skip = (
+            "      const int tpos_b1 = blk * COMPRESS + t;\n"
+            "      if (tpos_b1 >= past_len && ((uint(tpos_b1 - past_len) >= 32u) || (((q_tmask >> uint(tpos_b1 - past_len)) & 1u) == 0u))) continue;"
+        )
+        tail_block = (
+            "  if (int(sp) == SPLITS - 1) {\n"
+            "    const int tail_start_all = complete_blks * COMPRESS;\n"
+            "    const int tail_len_all = q_end - tail_start_all;\n"
+            "    for (int t_off = 0; t_off < tail_len_all; t_off += COMPRESS) {\n"
+            "      const int tail_start = tail_start_all + t_off;\n"
+            "      const int tail_len = metal::min(COMPRESS, tail_len_all - t_off);\n"
+            + tail_stage
+            + "      for (int t = 0; t < tail_len; ++t) {\n"
+            "        const int tpos = tail_start + t;\n"
+            "        if (tpos >= past_len && ((uint(tpos - past_len) >= 32u) || (((q_tmask >> uint(tpos - past_len)) & 1u) == 0u))) continue;\n"
+            + tail_step
+            + "      }\n"
+            "      threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    }\n"
+            "  }"
+        )
+    else:
+        tree_decl = ""
+        complete_blks = "  const int complete_blks = q_end / COMPRESS;"
+        blk4_vis = ""
+        blk4_sm = (
+            "      const float d0 = metal::simd_sum(dot0) * scale;\n"
+            "      const float d1 = metal::simd_sum(dot1) * scale;\n"
+            "      const float d2 = metal::simd_sum(dot2) * scale;\n"
+            "      const float d3 = metal::simd_sum(dot3) * scale;\n"
+            "      const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));\n"
+            "      const float new_m = metal::max(m, m4);\n"
+            "      const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2((m - new_m) * M_LOG2E_F);\n"
+            "      const float p0 = metal::fast::exp2((d0 - new_m) * M_LOG2E_F);\n"
+            "      const float p1 = metal::fast::exp2((d1 - new_m) * M_LOG2E_F);\n"
+            "      const float p2 = metal::fast::exp2((d2 - new_m) * M_LOG2E_F);\n"
+            "      const float p3 = metal::fast::exp2((d3 - new_m) * M_LOG2E_F);\n"
+            "      l = l * alpha + (p0 + p1 + p2 + p3);\n"
+            "      m = new_m;"
+        )
+        blk1_skip = ""
+        tail_block = (
+            "  if (int(sp) == SPLITS - 1) {\n"
+            "    const int tail_start = complete_blks * COMPRESS;\n"
+            "    const int tail_len = q_end - tail_start;\n"
+            "    if (tail_len > 0) {\n"
+            + tail_stage
+            + "      for (int t = 0; t < tail_len; ++t) {\n"
+            + tail_step
+            + "      }\n"
+            "    }\n"
+            "  }"
+        )
+    return (
+        _TQ4_ATTN_P1_TEMPLATE.replace("__TREE_DECL__", tree_decl)
+        .replace("__COMPLETE_BLKS__", complete_blks)
+        .replace("__BLK4_TREE_VIS__", blk4_vis)
+        .replace("__BLK4_SOFTMAX__", blk4_sm)
+        .replace("__BLK1_TREE_SKIP__", blk1_skip)
+        .replace("__TAIL_BLOCK__", tail_block)
+    )
 
 # Pass 2: Combines splits in the Hadamard domain and applies ONE inverse H_64 + Rademacher signs.
 # 1 TG per (q_h, q_idx) with NB simdgroups (1 simdgroup per 64-dim block).
@@ -743,21 +823,24 @@ _TQ4_ATTN_P2_SRC = r"""
 
 
 @functools.lru_cache(maxsize=None)
-def _get_tq4_attn_p1_kernel():
+def _get_tq4_attn_p1_kernel(has_tree: bool = False):
+    in_names = [
+        "q",
+        "k_codes",
+        "k_scales",
+        "v_codes",
+        "v_scales",
+        "top_blocks",
+        "params",
+        "scale_arr",
+    ]
+    if has_tree:
+        in_names.append("tree_mask")
     return mx.fast.metal_kernel(
-        name="qwen4_tq4_attn_p1",
-        input_names=[
-            "q",
-            "k_codes",
-            "k_scales",
-            "v_codes",
-            "v_scales",
-            "top_blocks",
-            "params",
-            "scale_arr",
-        ],
+        name="qwen4_tq4_attn_p1_tree" if has_tree else "qwen4_tq4_attn_p1",
+        input_names=in_names,
         output_names=["out_direct", "part_o", "part_m", "part_l"],
-        source=_TQ4_ATTN_P1_SRC,
+        source=_make_tq4_attn_p1_source(has_tree=has_tree),
         header=_TQ4_HEADER,
         ensure_row_contiguous=True,
     )
@@ -781,7 +864,7 @@ def _get_tq4_attn_p2_kernel():
 # selectable `STAGE_BLKS=1` (1.06 KB TG SRAM, zero-loop 256-thread parallel KV staging:
 # `tid < 128` -> `kc`, `tid >= 128` -> `vc`, 0 div/mod!) OR `STAGE_BLKS=4` (4.25 KB TG SRAM,
 # 16-token `uint4` staging for A/B benchmarking), and optional fused `output * sigmoid(gate)`.
-_TQ4_ATTN_P1_FAST_SRC = r"""
+_TQ4_ATTN_P1_FAST_TEMPLATE = r"""
   constexpr int GQA = 8;
   constexpr int NB = D / 64;
   constexpr int C_TOK = D / 2;
@@ -804,6 +887,7 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
   const uint lane = thread_index_in_simdgroup;
   const uint tid = sg * 32u + lane;
   const uint q_h = kv_h * uint(GQA) + sg;
+__TREE_DECL__
 
   // 16-byte aligned TG staging (0 B centroid LUT SRAM!):
   //   STAGE_BLKS=1 (D=256, C=4): kc_u4: 512 B, vc_u4: 512 B, ks: 32 B, vs: 32 B => 1,088 B (1.06 KB).
@@ -851,7 +935,7 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
   //   complete blocks: [0 .. complete_blks), strictly disjoint from incomplete tail
   //   incomplete tail: [complete_blks * COMPRESS .. q_end)
   const int q_end = past_len + int(q_idx) + 1;
-  const int complete_blks = q_end / COMPRESS;
+__COMPLETE_BLKS__
   const int n_iter = (HAS_SPARSE == 1) ? k_sel : complete_blks;
   const int b_start = (int(sp) * n_iter) / SPLITS;
   const int b_end = ((int(sp) + 1) * n_iter) / SPLITS;
@@ -900,6 +984,7 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
       // 4-token block online-softmax in log2 domain (1 alpha exp2 + 1 rescale per 4 tokens).
       int t = 0;
       for (; t + 4 <= COMPRESS; t += 4) {
+__SB1_BLK4_VIS__
         float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
         MLX_MTL_PRAGMA_UNROLL
         for (int b = 0; b < NB; ++b) {
@@ -917,19 +1002,7 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
           dot2 = metal::fma(metal::fma(qa[b], kTq4Centroids[bk2 & 0x0Fu], qb[b] * kTq4Centroids[bk2 >> 4]), sk2, dot2);
           dot3 = metal::fma(metal::fma(qa[b], kTq4Centroids[bk3 & 0x0Fu], qb[b] * kTq4Centroids[bk3 >> 4]), sk3, dot3);
         }
-        const float d0 = metal::simd_sum(dot0) * scale_log2;
-        const float d1 = metal::simd_sum(dot1) * scale_log2;
-        const float d2 = metal::simd_sum(dot2) * scale_log2;
-        const float d3 = metal::simd_sum(dot3) * scale_log2;
-        const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));
-        const float new_m = metal::max(m, m4);
-        const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - new_m);
-        const float p0 = metal::fast::exp2(d0 - new_m);
-        const float p1 = metal::fast::exp2(d1 - new_m);
-        const float p2 = metal::fast::exp2(d2 - new_m);
-        const float p3 = metal::fast::exp2(d3 - new_m);
-        l = l * alpha + (p0 + p1 + p2 + p3);
-        m = new_m;
+__BLK4_FAST_SM__
         MLX_MTL_PRAGMA_UNROLL
         for (int b = 0; b < NB; ++b) {
           const size_t v_off = size_t(b) * 32u + size_t(lane);
@@ -954,6 +1027,7 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
         }
       }
       for (; t < COMPRESS; ++t) {
+__SB1_BLK1_SKIP__
         float dot = 0.0f;
         MLX_MTL_PRAGMA_UNROLL
         for (int b = 0; b < NB; ++b) {
@@ -1047,6 +1121,7 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
 
       int t = 0;
       for (; t + 4 <= n_toks; t += 4) {
+__SBN_BLK4_VIS__
         float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
         MLX_MTL_PRAGMA_UNROLL
         for (int b = 0; b < NB; ++b) {
@@ -1064,19 +1139,7 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
           dot2 = metal::fma(metal::fma(qa[b], kTq4Centroids[bk2 & 0x0Fu], qb[b] * kTq4Centroids[bk2 >> 4]), sk2, dot2);
           dot3 = metal::fma(metal::fma(qa[b], kTq4Centroids[bk3 & 0x0Fu], qb[b] * kTq4Centroids[bk3 >> 4]), sk3, dot3);
         }
-        const float d0 = metal::simd_sum(dot0) * scale_log2;
-        const float d1 = metal::simd_sum(dot1) * scale_log2;
-        const float d2 = metal::simd_sum(dot2) * scale_log2;
-        const float d3 = metal::simd_sum(dot3) * scale_log2;
-        const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));
-        const float new_m = metal::max(m, m4);
-        const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - new_m);
-        const float p0 = metal::fast::exp2(d0 - new_m);
-        const float p1 = metal::fast::exp2(d1 - new_m);
-        const float p2 = metal::fast::exp2(d2 - new_m);
-        const float p3 = metal::fast::exp2(d3 - new_m);
-        l = l * alpha + (p0 + p1 + p2 + p3);
-        m = new_m;
+__BLK4_FAST_SM__
         MLX_MTL_PRAGMA_UNROLL
         for (int b = 0; b < NB; ++b) {
           const size_t v_off = size_t(b) * 32u + size_t(lane);
@@ -1101,6 +1164,7 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
         }
       }
       for (; t < n_toks; ++t) {
+__SBN_BLK1_SKIP__
         float dot = 0.0f;
         MLX_MTL_PRAGMA_UNROLL
         for (int b = 0; b < NB; ++b) {
@@ -1127,10 +1191,49 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
   }
 
   // Last split handles the exact causal incomplete tail [complete_blks * COMPRESS .. q_end).
-  if (int(sp) == SPLITS - 1) {
-    const int tail_start = complete_blks * COMPRESS;
-    const int tail_len = q_end - tail_start;
-    if (tail_len > 0) {
+__FAST_TAIL_BLOCK__
+
+  if (SPLITS == 1) {
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const uint h_q = uint(q_shape[1]);
+    const size_t gate_base = (size_t(q_idx) * size_t(h_q) + size_t(q_h)) * size_t(D);
+    device T* op = (HAS_GATE == 1)
+        ? (out_direct + gate_base)
+        : (out_direct + (size_t(q_h) * size_t(l_q) + size_t(q_idx)) * size_t(D));
+    MLX_MTL_PRAGMA_UNROLL
+    for (int b = 0; b < NB; ++b) {
+      float a = acca[b] * inv_l;
+      float bv = accb[b] * inv_l;
+      tq4_fwht64(a, bv, lane);
+      const uint g0 = uint(b) * 64u + lane * 2u;
+      float oa = a * tq4_sign(g0);
+      float ob = bv * tq4_sign(g0 + 1u);
+      if (HAS_GATE == 1) {
+        oa *= tq4_sigmoid_f32(float(gate[gate_base + g0]));
+        ob *= tq4_sigmoid_f32(float(gate[gate_base + g0 + 1u]));
+      }
+      op[g0] = static_cast<T>(oa);
+      op[g0 + 1u] = static_cast<T>(ob);
+    }
+  } else {
+    const size_t slot = (size_t(q_h) * size_t(l_q) + size_t(q_idx)) * size_t(SPLITS) + size_t(sp);
+    device float* po = part_o + slot * size_t(D);
+    MLX_MTL_PRAGMA_UNROLL
+    for (int b = 0; b < NB; ++b) {
+      const uint g0 = uint(b) * 64u + lane * 2u;
+      po[g0] = acca[b];
+      po[g0 + 1u] = accb[b];
+    }
+    if (lane == 0u) {
+      part_m[slot] = m;
+      part_l[slot] = l;
+    }
+  }
+"""
+
+
+def _make_tq4_attn_p1_fast_source(has_tree: bool = False) -> str:
+    fast_tail_stage = r"""
       if (STAGE_BLKS == 1 && kv_u32_ok && U32_PER_BLK == 128u) {
         const uint tail_u32 = uint(tail_len) * uint(U32_PER_TOK);
         if (tid < tail_u32) {
@@ -1175,8 +1278,8 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
         vs[idx] = vs_head[idx_s];
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      for (int t = 0; t < tail_len; ++t) {
+    """
+    fast_tail_step = r"""
         float dot = 0.0f;
         MLX_MTL_PRAGMA_UNROLL
         for (int b = 0; b < NB; ++b) {
@@ -1197,47 +1300,93 @@ _TQ4_ATTN_P1_FAST_SRC = r"""
           acca[b] = metal::fma(acca[b], alpha, ps * kTq4Centroids[bv & 0x0Fu]);
           accb[b] = metal::fma(accb[b], alpha, ps * kTq4Centroids[bv >> 4]);
         }
-      }
-    }
-  }
-
-  if (SPLITS == 1) {
-    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    const uint h_q = uint(q_shape[1]);
-    const size_t gate_base = (size_t(q_idx) * size_t(h_q) + size_t(q_h)) * size_t(D);
-    device T* op = (HAS_GATE == 1)
-        ? (out_direct + gate_base)
-        : (out_direct + (size_t(q_h) * size_t(l_q) + size_t(q_idx)) * size_t(D));
-    MLX_MTL_PRAGMA_UNROLL
-    for (int b = 0; b < NB; ++b) {
-      float a = acca[b] * inv_l;
-      float bv = accb[b] * inv_l;
-      tq4_fwht64(a, bv, lane);
-      const uint g0 = uint(b) * 64u + lane * 2u;
-      float oa = a * tq4_sign(g0);
-      float ob = bv * tq4_sign(g0 + 1u);
-      if (HAS_GATE == 1) {
-        oa *= tq4_sigmoid_f32(float(gate[gate_base + g0]));
-        ob *= tq4_sigmoid_f32(float(gate[gate_base + g0 + 1u]));
-      }
-      op[g0] = static_cast<T>(oa);
-      op[g0 + 1u] = static_cast<T>(ob);
-    }
-  } else {
-    const size_t slot = (size_t(q_h) * size_t(l_q) + size_t(q_idx)) * size_t(SPLITS) + size_t(sp);
-    device float* po = part_o + slot * size_t(D);
-    MLX_MTL_PRAGMA_UNROLL
-    for (int b = 0; b < NB; ++b) {
-      const uint g0 = uint(b) * 64u + lane * 2u;
-      po[g0] = acca[b];
-      po[g0 + 1u] = accb[b];
-    }
-    if (lane == 0u) {
-      part_m[slot] = m;
-      part_l[slot] = l;
-    }
-  }
-"""
+    """
+    if has_tree:
+        tree_decl = "  const uint q_tmask = tree_mask[q_idx];"
+        # All `complete_blks = past_len / COMPRESS` blocks lie strictly `< past_len` (100% visible!),
+        # keeping the hot 4-token block inner loop completely branch-free with zero extra registers;
+        # only the short tail `[complete_blks * COMPRESS, q_end)` checks `q_tmask`.
+        complete_blks = "  const int complete_blks = past_len / COMPRESS;"
+        sb1_blk4_vis = ""
+        sb1_blk1_skip = ""
+        sbn_blk4_vis = ""
+        sbn_blk1_skip = ""
+        blk4_fast_sm = (
+            "        const float d0 = metal::simd_sum(dot0) * scale_log2;\n"
+            "        const float d1 = metal::simd_sum(dot1) * scale_log2;\n"
+            "        const float d2 = metal::simd_sum(dot2) * scale_log2;\n"
+            "        const float d3 = metal::simd_sum(dot3) * scale_log2;\n"
+            "        const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));\n"
+            "        const float new_m = metal::max(m, m4);\n"
+            "        const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - new_m);\n"
+            "        const float p0 = metal::fast::exp2(d0 - new_m);\n"
+            "        const float p1 = metal::fast::exp2(d1 - new_m);\n"
+            "        const float p2 = metal::fast::exp2(d2 - new_m);\n"
+            "        const float p3 = metal::fast::exp2(d3 - new_m);\n"
+            "        l = l * alpha + (p0 + p1 + p2 + p3);\n"
+            "        m = new_m;"
+        )
+        fast_tail_block = (
+            "  if (int(sp) == SPLITS - 1) {\n"
+            "    const int tail_start_all = complete_blks * COMPRESS;\n"
+            "    const int tail_len_all = q_end - tail_start_all;\n"
+            "    for (int t_off = 0; t_off < tail_len_all; t_off += COMPRESS) {\n"
+            "      const int tail_start = tail_start_all + t_off;\n"
+            "      const int tail_len = metal::min(COMPRESS, tail_len_all - t_off);\n"
+            + fast_tail_stage
+            + "      for (int t = 0; t < tail_len; ++t) {\n"
+            "        const int tpos = tail_start + t;\n"
+            "        if (tpos >= past_len && ((uint(tpos - past_len) >= 32u) || (((q_tmask >> uint(tpos - past_len)) & 1u) == 0u))) continue;\n"
+            + fast_tail_step
+            + "      }\n"
+            "      threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "    }\n"
+            "  }"
+        )
+    else:
+        tree_decl = ""
+        complete_blks = "  const int complete_blks = q_end / COMPRESS;"
+        sb1_blk4_vis = ""
+        sb1_blk1_skip = ""
+        sbn_blk4_vis = ""
+        sbn_blk1_skip = ""
+        blk4_fast_sm = (
+            "        const float d0 = metal::simd_sum(dot0) * scale_log2;\n"
+            "        const float d1 = metal::simd_sum(dot1) * scale_log2;\n"
+            "        const float d2 = metal::simd_sum(dot2) * scale_log2;\n"
+            "        const float d3 = metal::simd_sum(dot3) * scale_log2;\n"
+            "        const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));\n"
+            "        const float new_m = metal::max(m, m4);\n"
+            "        const float alpha = (m == -INFINITY) ? 0.0f : metal::fast::exp2(m - new_m);\n"
+            "        const float p0 = metal::fast::exp2(d0 - new_m);\n"
+            "        const float p1 = metal::fast::exp2(d1 - new_m);\n"
+            "        const float p2 = metal::fast::exp2(d2 - new_m);\n"
+            "        const float p3 = metal::fast::exp2(d3 - new_m);\n"
+            "        l = l * alpha + (p0 + p1 + p2 + p3);\n"
+            "        m = new_m;"
+        )
+        fast_tail_block = (
+            "  if (int(sp) == SPLITS - 1) {\n"
+            "    const int tail_start = complete_blks * COMPRESS;\n"
+            "    const int tail_len = q_end - tail_start;\n"
+            "    if (tail_len > 0) {\n"
+            + fast_tail_stage
+            + "      for (int t = 0; t < tail_len; ++t) {\n"
+            + fast_tail_step
+            + "      }\n"
+            "    }\n"
+            "  }"
+        )
+    return (
+        _TQ4_ATTN_P1_FAST_TEMPLATE.replace("__TREE_DECL__", tree_decl)
+        .replace("__COMPLETE_BLKS__", complete_blks)
+        .replace("__SB1_BLK4_VIS__", sb1_blk4_vis)
+        .replace("__SB1_BLK1_SKIP__", sb1_blk1_skip)
+        .replace("__SBN_BLK4_VIS__", sbn_blk4_vis)
+        .replace("__SBN_BLK1_SKIP__", sbn_blk1_skip)
+        .replace("__BLK4_FAST_SM__", blk4_fast_sm)
+        .replace("__FAST_TAIL_BLOCK__", fast_tail_block)
+    )
 
 # Fast Pass 2 (COASTLINE_TQ4_FAST_ATTN=1):
 # Combines log2-domain splits with `metal::fast::exp2`, applies ONE inverse H_64 +
@@ -1291,22 +1440,25 @@ _TQ4_ATTN_P2_FAST_SRC = r"""
 
 
 @functools.lru_cache(maxsize=None)
-def _get_tq4_attn_p1_fast_kernel():
+def _get_tq4_attn_p1_fast_kernel(has_tree: bool = False):
+    in_names = [
+        "q",
+        "k_codes",
+        "k_scales",
+        "v_codes",
+        "v_scales",
+        "top_blocks",
+        "gate",
+        "params",
+        "scale_arr",
+    ]
+    if has_tree:
+        in_names.append("tree_mask")
     return mx.fast.metal_kernel(
-        name="qwen4_tq4_attn_p1_fast",
-        input_names=[
-            "q",
-            "k_codes",
-            "k_scales",
-            "v_codes",
-            "v_scales",
-            "top_blocks",
-            "gate",
-            "params",
-            "scale_arr",
-        ],
+        name="qwen4_tq4_attn_p1_fast_tree" if has_tree else "qwen4_tq4_attn_p1_fast",
+        input_names=in_names,
         output_names=["out_direct", "part_o", "part_m", "part_l"],
-        source=_TQ4_ATTN_P1_FAST_SRC,
+        source=_make_tq4_attn_p1_fast_source(has_tree=has_tree),
         header=_TQ4_HEADER,
         ensure_row_contiguous=True,
     )
@@ -1380,6 +1532,38 @@ def _apply_gate_fallback(attn: mx.array, gate: mx.array, out_dtype: mx.Dtype) ->
     return (flat.astype(mx.float32) * mx.sigmoid(g_flat.astype(mx.float32))).astype(out_dtype)
 
 
+def _normalize_tq4_tree_mask(tree_mask: Union[mx.array, Sequence[int]], l_q: int) -> mx.array:
+    """Validate and normalize `[L_q]` (or `[1, L_q]`) tree ancestor bitmask to contiguous `uint32`."""
+    if not isinstance(tree_mask, mx.array):
+        seq = [int(x) for x in tree_mask]
+        if len(seq) != l_q:
+            raise ValueError(f"tree_mask length must be {l_q}, got {len(seq)}")
+        return mx.array(seq, dtype=mx.uint32)
+    tm = tree_mask
+    if tm.ndim == 2 and int(tm.shape[0]) == 1:
+        tm = tm[0]
+    if tm.ndim != 1 or int(tm.shape[0]) != l_q:
+        raise ValueError(f"tree_mask must have shape ({l_q},) or (1, {l_q}), got {tree_mask.shape}")
+    return mx.contiguous(tm if tm.dtype == mx.uint32 else tm.astype(mx.uint32))
+
+
+def _build_tq4_tree_bool_mask(
+    tree_mask_u32: mx.array,
+    past_len: int,
+    l_q: int,
+    kv_len: int,
+) -> mx.array:
+    """Build exact `(1, 1, L_q, kv_len)` boolean visibility mask for tree-masked causal attention."""
+    q_abs = mx.arange(past_len, past_len + l_q, dtype=mx.int32)[:, None]
+    k_pos = mx.arange(kv_len, dtype=mx.int32)[None, :]
+    in_past = k_pos < past_len
+    rel = mx.maximum(mx.zeros_like(k_pos), k_pos - past_len)
+    in_tree_range = (k_pos >= past_len) & (k_pos <= q_abs) & (rel < 32)
+    rel_u32 = mx.minimum(rel, mx.array(31, dtype=mx.int32)).astype(mx.uint32)
+    bit_set = ((tree_mask_u32[:, None] >> rel_u32) & mx.array(1, dtype=mx.uint32)) != 0
+    return (in_past | (in_tree_range & bit_set))[None, None, :, :]
+
+
 def tq4_qsa_attention(
     queries: mx.array,
     k_codes: mx.array,
@@ -1392,13 +1576,15 @@ def tq4_qsa_attention(
     top_blocks: Optional[mx.array] = None,
     compress_ratio: int = 4,
     gate: Optional[mx.array] = None,
+    tree_mask: Optional[Union[mx.array, Sequence[int]]] = None,
 ) -> mx.array:
     """Fused Hadamard-domain GQA-8 attention directly over packed Block-H64 TQ4 KV buffers.
 
     When `COASTLINE_TQ4_FAST_ATTN=1` (default), uses 4-block (16-token) staged loading
     (4.3 KB TG SRAM <= 8 KB on G13, 4x fewer barriers), coalesced 128-bit `uint4` / 32-bit
-    `uint` TG copies, `metal::fast::exp2`, higher decode `SPLITS=16`, and optional fused
-    `output * sigmoid(gate)` epilogue (both `SPLITS == 1` and Pass 2 `SPLITS > 1`).
+    `uint` TG copies, `metal::fast::exp2`, higher decode `SPLITS=16`, optional fused
+    `output * sigmoid(gate)` epilogue (both `SPLITS == 1` and Pass 2 `SPLITS > 1`), and
+    optional `[L_q]` 16-bit ancestor bitmask `tree_mask` for `tpos >= past_len`.
 
     Args:
       queries:        `(1, h_q, L_q, D)` BF16/FP16/FP32 (`h_q == 8 * h_kv`, `D % 64 == 0`;
@@ -1414,6 +1600,8 @@ def tq4_qsa_attention(
       gate:           Optional `(1, L_q, h_q * D)` or `(1, L_q, h_q, D)` output gate tensor.
                       When provided, fuses `attn * sigmoid(gate)` and returns contiguous
                       `(1, L_q, h_q * D)` directly (instead of `(1, h_q, L_q, D)`).
+      tree_mask:      Optional `(L_q,)` uint32/int32 16-bit ancestor bitmask for `tpos >= past_len`
+                      (`((tree_mask[q_idx] >> (tpos - past_len)) & 1u) != 0u`). Zero overhead when `None`.
     """
     if queries.ndim != 4 or int(queries.shape[0]) != 1:
         raise ValueError(f"tq4_qsa_attention requires queries shape (1, h_q, L_q, D), got {queries.shape}")
@@ -1456,6 +1644,9 @@ def tq4_qsa_attention(
 
     if l_q == 0:
         return mx.zeros((1, 0, h_q * d) if has_gate else (1, h_q, 0, d), dtype=dt)
+
+    has_tree = tree_mask is not None
+    tm_arg = _normalize_tq4_tree_mask(tree_mask, l_q) if tree_mask is not None else None
 
     if top_blocks is not None:
         tb = top_blocks
@@ -1502,19 +1693,22 @@ def tq4_qsa_attention(
         po_shape = (h_q, l_q, splits, d) if splits > 1 else (1,)
         pm_shape = (h_q, l_q, splits) if splits > 1 else (1,)
 
-        k_p1 = _get_tq4_attn_p1_fast_kernel()
+        k_p1 = _get_tq4_attn_p1_fast_kernel(has_tree=has_tree)
+        p1_inputs = [
+            queries,
+            k_codes,
+            k_scales,
+            v_codes,
+            v_scales,
+            tb_arg,
+            gate_arg,
+            p1_params,
+            scale_arr,
+        ]
+        if tm_arg is not None:
+            p1_inputs.append(tm_arg)
         p1 = k_p1(
-            inputs=[
-                queries,
-                k_codes,
-                k_scales,
-                v_codes,
-                v_scales,
-                tb_arg,
-                gate_arg,
-                p1_params,
-                scale_arr,
-            ],
+            inputs=p1_inputs,
             template=[
                 ("T", dt),
                 ("TG", gate_arg.dtype),
@@ -1563,18 +1757,21 @@ def tq4_qsa_attention(
     po_shape = (h_q, l_q, splits, d) if splits > 1 else (1,)
     pm_shape = (h_q, l_q, splits) if splits > 1 else (1,)
 
-    k_p1 = _get_tq4_attn_p1_kernel()
+    k_p1 = _get_tq4_attn_p1_kernel(has_tree=has_tree)
+    p1_inputs = [
+        queries,
+        k_codes,
+        k_scales,
+        v_codes,
+        v_scales,
+        tb_arg,
+        p1_params,
+        scale_arr,
+    ]
+    if tm_arg is not None:
+        p1_inputs.append(tm_arg)
     p1 = k_p1(
-        inputs=[
-            queries,
-            k_codes,
-            k_scales,
-            v_codes,
-            v_scales,
-            tb_arg,
-            p1_params,
-            scale_arr,
-        ],
+        inputs=p1_inputs,
         template=[
             ("T", dt),
             ("D", d),
@@ -2166,11 +2363,12 @@ def _build_sparse_qsa_bool_mask(
     l_q: int,
     kv_len: int,
     compress_ratio: int,
+    tree_mask_u32: Optional[mx.array] = None,
 ) -> mx.array:
-    """Build exact sparse causal boolean mask `(B, 1, L_q, kv_len)` from `top_blocks`.
+    """Build exact sparse causal boolean mask `(B, 1, L_q, kv_len)` from `top_blocks` (+ optional tree).
 
-    Honors complete selected blocks `< (past_len + q_idx + 1) // compress_ratio` plus each
-    query's own incomplete causal tail `[complete_blks * compress_ratio .. past_len + q_idx]`.
+    Honors complete selected blocks `< (past_len + q_idx + 1) // compress_ratio` (or `< past_len // compress_ratio`
+    when `tree_mask_u32 is not None`) plus each query's own incomplete causal tail.
     """
     tb = top_blocks
     if tb.ndim == 4 and int(tb.shape[1]) == 1:
@@ -2188,7 +2386,10 @@ def _build_sparse_qsa_bool_mask(
     tb_i32 = tb.astype(mx.int32)
 
     q_abs = mx.arange(past_len, past_len + l_q, dtype=mx.int32)[:, None]
-    complete_blks = (q_abs + 1) // comp
+    if tree_mask_u32 is not None:
+        complete_blks = mx.full((l_q, 1), past_len // comp, dtype=mx.int32)
+    else:
+        complete_blks = (q_abs + 1) // comp
     n_blocks = kv_len // comp
     k_pos = mx.arange(kv_len, dtype=mx.int32)[None, :]
 
@@ -2208,7 +2409,10 @@ def _build_sparse_qsa_bool_mask(
 
     tail_mask = (k_pos >= complete_blks * comp) & (k_pos <= q_abs)
     causal_mask = (tok_mask | tail_mask[None, :, :]) & (k_pos <= q_abs)[None, :, :]
-    return causal_mask[:, None, :, :]
+    out_mask = causal_mask[:, None, :, :]
+    if tree_mask_u32 is not None:
+        out_mask = out_mask & _build_tq4_tree_bool_mask(tree_mask_u32, past_len, l_q, kv_len)
+    return out_mask
 
 
 # ==============================================================================
@@ -2426,6 +2630,56 @@ class TQ4KVCache:
         v_unp = tq4_unpack(self.v_codes[..., :end, :], self.v_scales[..., :end, :], out_dtype=out_dtype)
         return k_unp, v_unp
 
+    def compact_commit(
+        self,
+        past_len: int,
+        commit_indices: Sequence[int],
+        verify_len: int,
+    ) -> None:
+        """Compact TQ4 buffers along strictly-ascending `commit_indices` and set `offset = past_len + keep`.
+
+        Moves `[..., past_len + idx[i], :]` -> `[..., past_len + i, :]` for `k_codes`, `k_scales`,
+        `v_codes`, and `v_scales`. Fast no-op copy when `commit_indices == list(range(keep))`.
+        """
+        past = int(past_len)
+        vlen = int(verify_len)
+        indices = [int(idx) for idx in commit_indices]
+        keep = len(indices)
+        if past < 0 or vlen < 0:
+            raise ValueError(f"Invalid past_len={past} or verify_len={vlen}")
+        for i, idx in enumerate(indices):
+            if idx < 0 or idx >= vlen:
+                raise ValueError(
+                    f"commit_indices[{i}]={idx} out of range [0, {vlen})"
+                )
+            if i > 0 and idx <= indices[i - 1]:
+                raise ValueError(f"commit_indices must be strictly ascending, got {indices}")
+
+        if keep == 0:
+            self.offset = past
+            return
+
+        if self.k_codes is None:
+            raise ValueError("TQ4KVCache is empty; cannot compact_commit non-empty commit_indices")
+        assert self.k_scales is not None and self.v_codes is not None and self.v_scales is not None
+        cap = int(self.k_codes.shape[2])
+        if past + indices[-1] >= cap:
+            raise ValueError(
+                f"commit_indices[-1]={indices[-1]} with past_len={past} exceeds capacity {cap}"
+            )
+
+        first_diff = next((i for i, idx in enumerate(indices) if idx != i), keep)
+        if first_diff < keep:
+            src_pos = mx.array([past + idx for idx in indices[first_diff:]], dtype=mx.int32)
+            dst_start = past + first_diff
+            dst_end = past + keep
+            self.k_codes[..., dst_start:dst_end, :] = mx.take(self.k_codes, src_pos, axis=2)
+            self.k_scales[..., dst_start:dst_end, :] = mx.take(self.k_scales, src_pos, axis=2)
+            self.v_codes[..., dst_start:dst_end, :] = mx.take(self.v_codes, src_pos, axis=2)
+            self.v_scales[..., dst_start:dst_end, :] = mx.take(self.v_scales, src_pos, axis=2)
+
+        self.offset = past + keep
+
     def quantized_sdpa(
         self,
         queries: mx.array,
@@ -2437,36 +2691,40 @@ class TQ4KVCache:
         raw_kv: Optional[Tuple[mx.array, mx.array]] = None,
         past_len: Optional[int] = None,
         gate: Optional[mx.array] = None,
+        tree_mask: Optional[Union[mx.array, Sequence[int]]] = None,
     ) -> mx.array:
         """Compute attention using fast-paths over TQ4 buffers or raw cold-prefill KV.
 
         Fast-path 1 (cold prefill, zero overhead):
-          When `raw_kv is not None and past_len == 0 and L_q > 8` and
+          When `raw_kv is not None and past_len == 0 and L_q > 8 and tree_mask is None` and
           `COASTLINE_TQ4_EXACT_COLD_PARITY=0` (default), runs `_sdpa_prefill_maybe_fused`
           directly on `raw_kv` (honoring `top_blocks` via an exact sparse boolean mask if passed).
-        Fast-path 2 (fused Hadamard-domain Metal decode / verify / short multi-turn packed prefill):
+        Fast-path 2 (fused Hadamard-domain Metal decode / verify / tree verify / short multi-turn packed prefill):
           When `B == 1, h_q == 16, h_kv == 2, D == 256` and mask is causal/None or
-          `top_blocks` is provided, runs `tq4_qsa_attention` directly on packed 4-bit buffers
-          for `L_q <= 8` AND (when `COASTLINE_TQ4_PACKED_PREFILL=1`) for short multi-turn prefill
-          (`past_len > 0, 8 < L_q <= 64`) whenever `top_blocks is not None` or dense `128 <= kL <= 2048`.
+          `top_blocks`/`tree_mask` is provided, runs `tq4_qsa_attention` directly on packed 4-bit buffers
+          for `L_q <= 8` (or `L_q <= 16` with `tree_mask`) AND (when `COASTLINE_TQ4_PACKED_PREFILL=1`)
+          for short multi-turn prefill (`past_len > 0, 8 < L_q <= 64`) whenever `top_blocks is not None`
+          or dense `128 <= kL <= 2048`.
           When `gate` is provided, fuses `attn * sigmoid(gate)` and returns `(1, L_q, h_q * D)`.
-        Fast-path 3 (P0.1 sparse prefill `L_q > 8` outside `packed_prefill_ok`):
+        Fast-path 3 (P0.1 sparse prefill `L_q > 8` outside `packed_prefill_ok`, non-tree):
           Never silently discards `top_blocks`! Routes standard Qwen4 QSA geometry (`B=1, 16Q/2KV,
           D=256, compress_ratio=4`) to zero-unpack `tq4_qsa_attention_mma` when
           `COASTLINE_TQ4_MMA_PREFILL=1` (default), or applies the exact sparse boolean mask over
           `fetch_unpacked` + `_sdpa_prefill_maybe_fused` otherwise.
         Fallback (dense prefill / arbitrary mask / non-standard geometry):
           Unpacks active TQ4 KV to `queries.dtype` and runs `_sdpa_prefill_maybe_fused`
-          (always building an exact sparse boolean mask if `top_blocks is not None`).
+          (always building an exact sparse/tree boolean mask if `top_blocks` or `tree_mask` is not None).
         """
         l_q = int(queries.shape[2])
         eff_past_len = (self.offset - l_q) if past_len is None else int(past_len)
+        tm_u32 = _normalize_tq4_tree_mask(tree_mask, l_q) if tree_mask is not None else None
 
-        # Fast-path 1: Cold prefill directly over unquantized raw_kv (unless exact TQ4 cold parity requested)
+        # Fast-path 1: Cold prefill directly over unquantized raw_kv (unless exact TQ4 cold parity or tree requested)
         if (
             raw_kv is not None
             and eff_past_len == 0
             and l_q > 8
+            and tm_u32 is None
             and not tq4_exact_cold_parity_enabled()
         ):
             eff_mask = (
@@ -2481,11 +2739,12 @@ class TQ4KVCache:
             )
             return _apply_gate_fallback(out, gate, queries.dtype) if gate is not None else out
 
-        # Fast-path 2: Fused Hadamard-domain Metal TQ4 attention (decode, verify, and short multi-turn packed prefill)
+        # Fast-path 2: Fused Hadamard-domain Metal TQ4 attention (decode, verify, tree verify, short multi-turn packed prefill)
         mask_ok = (
             mask is None
             or (isinstance(mask, str) and mask == "causal")
             or top_blocks is not None
+            or tm_u32 is not None
         )
         total_kv = eff_past_len + l_q
         std_tq4_geom = (
@@ -2506,7 +2765,8 @@ class TQ4KVCache:
             and eff_past_len > 0
             and (top_blocks is not None or (128 <= total_kv <= 2048))
         )
-        if std_tq4_geom and (l_q <= 8 or packed_prefill_ok) and mask_ok:
+        tree_verify_ok = tm_u32 is not None and l_q <= 16
+        if std_tq4_geom and (l_q <= 8 or tree_verify_ok or packed_prefill_ok) and mask_ok:
             assert (
                 self.k_codes is not None
                 and self.k_scales is not None
@@ -2524,12 +2784,18 @@ class TQ4KVCache:
                 top_blocks=top_blocks,
                 compress_ratio=compress_ratio,
                 gate=gate,
+                tree_mask=tm_u32,
             )
 
         # Fast-path 3 (P0.1): Sparse prefill (`top_blocks is not None`, `L_q > 8`, outside `packed_prefill_ok`).
         # NEVER silently discard `top_blocks`!
         if top_blocks is not None and l_q > 8:
-            if _should_use_tq4_mma_prefill(total_kv) and std_tq4_geom and int(compress_ratio) == 4:
+            if (
+                tm_u32 is None
+                and _should_use_tq4_mma_prefill(total_kv)
+                and std_tq4_geom
+                and int(compress_ratio) == 4
+            ):
                 assert (
                     self.k_codes is not None
                     and self.k_scales is not None
@@ -2550,22 +2816,33 @@ class TQ4KVCache:
                 )
             keys, values = self.fetch_unpacked(out_dtype=queries.dtype)
             sparse_mask = _build_sparse_qsa_bool_mask(
-                top_blocks, eff_past_len, l_q, int(keys.shape[2]), compress_ratio
+                top_blocks,
+                eff_past_len,
+                l_q,
+                int(keys.shape[2]),
+                compress_ratio,
+                tree_mask_u32=tm_u32,
             )
             out = _sdpa_prefill_maybe_fused(
                 queries, keys, values, scale=scale, mask=sparse_mask
             )
             return _apply_gate_fallback(out, gate, queries.dtype) if gate is not None else out
 
-        # Fallback: unpack active KV and run MLX SDPA (still honoring `top_blocks` if non-standard geometry)
+        # Fallback: unpack active KV and run MLX SDPA (still honoring `top_blocks` and `tree_mask` if non-standard geometry)
         keys, values = self.fetch_unpacked(out_dtype=queries.dtype)
-        eff_mask = (
-            _build_sparse_qsa_bool_mask(
-                top_blocks, eff_past_len, l_q, int(keys.shape[2]), compress_ratio
+        if top_blocks is not None:
+            eff_mask = _build_sparse_qsa_bool_mask(
+                top_blocks,
+                eff_past_len,
+                l_q,
+                int(keys.shape[2]),
+                compress_ratio,
+                tree_mask_u32=tm_u32,
             )
-            if top_blocks is not None
-            else mask
-        )
+        elif tm_u32 is not None:
+            eff_mask = _build_tq4_tree_bool_mask(tm_u32, eff_past_len, l_q, int(keys.shape[2]))
+        else:
+            eff_mask = mask
         out = _sdpa_prefill_maybe_fused(
             queries, keys, values, scale=scale, mask=eff_mask
         )

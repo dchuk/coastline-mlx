@@ -819,6 +819,268 @@ def reconstruct_ple_conv_state(
     )
 
 
+def _normalize_ple_parents(
+    parents: Union[mx.array, np.ndarray, Sequence[int]],
+    expected_len: int,
+) -> mx.array:
+    if isinstance(parents, mx.array):
+        arr = parents[0] if (parents.ndim == 2 and int(parents.shape[0]) == 1) else parents
+        if arr.ndim != 1 or int(arr.shape[0]) != expected_len:
+            raise ValueError(f"Expected parents shape ({expected_len},), got {parents.shape}")
+        return mx.contiguous(arr if arr.dtype == mx.int32 else arr.astype(mx.int32))
+    arr_np = np.asarray(parents, dtype=np.int32).reshape(-1)
+    if int(arr_np.shape[0]) != expected_len:
+        raise ValueError(f"Expected parents length {expected_len}, got {arr_np.shape[0]}")
+    return mx.array(arr_np, dtype=mx.int32)
+
+
+@functools.lru_cache(maxsize=2)
+def _get_ple_conv_tree_kernel(add_res: bool):
+    """Zero-SRAM 1-launch dilated causal tree PLE conv1d (`k=4, d=3, state_len=9`) + SiLU + tail."""
+    out_stmt = (
+        "out[idx] = static_cast<T>(static_cast<float>(hidden[idx]) + static_cast<float>(ple));"
+        if add_res
+        else "out[idx] = ple;"
+    )
+    source = f"""
+        constexpr uint STATE_LEN = 9u;
+        const uint c = thread_position_in_grid.x;
+        const uint t = thread_position_in_grid.y;
+        const uint b = thread_position_in_grid.z;
+        const uint B_LEN = uint(normed_shape[0]);
+        const uint T_LEN = uint(normed_shape[1]);
+        const uint CH = uint(normed_shape[2]);
+        if (c >= CH || t >= T_LEN || b >= B_LEN) {{
+            return;
+        }}
+        const size_t c_sz = size_t(CH);
+        auto st_b = state + size_t(b) * size_t(STATE_LEN) * c_sz;
+        auto nm_b = normed + size_t(b) * size_t(T_LEN) * c_sz;
+        auto w_c = weight + size_t(c) * 4u;
+
+        // Walk `parents` backward up to 9 hops to resolve exact dilated tree taps (9, 6, 3, 0).
+        int cur = int(t);
+        int depth_in_tree = 0;
+        int a3 = -1;
+        int a6 = -1;
+        int a9 = -1;
+        for (int hop = 1; hop <= 9; ++hop) {{
+            if (cur >= 0) {{
+                cur = int(parents[cur]);
+                if (cur >= 0) {{
+                    depth_in_tree = hop;
+                    if (hop == 3) {{
+                        a3 = cur;
+                    }} else if (hop == 6) {{
+                        a6 = cur;
+                    }} else if (hop == 9) {{
+                        a9 = cur;
+                    }}
+                }}
+            }}
+        }}
+
+        const float x0 = static_cast<float>(
+            (a9 >= 0) ? nm_b[size_t(a9) * c_sz + size_t(c)]
+                      : st_b[size_t(depth_in_tree) * c_sz + size_t(c)]
+        );
+        const float x1 = static_cast<float>(
+            (a6 >= 0) ? nm_b[size_t(a6) * c_sz + size_t(c)]
+                      : st_b[size_t(depth_in_tree + 3) * c_sz + size_t(c)]
+        );
+        const float x2 = static_cast<float>(
+            (a3 >= 0) ? nm_b[size_t(a3) * c_sz + size_t(c)]
+                      : st_b[size_t(depth_in_tree + 6) * c_sz + size_t(c)]
+        );
+        const float x3 = static_cast<float>(nm_b[size_t(t) * c_sz + size_t(c)]);
+
+        float acc = metal::fma(x0, static_cast<float>(w_c[0]), 0.0f);
+        acc = metal::fma(x1, static_cast<float>(w_c[1]), acc);
+        acc = metal::fma(x2, static_cast<float>(w_c[2]), acc);
+        acc = metal::fma(x3, static_cast<float>(w_c[3]), acc);
+
+        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(acc)));
+        const float sig = (acc < 0.0f) ? y : (1.0f - y);
+        const T sv = static_cast<T>(acc * sig);
+
+        const size_t idx = (size_t(b) * size_t(T_LEN) + size_t(t)) * c_sz + size_t(c);
+        const T ple = static_cast<T>(static_cast<float>(gated[idx]) + static_cast<float>(sv));
+        {out_stmt}
+    """
+    in_names = ["state", "normed", "weight", "gated", "parents"]
+    if add_res:
+        in_names.append("hidden")
+    return mx.fast.metal_kernel(
+        name=f"qwen4_ple_conv_tree_{'res' if add_res else 'nores'}",
+        input_names=in_names,
+        output_names=["out"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
+def _ple_conv_tree_reference(
+    gated: mx.array,
+    normed: mx.array,
+    conv_state: mx.array,
+    conv_w: mx.array,
+    parents_i32: mx.array,
+    hidden_in: Optional[mx.array],
+) -> mx.array:
+    """Exact pure-MLX dilated tree PLE conv1d (`k=4, d=3, state_len=9`) fallback."""
+    T = int(normed.shape[1])
+    io_dtype = normed.dtype
+    p_list = [int(x) for x in parents_i32.tolist()]
+    st_f = conv_state.astype(mx.float32)
+    nm_f = normed.astype(mx.float32)
+    w_f = conv_w.astype(mx.float32)
+
+    accs = []
+    for t in range(T):
+        cur = t
+        depth_in_tree = 0
+        a3 = a6 = a9 = -1
+        for hop in range(1, 10):
+            if cur >= 0:
+                cur = p_list[cur]
+                if cur >= 0:
+                    depth_in_tree = hop
+                    if hop == 3:
+                        a3 = cur
+                    elif hop == 6:
+                        a6 = cur
+                    elif hop == 9:
+                        a9 = cur
+        x0 = nm_f[:, a9, :] if a9 >= 0 else st_f[:, depth_in_tree, :]
+        x1 = nm_f[:, a6, :] if a6 >= 0 else st_f[:, depth_in_tree + 3, :]
+        x2 = nm_f[:, a3, :] if a3 >= 0 else st_f[:, depth_in_tree + 6, :]
+        x3 = nm_f[:, t, :]
+        accs.append(x0 * w_f[:, 0] + x1 * w_f[:, 1] + x2 * w_f[:, 2] + x3 * w_f[:, 3])
+
+    acc = mx.stack(accs, axis=1)
+    silu_conv = (acc * mx.sigmoid(acc)).astype(io_dtype)
+    ple = (gated.astype(mx.float32) + silu_conv.astype(mx.float32)).astype(io_dtype)
+    if hidden_in is not None:
+        return (hidden_in.astype(mx.float32) + ple.astype(mx.float32)).astype(io_dtype)
+    return ple
+
+
+def fused_ple_conv_tree(
+    gated: mx.array,
+    normed: mx.array,
+    conv_state: Optional[mx.array],
+    conv_w: mx.array,
+    parents: Union[mx.array, np.ndarray, Sequence[int]],
+    *,
+    hidden_in: Optional[mx.array] = None,
+) -> mx.array:
+    """1-launch dilated depthwise causal tree PLE conv1d (`k=4, d=3, state_len=9`) + SiLU + optional residual.
+
+    Walks `parents` backward 3/6/9 hops along the speculative tree for each token `t`,
+    falling back seamlessly to `conv_state` whenever `depth < hop`. Does NOT overwrite
+    `conv_state` so tree verification is zero-clobber; pair with `reconstruct_ple_conv_state_tree`
+    to commit the winning path's 9-step `conv_state`.
+    """
+    if gated.ndim != 3 or normed.ndim != 3:
+        raise ValueError(f"Expected 3D gated and normed; got {gated.shape}, {normed.shape}")
+    if gated.shape != normed.shape:
+        raise ValueError(f"gated shape {gated.shape} does not match normed shape {normed.shape}")
+    B, T, C = int(normed.shape[0]), int(normed.shape[1]), int(normed.shape[2])
+    io_dtype = normed.dtype
+    g_in = gated if gated.dtype == io_dtype else gated.astype(io_dtype)
+    nm_in = normed
+    if conv_state is None:
+        st_in = mx.zeros((B, _PLE_CONV_STATE_LEN, C), dtype=io_dtype)
+    else:
+        if conv_state.shape != (B, _PLE_CONV_STATE_LEN, C):
+            raise ValueError(
+                f"Expected conv_state shape {(B, _PLE_CONV_STATE_LEN, C)}, got {conv_state.shape}"
+            )
+        st_in = conv_state if conv_state.dtype == io_dtype else conv_state.astype(io_dtype)
+
+    w_2d = _normalize_ple_conv_weight(conv_w, C)
+    if w_2d.dtype != io_dtype:
+        w_2d = w_2d.astype(io_dtype)
+
+    parents_i32 = _normalize_ple_parents(parents, T)
+
+    h_in: Optional[mx.array] = None
+    if hidden_in is not None:
+        if hidden_in.shape != (B, T, C):
+            raise ValueError(f"Expected hidden_in shape {(B, T, C)}, got {hidden_in.shape}")
+        h_in = hidden_in if hidden_in.dtype == io_dtype else hidden_in.astype(io_dtype)
+
+    if B == 0 or T == 0:
+        return mx.zeros((B, T, C), dtype=io_dtype)
+
+    if (
+        not ple_all_t_enabled()
+        or not _metal_gpu_active()
+        or io_dtype not in _SUPPORTED_FLOAT_DTYPES
+        or B > _MAX_GRID_DIM
+        or T > _MAX_GRID_DIM
+    ):
+        return _ple_conv_tree_reference(g_in, nm_in, st_in, w_2d, parents_i32, h_in)
+
+    add_res = h_in is not None
+    kernel = _get_ple_conv_tree_kernel(add_res)
+    if C >= 256:
+        tg_x = 256
+    else:
+        tg_x = max(32, ((C + 31) // 32) * 32)
+    grid_x = ((C + tg_x - 1) // tg_x) * tg_x
+
+    inputs = [st_in, nm_in, w_2d, g_in, parents_i32]
+    if add_res:
+        assert h_in is not None
+        inputs.append(h_in)
+
+    return kernel(
+        inputs=inputs,
+        template=[("T", io_dtype)],
+        grid=(grid_x, T, B),
+        threadgroup=(tg_x, 1, 1),
+        output_shapes=[(B, T, C)],
+        output_dtypes=[io_dtype],
+    )[0]
+
+
+def reconstruct_ple_conv_state_tree(
+    prev_state: Optional[mx.array],
+    gated_normed: mx.array,
+    commit_indices: Sequence[int],
+    state_len: int = _PLE_CONV_STATE_LEN,
+) -> mx.array:
+    """Extract exact `[B, state_len, C]` post-commit PLE `conv_state` for winning tree path `commit_indices`."""
+    s_len = int(state_len)
+    if gated_normed.ndim != 3:
+        raise ValueError(f"Expected 3D gated_normed [B, T, C], got {gated_normed.shape}")
+    B, T, C = int(gated_normed.shape[0]), int(gated_normed.shape[1]), int(gated_normed.shape[2])
+    indices = [int(i) for i in commit_indices]
+    keep = len(indices)
+    for pos_i, idx in enumerate(indices):
+        if idx < 0 or idx >= T:
+            raise ValueError(f"commit_indices[{pos_i}]={idx} out of range [0, {T})")
+        if pos_i > 0 and idx <= indices[pos_i - 1]:
+            raise ValueError(f"commit_indices must be strictly ascending, got {indices}")
+
+    if prev_state is None:
+        prev_st = mx.zeros((B, s_len, C), dtype=gated_normed.dtype)
+    else:
+        if prev_state.shape != (B, s_len, C):
+            raise ValueError(f"Expected prev_state shape {(B, s_len, C)}, got {prev_state.shape}")
+        prev_st = prev_state if prev_state.dtype == gated_normed.dtype else prev_state.astype(gated_normed.dtype)
+
+    if keep == 0:
+        return mx.contiguous(prev_st)
+    if keep >= s_len:
+        tail_idx = mx.array(indices[keep - s_len :], dtype=mx.int32)
+        return mx.contiguous(mx.take(gated_normed, tail_idx, axis=1))
+    idx_mx = mx.array(indices, dtype=mx.int32)
+    kept = mx.take(gated_normed, idx_mx, axis=1)
+    return mx.contiguous(mx.concatenate([prev_st[:, keep:s_len, :], kept], axis=1))
+
+
 # ==============================================================================
 # 3. Fused All-T GPU N-Gram ID Hash Kernel (Zero GPU->CPU Sync, O(1) EOS Scan)
 # ==============================================================================
@@ -1256,10 +1518,12 @@ __all__ = [
     "can_use_ple_mix_all_t",
     "fused_ngram_ids_gpu_all_t",
     "fused_ple_conv_all_t",
+    "fused_ple_conv_tree",
     "fused_ple_mix_all_t",
     "gpu_ngram_all_t_enabled",
     "ple_all_t_enabled",
     "ple_mix_metal_enabled",
     "reconstruct_ngram_ctx",
     "reconstruct_ple_conv_state",
+    "reconstruct_ple_conv_state_tree",
 ]

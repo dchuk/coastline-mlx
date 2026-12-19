@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import gc
 import hmac
+import inspect
 import json
+import math
 import os
+import random
 import threading
 import time
 import uuid
@@ -14,9 +17,13 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Callable, Dict, Generator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
+import numpy as np
+
 from coastline_mlx.reclaim import (
+    GIB,
     MemoryBudget,
     MemoryPressureError,
     MemoryPressureLevel,
@@ -24,7 +31,50 @@ from coastline_mlx.reclaim import (
     configure_mlx_cb_env,
     configure_mlx_memory_limits,
     current_footprint_bytes,
+    get_metal_working_set_bytes,
 )
+
+try:
+    from coastline_mlx.reclaim import (  # type: ignore[attr-defined]
+        MidPrefillMemoryPressureError,
+        check_mid_prefill_pressure,
+    )
+except ImportError:
+
+    class MidPrefillMemoryPressureError(MemoryPressureError):  # type: ignore[no-redef]
+        """Raised when mid-prefill memory pressure remains Hard after active reclaim."""
+
+    def check_mid_prefill_pressure(  # type: ignore[misc]
+        manager: MemoryPressureManager,
+        *,
+        hot_pool: Any = None,
+        disk_cache: Any = None,
+        token_cache: Any = None,
+        extra_checkpoints: Optional[List[Any]] = None,
+    ) -> MemoryPressureLevel:
+        level = manager.evaluate()
+        if level == MemoryPressureLevel.OK:
+            return level
+        if isinstance(extra_checkpoints, list) and len(extra_checkpoints) > 1:
+            del extra_checkpoints[:-1]
+        manager.reclaim(
+            hot_pool=hot_pool,
+            disk_cache=disk_cache,
+            token_cache=token_cache,
+            hard=(level == MemoryPressureLevel.HARD),
+        )
+        after = manager.evaluate()
+        if after == MemoryPressureLevel.HARD:
+            _, _, obs = manager.measure()
+            raise MidPrefillMemoryPressureError(
+                f"Prefill aborted under hard memory pressure ({obs / float(GIB):.2f} GiB / "
+                f"{manager.budget.ceiling_gb:.2f} GiB ceiling); retry shortly.",
+                observed_bytes=obs,
+                ceiling_bytes=manager.budget.ceiling_bytes,
+                retry_after_secs=manager.retry_after_secs,
+            )
+        return after
+
 
 # Tune MLX Metal command-buffer env vars strictly before MLX initializes Metal.
 configure_mlx_cb_env()
@@ -36,6 +86,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
+from coastline_mlx.constraints import (
+    ConstraintValidationError,
+    ResolvedConstraint,
+    ThinkStep,
+    TwoPhaseConstrainedDecoder,
+    resolve_anthropic_constraint,
+    resolve_openai_constraint,
+)
 from coastline_mlx.inkling2 import (
     CoastlineInkling2Drafter,
     CoastlineInkling2Model,
@@ -50,6 +108,7 @@ from coastline_mlx.mtp import (
     CoastlineMTPDrafter,
     MTPStateHandle,
     SpeculativeStats,
+    StreamStep,
     speculative_stream_generate,
     stream_generate_tokens,
 )
@@ -62,6 +121,31 @@ from coastline_mlx.qwen4 import (
     warmup_qwen4_engine,
 )
 from coastline_mlx.rad1 import CrossRequestSessionIndex
+
+try:
+    from coastline_mlx.qwen4.session import (  # type: ignore[attr-defined]
+        prune_extra_checkpoints as _prune_extra_checkpoints,
+    )
+except ImportError:
+
+    def _prune_extra_checkpoints(  # type: ignore[misc]
+        extra_checkpoints: List[Any],
+        max_keep: Optional[int] = None,
+    ) -> int:
+        if max_keep is None:
+            return 0
+        k = max(0, int(max_keep))
+        n = len(extra_checkpoints)
+        if k == 0:
+            extra_checkpoints.clear()
+            return n
+        if n <= k:
+            return 0
+        drop_end = n - (k - 1)
+        dropped = drop_end - 1
+        if dropped > 0:
+            del extra_checkpoints[1:drop_end]
+        return dropped
 from coastline_mlx.runtime_qos import (
     CPUPreramp,
     get_shared_cpu_preramp,
@@ -188,6 +272,134 @@ DEFAULT_CORS_ORIGIN_REGEX: str = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\
 
 class _PrefillCancelled(Exception):
     """Internal sentinel raised from prefill_progress_cb to abort prefill cooperatively."""
+
+
+def _is_tool_choice_none(tool_choice: Any) -> bool:
+    """Return True if `tool_choice` disables tools (`"none"` or `{"type": "none"}`)."""
+    if isinstance(tool_choice, str):
+        return tool_choice.strip().lower() == "none"
+    if isinstance(tool_choice, Mapping):
+        t = tool_choice.get("type")
+        return isinstance(t, str) and t.strip().lower() == "none"
+    return False
+
+
+def _callable_supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if kwarg in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+def _model_forward_last_logits(model: Any, tok_2d: mx.array, cache: Any) -> mx.array:
+    """Run one forward call on any Coastline or mock model and return the final-position `[V]` logits."""
+    try:
+        out = model(tok_2d, cache=cache, last_only=True)
+    except TypeError:
+        try:
+            out = model(tok_2d, cache=cache)
+        except TypeError:
+            out = model(tok_2d)
+    if isinstance(out, tuple):
+        out = out[0]
+    if hasattr(out, "ndim"):
+        if out.ndim == 3:
+            return out[0, -1, :]
+        if out.ndim == 2:
+            return out[-1, :]
+    return out
+
+
+def _sample_logits_1d_excluding_ids(
+    logits_1d: Any,
+    exclude_ids: Set[int],
+    *,
+    temp: float = 0.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    min_p: float = 0.0,
+    presence_penalty: float = 0.0,
+    seen_tokens: Optional[Set[int]] = None,
+    rng: Optional[Any] = None,
+) -> int:
+    """Sample one token from a `[V]` logits vector with `exclude_ids` masked to `-inf`."""
+    if isinstance(logits_1d, (np.ndarray, list, tuple)):
+        row = np.asarray(logits_1d, dtype=np.float32).reshape(-1).copy()
+    else:
+        arr = logits_1d.reshape(-1).astype(mx.float32)
+        mx.eval(arr)
+        row = np.asarray(arr, dtype=np.float32).copy()
+
+    vocab = int(row.shape[0])
+    if vocab <= 0:
+        return 0
+    if vocab == 248320:
+        row[248077:] = -np.inf
+    for eid in exclude_ids:
+        if 0 <= int(eid) < vocab:
+            row[int(eid)] = -np.inf
+
+    pen = float(presence_penalty or 0.0)
+    if pen != 0.0 and seen_tokens:
+        for tid in seen_tokens:
+            if 0 <= int(tid) < vocab and math.isfinite(float(row[int(tid)])):
+                row[int(tid)] -= pen
+
+    finite_idx = np.flatnonzero(np.isfinite(row))
+    if finite_idx.size == 0:
+        return 0
+
+    if float(temp) <= 0.0:
+        best_pos = int(np.argmax(row[finite_idx]))
+        return int(finite_idx[best_pos])
+
+    vals = row[finite_idx]
+    tk = max(0, int(top_k))
+    if 0 < tk < vals.size:
+        top_part = np.argpartition(vals, -tk)[-tk:]
+        finite_idx = finite_idx[top_part]
+        vals = vals[top_part]
+
+    order = np.argsort(-vals, kind="stable")
+    finite_idx = finite_idx[order]
+    vals = vals[order]
+
+    eff_t = max(float(temp), 1e-5)
+    shifted = (vals - float(vals[0])) / eff_t
+    weights = np.exp(np.maximum(shifted, -80.0))
+    total = float(np.sum(weights))
+    if total <= 0.0 or not math.isfinite(total):
+        return int(finite_idx[0])
+    probs = weights / total
+
+    eff_min_p = max(0.0, float(min_p or 0.0))
+    if 0.0 < eff_min_p < 1.0:
+        keep_mask = probs >= (eff_min_p * float(probs[0]))
+        if np.any(keep_mask):
+            finite_idx = finite_idx[keep_mask]
+            probs = probs[keep_mask]
+            probs = probs / float(np.sum(probs))
+
+    tp = float(top_p)
+    if 0.0 < tp < 1.0:
+        cum = np.cumsum(probs)
+        hits = np.flatnonzero(cum >= tp)
+        keep_n = int(hits[0]) + 1 if hits.size > 0 else int(probs.size)
+        keep_n = max(1, keep_n)
+        finite_idx = finite_idx[:keep_n]
+        probs = probs[:keep_n]
+        probs = probs / float(np.sum(probs))
+
+    u = float(rng.random()) if (rng is not None and hasattr(rng, "random")) else random.random()
+    acc = 0.0
+    for idx_val, p in zip(finite_idx.tolist(), probs.tolist()):
+        acc += float(p)
+        if u < acc:
+            return int(idx_val)
+    return int(finite_idx[-1])
 
 
 def _resolve_max_cache_gb(
@@ -442,10 +654,13 @@ class ChatCompletionRequest(BaseModel):
     model: Optional[str] = None
     messages: List[ChatMessage]
     tools: Optional[List[Dict[str, Any]]] = None
-    tool_choice: Optional[Union[str, Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+    parallel_tool_calls: Optional[bool] = None
+    response_format: Optional[Any] = None
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     top_p: float = Field(default=0.95, gt=0.0, le=1.0)
     top_k: int = Field(default=20, ge=0)
+    min_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, ge=1)
     max_completion_tokens: Optional[int] = Field(default=None, ge=1)
@@ -479,6 +694,8 @@ class ChatCompletionRequest(BaseModel):
         if d.get("presence_penalty") is None:
             eb_pp = extra.get("presence_penalty")
             d["presence_penalty"] = 0.0 if eb_pp is None else eb_pp
+        if d.get("min_p") is None and extra.get("min_p") is not None:
+            d["min_p"] = extra.get("min_p")
         raw_top_k = d.get("top_k")
         if raw_top_k is None:
             eb_tk = extra.get("top_k")
@@ -524,6 +741,7 @@ class CompletionRequest(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     top_p: float = Field(default=0.95, gt=0.0, le=1.0)
     top_k: int = Field(default=20, ge=0)
+    min_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     presence_penalty: float = Field(default=0.0, ge=-2.0, le=2.0)
     max_tokens: int = Field(default=512, ge=1)
     stop: Optional[Union[str, List[str]]] = None
@@ -585,7 +803,7 @@ class AnthropicMessagesRequest(BaseModel):
     messages: List[Dict[str, Any]]
     system: Optional[Union[str, List[Dict[str, Any]]]] = None
     tools: Optional[List[Dict[str, Any]]] = None
-    tool_choice: Optional[Dict[str, Any]] = None
+    tool_choice: Optional[Any] = None
     max_tokens: int = Field(default=1024, ge=1)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     top_p: Optional[float] = Field(default=None, gt=0.0, le=1.0)
@@ -878,11 +1096,14 @@ class CoastlineEngine:
         self._disk_cache: Optional[WarmDiskCache] = None
         if session_cache and supports_session and disk_cache_dir:
             fp = compute_model_fingerprint(self.model, model_id=self.model_id)
-            self._disk_cache = WarmDiskCache(
-                disk_cache_dir,
-                fingerprint=fp,
-                max_disk_bytes=int(max(0.1, float(max_disk_gb)) * (1024**3)),
-            )
+            disk_kwargs: Dict[str, Any] = {
+                "fingerprint": fp,
+                "max_disk_bytes": int(max(0.1, float(max_disk_gb)) * (1024**3)),
+            }
+            default_pending_fn = getattr(WarmDiskCache, "default_max_pending_bytes", None)
+            if callable(default_pending_fn):
+                disk_kwargs["max_pending_bytes"] = int(default_pending_fn())
+            self._disk_cache = WarmDiskCache(disk_cache_dir, **disk_kwargs)
         # Inkling-2-Mini local-ring checkpoints hold ~168 MB via COW; default to 2 in RAM
         # while Qwen4/Loyal/Qwen3.8 scale slots, checkpoints, and RAM byte budget by host RAM tier.
         eff_max_checkpoints: Optional[int] = (
@@ -1241,7 +1462,7 @@ class CoastlineEngine:
         norm = apply_preserve_thinking(norm, eff_preserve_thinking)
 
         eff_tools: Optional[List[Dict[str, Any]]] = None
-        if not (isinstance(tool_choice, str) and tool_choice.strip().lower() == "none"):
+        if not _is_tool_choice_none(tool_choice):
             eff_tools = normalize_tool_schemas(tools)
 
         if hasattr(self.tokenizer, "apply_chat_template") and getattr(
@@ -1503,6 +1724,7 @@ class CoastlineEngine:
         thinking: Any = None,
         extra_body: Optional[Mapping[str, Any]] = None,
         periodic_interval: Optional[int] = None,
+        working_set_bytes: Optional[int] = None,
     ) -> List[int]:
         """Compute high-value Warm Start prefix checkpoint offsets for `prompt_ids`.
 
@@ -1546,9 +1768,7 @@ class CoastlineEngine:
                     sys_prefix.append(m)
                 else:
                     break
-            has_tools = bool(tools) and not (
-                isinstance(tool_choice, str) and tool_choice.strip().lower() == "none"
-            )
+            has_tools = bool(tools) and not _is_tool_choice_none(tool_choice)
             if (sys_prefix and len(sys_prefix) < len(messages)) or has_tools:
                 try:
                     probe_msgs = list(sys_prefix) + [
@@ -1613,7 +1833,15 @@ class CoastlineEngine:
                     except Exception:
                         pass
 
-        # 2. Coarse interior checkpoints aligned with prefill chunks across the full prompt
+        # 2. Coarse interior checkpoints aligned with prefill chunks across the full prompt.
+        # On tight unified-memory Macs (`ws < 20 GiB`), suppress non-root interior checkpoints
+        # so multi-chunk prefills don't accumulate extra ~72 MiB GDN snapshots mid-prefill.
+        ws_bytes = (
+            int(working_set_bytes)
+            if working_set_bytes is not None
+            else get_metal_working_set_bytes()
+        )
+        suppress_interior = (periodic_interval is None) and (0 < ws_bytes < 20 * GIB)
         if periodic_interval is not None:
             interval = max(256, int(periodic_interval))
             off = interval
@@ -1623,7 +1851,7 @@ class CoastlineEngine:
                     cps.add(off)
                     added_periodic += 1
                 off += interval
-        elif max_cp >= 2048:
+        elif not suppress_interior and max_cp >= 2048:
             # Long prompts (>= 2048 tokens): place coarse interior checkpoints every 2048 tokens
             # up to 16K (exact multiple of both 512 and 1024 prefill chunk sizes), then stride
             # 4096 up to 32K and 8192 beyond so dynamic tails never force cold prefill from 0.
@@ -1639,7 +1867,7 @@ class CoastlineEngine:
                     off += 4096
                 else:
                     off += 8192
-        else:
+        elif not suppress_interior:
             interval = max(512, int(self._prefill_chunk_size()))
             off = interval
             added_periodic = 0
@@ -1803,6 +2031,7 @@ class CoastlineEngine:
 
                     eval_qwen4_cache(acquired.cache)
                     if end in cp_set:
+                        max_extra_cps = self._resolve_max_extra_checkpoints()
                         if self.is_inkling2:
                             if self._disk_cache is not None or getattr(self._session_pool, "_disk_cache", None) is not None:
                                 self._session_pool.persist_prefix(target_ids[:end], acquired.cache)
@@ -1825,6 +2054,17 @@ class CoastlineEngine:
                                 else None
                             )
                             extra_checkpoints.append((cp_snap, cp_ring))
+                            if max_extra_cps is not None:
+                                _prune_extra_checkpoints(
+                                    extra_checkpoints, max_keep=max_extra_cps
+                                )
+                    check_mid_prefill_pressure(
+                        self._get_memory_manager(),
+                        hot_pool=self._session_pool,
+                        disk_cache=self._disk_cache,
+                        token_cache=self.__dict__.get("_token_cache"),
+                        extra_checkpoints=extra_checkpoints,
+                    )
                     pos = end
                     progress_cb(pos - prefix_len, uncached_len, time.perf_counter() - t0)
                 mx.synchronize()
@@ -1910,6 +2150,54 @@ class CoastlineEngine:
                 if self._active_cancel_event is ev:
                     self._active_cancel_event = None
 
+    def _resolve_max_extra_checkpoints(self) -> Optional[int]:
+        pool = self._session_pool
+        if pool is not None:
+            mc = getattr(pool, "max_checkpoints", None)
+            if isinstance(mc, int) and mc >= 0:
+                return mc
+        ws = get_metal_working_set_bytes()
+        if 0 < ws < 20 * GIB:
+            return 1
+        return None
+
+    def _call_make_step_iter(
+        self,
+        prompt_ids: List[int],
+        *,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        min_p: float,
+        presence_penalty: float,
+        acquired: Any,
+        state_out: Optional[Dict[str, Any]],
+        checkpoint_offsets: Optional[Sequence[int]],
+        progress_cb: Optional[Callable[[int, int, float], None]],
+        max_extra_checkpoints: Optional[int],
+    ) -> Any:
+        kw: Dict[str, Any] = {
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
+            "presence_penalty": presence_penalty,
+            "acquired": acquired,
+            "state_out": state_out,
+            "checkpoint_offsets": checkpoint_offsets,
+            "progress_cb": progress_cb,
+        }
+        if type(self)._make_step_iter is CoastlineEngine._make_step_iter:
+            kw["min_p"] = min_p
+            kw["max_extra_checkpoints"] = max_extra_checkpoints
+        else:
+            if _callable_supports_kwarg(self._make_step_iter, "min_p"):
+                kw["min_p"] = min_p
+            if _callable_supports_kwarg(self._make_step_iter, "max_extra_checkpoints"):
+                kw["max_extra_checkpoints"] = max_extra_checkpoints
+        return self._make_step_iter(prompt_ids, **kw)
+
     def _make_step_iter(
         self,
         prompt_ids: List[int],
@@ -1923,7 +2211,10 @@ class CoastlineEngine:
         state_out: Optional[Dict[str, Any]],
         checkpoint_offsets: Optional[Sequence[int]],
         progress_cb: Optional[Callable[[int, int, float], None]],
+        min_p: float = 0.0,
+        max_extra_checkpoints: Optional[int] = None,
     ) -> Any:
+        eff_min_p = float(min_p or 0.0)
         if self.is_inkling2:
             has_disk = self._disk_cache is not None or (
                 self._session_pool is not None
@@ -1937,6 +2228,13 @@ class CoastlineEngine:
             if isinstance(self.drafter, CoastlineInkling2Drafter):
                 istats = Inkling2SpecStats()
                 k_d = min(max(int(self.mtp_steps), 1), 6)
+                extra_kw: Dict[str, Any] = {}
+                if eff_min_p > 0.0 and _callable_supports_kwarg(speculative_stream_generate_inkling2, "min_p"):
+                    extra_kw["min_p"] = eff_min_p
+                if max_extra_checkpoints is not None and _callable_supports_kwarg(
+                    speculative_stream_generate_inkling2, "max_extra_checkpoints"
+                ):
+                    extra_kw["max_extra_checkpoints"] = max_extra_checkpoints
                 return speculative_stream_generate_inkling2(
                     self.model,
                     self.drafter,
@@ -1962,7 +2260,15 @@ class CoastlineEngine:
                     persist_prefix_fn=persist_fn,
                     prefill_progress_cb=progress_cb,
                     stats_out=istats,
+                    **extra_kw,
                 )
+            extra_kw = {}
+            if eff_min_p > 0.0 and _callable_supports_kwarg(stream_generate_inkling2, "min_p"):
+                extra_kw["min_p"] = eff_min_p
+            if max_extra_checkpoints is not None and _callable_supports_kwarg(
+                stream_generate_inkling2, "max_extra_checkpoints"
+            ):
+                extra_kw["max_extra_checkpoints"] = max_extra_checkpoints
             return stream_generate_inkling2(
                 self.model,
                 prompt_ids,
@@ -1977,10 +2283,20 @@ class CoastlineEngine:
                 checkpoint_offsets=checkpoint_offsets,
                 persist_prefix_fn=persist_fn,
                 prefill_progress_cb=progress_cb,
+                **extra_kw,
             )
         eff_presence = float(presence_penalty or 0.0)
         if isinstance(self.drafter, CoastlineQwen4DFlashDrafter):
             dstats = DFlashSpecStats()
+            extra_kw = {}
+            if eff_min_p > 0.0 and _callable_supports_kwarg(
+                speculative_stream_generate_qwen4_dflash, "min_p"
+            ):
+                extra_kw["min_p"] = eff_min_p
+            if max_extra_checkpoints is not None and _callable_supports_kwarg(
+                speculative_stream_generate_qwen4_dflash, "max_extra_checkpoints"
+            ):
+                extra_kw["max_extra_checkpoints"] = max_extra_checkpoints
             return speculative_stream_generate_qwen4_dflash(
                 self.model,
                 self.drafter,
@@ -2001,9 +2317,17 @@ class CoastlineEngine:
                 cache_state_out=state_out,
                 prefill_progress_cb=progress_cb,
                 stats_out=dstats,
+                **extra_kw,
             )
         if self.drafter is not None:
             stats = SpeculativeStats()
+            extra_kw = {}
+            if eff_min_p > 0.0 and _callable_supports_kwarg(speculative_stream_generate, "min_p"):
+                extra_kw["min_p"] = eff_min_p
+            if max_extra_checkpoints is not None and _callable_supports_kwarg(
+                speculative_stream_generate, "max_extra_checkpoints"
+            ):
+                extra_kw["max_extra_checkpoints"] = max_extra_checkpoints
             return speculative_stream_generate(
                 self.model,
                 self.drafter,
@@ -2029,7 +2353,15 @@ class CoastlineEngine:
                 cache_state_out=state_out,
                 prefill_progress_cb=progress_cb,
                 stats_out=stats,
+                **extra_kw,
             )
+        extra_kw = {}
+        if eff_min_p > 0.0 and _callable_supports_kwarg(stream_generate_tokens, "min_p"):
+            extra_kw["min_p"] = eff_min_p
+        if max_extra_checkpoints is not None and _callable_supports_kwarg(
+            stream_generate_tokens, "max_extra_checkpoints"
+        ):
+            extra_kw["max_extra_checkpoints"] = max_extra_checkpoints
         return stream_generate_tokens(
             self.model,
             prompt_ids,
@@ -2044,7 +2376,202 @@ class CoastlineEngine:
             checkpoint_offsets=checkpoint_offsets,
             cache_state_out=state_out,
             prefill_progress_cb=progress_cb,
+            **extra_kw,
         )
+
+    def _prefill_to_last_logits(
+        self,
+        prompt_ids: List[int],
+        *,
+        acquired: Any,
+        state_out: Optional[Dict[str, Any]],
+        checkpoint_offsets: Optional[Sequence[int]],
+        progress_cb: Optional[Callable[[int, int, float], None]],
+        max_extra_checkpoints: Optional[int],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[Any, int, Any, Optional[Any], List[Tuple[Any, Optional[Any]]], float]:
+        """Prefill `prompt_ids` from `acquired.prefix_len` and return `(cache, prefix_len, last_logits_1d, post_prefill_snap, extra_checkpoints, prompt_tps)`."""
+        from coastline_mlx.qwen4.session import eval_qwen4_cache, snapshot_qwen4_cache
+
+        total_prompt = len(prompt_ids)
+        if acquired is not None and acquired.cache is not None:
+            cache = acquired.cache
+            prefix_len = int(acquired.prefix_len)
+        else:
+            cache = self.model.make_cache() if hasattr(self.model, "make_cache") else None
+            prefix_len = 0
+
+        if prefix_len >= total_prompt:
+            prefix_len = max(0, total_prompt - 1)
+
+        suffix_len = max(total_prompt - prefix_len, 1)
+        chunk_step = self._prefill_chunk_size()
+        cp_set = {
+            int(off)
+            for off in (checkpoint_offsets or ())
+            if prefix_len < int(off) < total_prompt
+        }
+        cp_sorted = sorted(cp_set)
+        extra_checkpoints: List[Tuple[Any, Optional[Any]]] = []
+        if state_out is not None:
+            state_out["extra_checkpoints"] = extra_checkpoints
+
+        arr = mx.array(prompt_ids, dtype=mx.int32)
+        t0 = time.perf_counter()
+        pos = prefix_len
+        while pos < total_prompt - 1:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _PrefillCancelled()
+            end = min(pos + chunk_step, total_prompt - 1)
+            for cp_off in cp_sorted:
+                if pos < cp_off < end:
+                    end = cp_off
+                    break
+            chunk = arr[pos:end]
+            if hasattr(self.model, "forward_hidden"):
+                try:
+                    self.model.forward_hidden(chunk[None, :], cache=cache, last_only=True)
+                except TypeError:
+                    self.model.forward_hidden(chunk[None, :], cache=cache)
+            else:
+                _model_forward_last_logits(self.model, chunk[None, :], cache)
+            if cache is not None:
+                try:
+                    eval_qwen4_cache(cache)
+                except Exception:
+                    pass
+            if end in cp_set and state_out is not None and cache is not None:
+                try:
+                    cp_snap = snapshot_qwen4_cache(cache)
+                    extra_checkpoints.append((cp_snap, None))
+                    if max_extra_checkpoints is not None:
+                        _prune_extra_checkpoints(
+                            extra_checkpoints, max_keep=max_extra_checkpoints
+                        )
+                except Exception:
+                    pass
+            pos = end
+            if progress_cb is not None:
+                progress_cb(pos - prefix_len, suffix_len, time.perf_counter() - t0)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise _PrefillCancelled()
+        last_chunk = arr[pos:total_prompt]
+        logits_1d = _model_forward_last_logits(self.model, last_chunk[None, :], cache)
+        if not isinstance(logits_1d, (np.ndarray, list, tuple)):
+            mx.eval(logits_1d)
+        post_prefill_snap: Optional[Any] = None
+        if state_out is not None and cache is not None:
+            try:
+                post_prefill_snap = snapshot_qwen4_cache(cache)
+            except Exception:
+                post_prefill_snap = None
+        prefill_sec = max(time.perf_counter() - t0, 1e-9)
+        prompt_tps = suffix_len / prefill_sec
+        if progress_cb is not None:
+            progress_cb(suffix_len, suffix_len, prefill_sec)
+        return cache, prefix_len, logits_1d, post_prefill_snap, extra_checkpoints, prompt_tps
+
+    def _constrained_step_iter(
+        self,
+        prompt_ids: List[int],
+        *,
+        decoder: TwoPhaseConstrainedDecoder,
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        min_p: float,
+        presence_penalty: float,
+        seen_tokens: Set[int],
+        rng: Optional[random.Random],
+        acquired: Any,
+        state_out: Optional[Dict[str, Any]],
+        checkpoint_offsets: Optional[Sequence[int]],
+        progress_cb: Optional[Callable[[int, int, float], None]],
+        max_extra_checkpoints: Optional[int],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Generator[StreamStep, None, None]:
+        """Single-token exact grammar-constrained streaming generator using `TwoPhaseConstrainedDecoder`."""
+        total_prompt = len(prompt_ids)
+        ingested_gen_tokens: List[int] = []
+        cache: Any = None
+        prefix_len = 0
+        post_prefill_snap: Optional[Any] = None
+        extra_checkpoints: List[Tuple[Any, Optional[Any]]] = []
+
+        try:
+            (
+                cache,
+                prefix_len,
+                logits_1d,
+                post_prefill_snap,
+                extra_checkpoints,
+                prompt_tps,
+            ) = self._prefill_to_last_logits(
+                prompt_ids,
+                acquired=acquired,
+                state_out=state_out,
+                checkpoint_offsets=checkpoint_offsets,
+                progress_cb=progress_cb,
+                max_extra_checkpoints=max_extra_checkpoints,
+                cancel_event=cancel_event,
+            )
+
+            t_gen_start = time.perf_counter()
+            for n in range(int(max_tokens)):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                tok_id = int(
+                    decoder.constrain_and_sample(
+                        logits_1d,
+                        temp=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        min_p=min_p,
+                        presence_penalty=presence_penalty,
+                        seen_tokens=seen_tokens if presence_penalty != 0.0 else None,
+                        rng=rng,
+                    )
+                )
+                decoder.advance_token(tok_id)
+                if presence_penalty != 0.0:
+                    seen_tokens.add(tok_id)
+                gen_count = n + 1
+                gen_sec = max(time.perf_counter() - t_gen_start, 1e-9)
+                gen_tps = (gen_count - 1) / gen_sec if gen_count > 1 else 0.0
+
+                yield StreamStep(
+                    token=tok_id,
+                    prompt_tokens=total_prompt,
+                    generation_tokens=gen_count,
+                    prompt_tps=prompt_tps,
+                    generation_tps=gen_tps,
+                    peak_memory_gb=_get_peak_memory_gb(),
+                )
+
+                if tok_id in self.eos_token_ids:
+                    break
+                if n + 1 < int(max_tokens):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    tok_arr = mx.array([[tok_id]], dtype=mx.int32)
+                    logits_1d = _model_forward_last_logits(self.model, tok_arr, cache)
+                    if not isinstance(logits_1d, (np.ndarray, list, tuple)):
+                        mx.eval(logits_1d)
+                    ingested_gen_tokens.append(tok_id)
+        finally:
+            if state_out is not None:
+                state_out["cache"] = cache
+                state_out["prefix_len"] = prefix_len
+                state_out["prompt_tokens"] = total_prompt
+                state_out["ingested_gen_tokens"] = list(ingested_gen_tokens)
+                if cache is not None and hasattr(cache, "offset"):
+                    state_out["cache_offset"] = int(cache.offset)
+                if post_prefill_snap is not None:
+                    state_out["post_prefill_snap"] = post_prefill_snap
+                if extra_checkpoints:
+                    state_out["extra_checkpoints"] = list(extra_checkpoints)
 
     def _generate_sync(
         self,
@@ -2057,17 +2584,22 @@ class CoastlineEngine:
         stop_strings: List[str],
         seed: Optional[int],
         presence_penalty: float = 0.0,
+        min_p: float = 0.0,
         cancel_event: Optional[threading.Event] = None,
         structured_chat: bool = False,
         starts_in_thinking: bool = False,
         parse_tools: bool = False,
         param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+        declared_tools: Optional[Sequence[Any]] = None,
+        constraint: Optional[ResolvedConstraint] = None,
         checkpoint_offsets: Optional[Sequence[int]] = None,
         thinking_budget_tokens: Optional[int] = None,
         answer_room_tokens: Optional[int] = None,
     ) -> Generator[GenerationDelta, None, None]:
+        rng: Optional[random.Random] = None
         if seed is not None:
             mx.random.seed(int(seed))
+            rng = random.Random(int(seed))
 
         prompt_len = len(prompt_ids)
         active_prompt_ids = list(prompt_ids)
@@ -2101,19 +2633,32 @@ class CoastlineEngine:
             )
 
         base_progress_cb = self._make_prefill_progress_cb()
+        max_extra_cps = self._resolve_max_extra_checkpoints()
 
         def _cooperative_progress_cb(done: int, total: int, elapsed: float) -> None:
             if cancel_event is not None and cancel_event.is_set():
                 raise _PrefillCancelled()
+            extra_cps = state_out.get("extra_checkpoints") if isinstance(state_out, dict) else None
+            check_mid_prefill_pressure(
+                self._get_memory_manager(),
+                hot_pool=self._session_pool,
+                disk_cache=self._disk_cache,
+                token_cache=self.__dict__.get("_token_cache"),
+                extra_checkpoints=extra_cps if isinstance(extra_cps, list) else None,
+            )
+            if isinstance(extra_cps, list) and max_extra_cps is not None:
+                _prune_extra_checkpoints(extra_cps, max_keep=max_extra_cps)
             base_progress_cb(done, total, elapsed)
 
         generated_ids: List[int] = []
+        seen_generated: Set[int] = set()
         emitted_len = 0
         hold_back = (max(len(s) for s in stop_strings) - 1) if stop_strings else 0
         finish_reason: Optional[str] = None
         last_tps = 0.0
         had_error = False
         cancelled_prefill = False
+        has_emitted_non_ws_content = False
 
         parser: Optional[Union[QwenStreamParser, Inkling2StreamParser]] = None
         stop_filter: Optional[_StopStringFilter] = None
@@ -2126,8 +2671,18 @@ class CoastlineEngine:
                     starts_in_thinking=starts_in_thinking,
                     parse_tools=parse_tools,
                     param_types_by_tool=param_types_by_tool,
+                    declared_tools=declared_tools,
                 )
             stop_filter = _StopStringFilter(stop_strings)
+
+        decoder: Optional[TwoPhaseConstrainedDecoder] = None
+        if constraint is not None and constraint.is_active and callable(self.model):
+            decoder = TwoPhaseConstrainedDecoder(
+                self.tokenizer,
+                constraint,
+                eos_token_ids=self.eos_token_ids,
+                starts_in_thinking=starts_in_thinking,
+            )
 
         eff_budget = (
             int(thinking_budget_tokens)
@@ -2149,28 +2704,115 @@ class CoastlineEngine:
 
         thinking_tokens = 0
         forced_close = False
+        did_empty_eos_recovery = False
         step_iter: Any = None
+        phase_a_spec_active = False
+
+        def _has_visible_output_now() -> bool:
+            if parser is None or stop_filter is None:
+                return has_emitted_non_ws_content
+            if isinstance(parser, QwenStreamParser):
+                return parser.has_visible_output_or_tool(pending_stop_text=stop_filter._buf)
+            return bool(
+                parser.emitted_tool_calls > 0
+                or has_emitted_non_ws_content
+                or any(not c.isspace() for c in stop_filter._buf)
+            )
+
+        def _commit_and_reacquire() -> None:
+            nonlocal acquired, state_out, active_prompt_ids
+            if self._session_pool is not None and acquired is not None:
+                ingested_gen_cur = (state_out or {}).get("ingested_gen_tokens", ())
+                full_ingested_cur = list(active_prompt_ids) + [int(t) for t in ingested_gen_cur]
+                self._session_pool.commit(
+                    acquired,
+                    full_ingested_cur,
+                    cancelled=False,
+                    post_prefill_snap=(state_out or {}).get("post_prefill_snap"),
+                    post_prefill_ring_snap=(state_out or {}).get("post_prefill_ring_snap"),
+                    extra_checkpoints=(state_out or {}).get("extra_checkpoints"),
+                )
+                acquired = None
+            active_prompt_ids = list(prompt_ids) + list(generated_ids)
+            if self._session_pool is not None:
+                acquired = self._session_pool.acquire(
+                    active_prompt_ids,
+                    make_cache_fn=self.model.make_cache,
+                    make_ring_fn=self._make_session_ring_fn(),
+                )
+                state_out = {}
+
+        def _start_next_iter(rem_toks: int, cp_offs: Optional[Sequence[int]]) -> Tuple[Any, bool]:
+            if decoder is not None:
+                if (
+                    decoder.in_think
+                    and self.drafter is not None
+                    and self._session_pool is not None
+                    and acquired is not None
+                ):
+                    it = self._call_make_step_iter(
+                        active_prompt_ids,
+                        max_tokens=rem_toks,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        min_p=min_p,
+                        presence_penalty=presence_penalty,
+                        acquired=acquired,
+                        state_out=state_out,
+                        checkpoint_offsets=cp_offs,
+                        progress_cb=_cooperative_progress_cb,
+                        max_extra_checkpoints=max_extra_cps,
+                    )
+                    return it, True
+                it = self._constrained_step_iter(
+                    active_prompt_ids,
+                    decoder=decoder,
+                    max_tokens=rem_toks,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    presence_penalty=presence_penalty,
+                    seen_tokens=seen_generated,
+                    rng=rng,
+                    acquired=acquired,
+                    state_out=state_out,
+                    checkpoint_offsets=cp_offs,
+                    progress_cb=_cooperative_progress_cb,
+                    max_extra_checkpoints=max_extra_cps,
+                    cancel_event=cancel_event,
+                )
+                return it, False
+            it = self._call_make_step_iter(
+                active_prompt_ids,
+                max_tokens=rem_toks,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                presence_penalty=presence_penalty,
+                acquired=acquired,
+                state_out=state_out,
+                checkpoint_offsets=cp_offs,
+                progress_cb=_cooperative_progress_cb,
+                max_extra_checkpoints=max_extra_cps,
+            )
+            return it, False
 
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise _PrefillCancelled()
 
-            step_iter = self._make_step_iter(
-                active_prompt_ids,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                presence_penalty=presence_penalty,
-                acquired=acquired,
-                state_out=state_out,
-                checkpoint_offsets=checkpoint_offsets,
-                progress_cb=_cooperative_progress_cb,
-            )
+            step_iter, phase_a_spec_active = _start_next_iter(max_tokens, checkpoint_offsets)
 
             logged_ttft = False
             while True:
                 trigger_wrap = False
+                trigger_phase_b_handoff = False
+                phase_b_force_close = False
+                trigger_empty_eos_recovery = False
+
                 for step in step_iter:
                     if log_prefill and not logged_ttft:
                         logged_ttft = True
@@ -2185,12 +2827,39 @@ class CoastlineEngine:
                     if cancel_event is not None and cancel_event.is_set():
                         break
                     last_tps = float(step.generation_tps)
-                    if step.token in self.eos_token_ids:
+                    cand_tok = int(step.token)
+
+                    # Phase A speculative guard for TwoPhaseConstrainedDecoder:
+                    # allows full speculative speed in `<think>` and intercepts premature EOS,
+                    # `<tool_call>`, or `</think>` boundary cleanly before emission.
+                    if phase_a_spec_active and decoder is not None and decoder.in_think:
+                        verdict = decoder.preview_think_token(cand_tok)
+                        if verdict == ThinkStep.REJECT_AND_FORCE_CLOSE:
+                            trigger_phase_b_handoff = True
+                            phase_b_force_close = True
+                            break
+                        decoder.advance_token(cand_tok)
+                        if verdict == ThinkStep.TRANSITION_CLEAN:
+                            trigger_phase_b_handoff = True
+
+                    if cand_tok in self.eos_token_ids:
+                        if (
+                            structured_chat
+                            and parse_tools
+                            and decoder is None
+                            and not did_empty_eos_recovery
+                            and not _has_visible_output_now()
+                            and len(generated_ids) < max_tokens
+                        ):
+                            trigger_empty_eos_recovery = True
+                            break
                         finish_reason = "stop"
                         break
 
-                    tok_id = int(step.token)
+                    tok_id = cand_tok
                     generated_ids.append(tok_id)
+                    if presence_penalty != 0.0:
+                        seen_generated.add(tok_id)
 
                     if parser is not None and stop_filter is not None:
                         was_thinking = parser.mode == "thinking"
@@ -2203,6 +2872,8 @@ class CoastlineEngine:
                         matched_stop = False
                         if parsed.content:
                             safe_content, matched_stop = stop_filter.push(parsed.content)
+                        if safe_content and any(not c.isspace() for c in safe_content):
+                            has_emitted_non_ws_content = True
                         if matched_stop:
                             finish_reason = "stop"
                             yield GenerationDelta(
@@ -2229,6 +2900,9 @@ class CoastlineEngine:
                                 completion_tokens=len(generated_ids),
                                 generation_tps=last_tps,
                             )
+
+                        if trigger_phase_b_handoff:
+                            break
 
                         if wrap_enabled and not forced_close and now_thinking and wrap_ids:
                             hit_budget = eff_budget is not None and thinking_tokens >= eff_budget
@@ -2280,6 +2954,8 @@ class CoastlineEngine:
                             candidate = candidate.rstrip("\ufffd")
                         if candidate:
                             emitted_len += len(candidate)
+                            if any(not c.isspace() for c in candidate):
+                                has_emitted_non_ws_content = True
                             yield GenerationDelta(
                                 text=candidate,
                                 finish_reason=None,
@@ -2288,6 +2964,253 @@ class CoastlineEngine:
                                 completion_tokens=len(generated_ids),
                                 generation_tps=last_tps,
                             )
+
+                    if trigger_phase_b_handoff:
+                        break
+
+                if trigger_phase_b_handoff and decoder is not None:
+                    if hasattr(step_iter, "close"):
+                        try:
+                            step_iter.close()
+                        except Exception:
+                            pass
+                    step_iter = None
+                    if phase_b_force_close and decoder.in_think and len(generated_ids) < max_tokens:
+                        close_id = decoder.force_close_think()
+                        inject_ids: List[int]
+                        if close_id is not None:
+                            inject_ids = [close_id]
+                        else:
+                            try:
+                                inject_ids = [
+                                    int(t)
+                                    for t in self.tokenizer.encode("</think>", add_special_tokens=False)
+                                ]
+                            except Exception:
+                                inject_ids = []
+                        inj_r: List[str] = []
+                        inj_c: List[str] = []
+                        inj_tc: List[ParsedToolCall] = []
+                        for iid in inject_ids:
+                            if len(generated_ids) >= max_tokens:
+                                break
+                            generated_ids.append(int(iid))
+                            if presence_penalty != 0.0:
+                                seen_generated.add(int(iid))
+                            if parser is not None and stop_filter is not None:
+                                ip = parser.push_token(int(iid))
+                                if ip.reasoning:
+                                    inj_r.append(ip.reasoning)
+                                if ip.content:
+                                    sc, _ = stop_filter.push(ip.content)
+                                    if sc:
+                                        inj_c.append(sc)
+                                if ip.tool_calls:
+                                    inj_tc.extend(ip.tool_calls)
+                        if inj_r or inj_c or inj_tc:
+                            yield GenerationDelta(
+                                text="".join(inj_c),
+                                reasoning="".join(inj_r),
+                                tool_calls=inj_tc,
+                                finish_reason=None,
+                                prompt_tokens=prompt_len,
+                                cached_tokens=cached_tokens,
+                                completion_tokens=len(generated_ids),
+                                generation_tps=last_tps,
+                            )
+
+                    _commit_and_reacquire()
+                    rem_tokens = max_tokens - len(generated_ids)
+                    if rem_tokens <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                        break
+                    step_iter, phase_a_spec_active = _start_next_iter(rem_tokens, None)
+                    continue
+
+                if trigger_empty_eos_recovery and parser is not None and stop_filter is not None:
+                    did_empty_eos_recovery = True
+                    if hasattr(step_iter, "close"):
+                        try:
+                            step_iter.close()
+                        except Exception:
+                            pass
+                    step_iter = None
+
+                    was_in_think = parser.mode == "thinking"
+                    bridge_ids: List[int] = []
+                    if len(generated_ids) + 1 < max_tokens:
+                        if was_in_think:
+                            if self.is_inkling2:
+                                bridge_ids = self._resolve_thinking_wrap_ids()
+                            else:
+                                tc_id = _lookup_special_token_id(self.tokenizer, "</think>")
+                                if tc_id is not None:
+                                    bridge_ids = [tc_id]
+                                else:
+                                    try:
+                                        bridge_ids = [
+                                            int(t)
+                                            for t in self.tokenizer.encode(
+                                                "</think>", add_special_tokens=False
+                                            )
+                                        ]
+                                    except Exception:
+                                        bridge_ids = []
+                        else:
+                            try:
+                                nl_ids = [
+                                    int(t)
+                                    for t in self.tokenizer.encode("\n", add_special_tokens=False)
+                                ]
+                                if nl_ids:
+                                    bridge_ids = [nl_ids[0]]
+                            except Exception:
+                                bridge_ids = []
+                        max_bridge = max(0, max_tokens - len(generated_ids) - 1)
+                        if len(bridge_ids) > max_bridge:
+                            bridge_ids = bridge_ids[:max_bridge]
+
+                    br_r: List[str] = []
+                    br_c: List[str] = []
+                    br_tc: List[ParsedToolCall] = []
+                    for bid in bridge_ids:
+                        generated_ids.append(int(bid))
+                        if presence_penalty != 0.0:
+                            seen_generated.add(int(bid))
+                        bp = parser.push_token(int(bid))
+                        if bp.reasoning:
+                            br_r.append(bp.reasoning)
+                        if bp.content:
+                            sc, _ = stop_filter.push(bp.content)
+                            if sc:
+                                br_c.append(sc)
+                        if bp.tool_calls:
+                            br_tc.extend(bp.tool_calls)
+                    if br_r or br_c or br_tc:
+                        yield GenerationDelta(
+                            text="".join(br_c),
+                            reasoning="".join(br_r),
+                            tool_calls=br_tc,
+                            finish_reason=None,
+                            prompt_tokens=prompt_len,
+                            cached_tokens=cached_tokens,
+                            completion_tokens=len(generated_ids),
+                            generation_tps=last_tps,
+                        )
+
+                    _commit_and_reacquire()
+                    if callable(self.model) and len(generated_ids) < max_tokens:
+                        (
+                            rec_cache,
+                            _rec_pref,
+                            rec_logits_1d,
+                            rec_post_snap,
+                            rec_extra_cps,
+                            _rec_ptps,
+                        ) = self._prefill_to_last_logits(
+                            active_prompt_ids,
+                            acquired=acquired,
+                            state_out=state_out,
+                            checkpoint_offsets=None,
+                            progress_cb=_cooperative_progress_cb,
+                            max_extra_checkpoints=max_extra_cps,
+                            cancel_event=cancel_event,
+                        )
+                        rec_tok = _sample_logits_1d_excluding_ids(
+                            rec_logits_1d,
+                            self.eos_token_ids,
+                            temp=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            min_p=min_p,
+                            presence_penalty=presence_penalty,
+                            seen_tokens=seen_generated if presence_penalty != 0.0 else None,
+                            rng=rng,
+                        )
+                        generated_ids.append(rec_tok)
+                        if presence_penalty != 0.0:
+                            seen_generated.add(rec_tok)
+                        rp = parser.push_token(rec_tok)
+                        safe_rec = ""
+                        rec_matched = False
+                        if rp.content:
+                            safe_rec, rec_matched = stop_filter.push(rp.content)
+                        if safe_rec and any(not c.isspace() for c in safe_rec):
+                            has_emitted_non_ws_content = True
+                        if state_out is not None:
+                            state_out["ingested_gen_tokens"] = []
+                            if rec_post_snap is not None:
+                                state_out["post_prefill_snap"] = rec_post_snap
+                            if rec_extra_cps:
+                                state_out["extra_checkpoints"] = rec_extra_cps
+                        if rec_matched:
+                            finish_reason = "stop"
+                            yield GenerationDelta(
+                                text=safe_rec,
+                                reasoning=rp.reasoning,
+                                tool_calls=rp.tool_calls,
+                                finish_reason="stop",
+                                prompt_tokens=prompt_len,
+                                cached_tokens=cached_tokens,
+                                completion_tokens=len(generated_ids),
+                                generation_tps=last_tps,
+                                thinking_budget_forced_close=forced_close,
+                                matched_stop_sequence=stop_filter.matched_stop,
+                            )
+                            return
+                        if safe_rec or rp.reasoning or rp.tool_calls:
+                            yield GenerationDelta(
+                                text=safe_rec,
+                                reasoning=rp.reasoning,
+                                tool_calls=rp.tool_calls,
+                                finish_reason=None,
+                                prompt_tokens=prompt_len,
+                                cached_tokens=cached_tokens,
+                                completion_tokens=len(generated_ids),
+                                generation_tps=last_tps,
+                            )
+
+                        prev_active_len = len(active_prompt_ids)
+                        _commit_and_reacquire()
+                        rem_tokens = max_tokens - len(generated_ids)
+                        if rem_tokens <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                            break
+                        rec_acq = acquired
+                        if (
+                            rec_acq is None
+                            and self._session_pool is None
+                            and self.drafter is None
+                            and rec_cache is not None
+                            and hasattr(rec_cache, "offset")
+                            and int(rec_cache.offset) == prev_active_len
+                        ):
+                            rec_acq = SimpleNamespace(
+                                cache=rec_cache,
+                                ring=None,
+                                prefix_len=prev_active_len,
+                                match_mode="hot_live",
+                            )
+                        step_iter = self._call_make_step_iter(
+                            active_prompt_ids,
+                            max_tokens=rem_tokens,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            min_p=min_p,
+                            presence_penalty=presence_penalty,
+                            acquired=rec_acq,
+                            state_out=state_out,
+                            checkpoint_offsets=None,
+                            progress_cb=_cooperative_progress_cb,
+                            max_extra_checkpoints=max_extra_cps,
+                        )
+                        phase_a_spec_active = False
+                        continue
+
+                    rem_tokens = max_tokens - len(generated_ids)
+                    if rem_tokens <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                        break
+                    step_iter, phase_a_spec_active = _start_next_iter(rem_tokens, None)
+                    continue
 
                 if not trigger_wrap:
                     break
@@ -2307,6 +3230,11 @@ class CoastlineEngine:
                 wrap_stop_hit = False
                 for wid in wrap_ids:
                     generated_ids.append(int(wid))
+                    if presence_penalty != 0.0:
+                        seen_generated.add(int(wid))
+                    if decoder is not None and decoder.in_think:
+                        if not decoder.advance_token(int(wid)):
+                            decoder.force_close_think()
                     if parser is not None and stop_filter is not None:
                         wp = parser.push_token(int(wid))
                         if wp.reasoning:
@@ -2319,6 +3247,8 @@ class CoastlineEngine:
                                 wrap_stop_hit = True
                         if wp.tool_calls:
                             wrap_tcs.extend(wp.tool_calls)
+                if decoder is not None and decoder.in_think:
+                    decoder.force_close_think()
 
                 if wrap_stop_hit:
                     finish_reason = "stop"
@@ -2348,56 +3278,29 @@ class CoastlineEngine:
                         generation_tps=last_tps,
                     )
 
-                if self._session_pool is not None and acquired is not None:
-                    ingested_gen_1 = (state_out or {}).get("ingested_gen_tokens", ())
-                    full_ingested_1 = list(active_prompt_ids) + [int(t) for t in ingested_gen_1]
-                    self._session_pool.commit(
-                        acquired,
-                        full_ingested_1,
-                        cancelled=False,
-                        post_prefill_snap=(state_out or {}).get("post_prefill_snap"),
-                        post_prefill_ring_snap=(state_out or {}).get("post_prefill_ring_snap"),
-                        extra_checkpoints=(state_out or {}).get("extra_checkpoints"),
-                    )
-                    acquired = None
-
-                active_prompt_ids = list(prompt_ids) + list(generated_ids)
-                if self._session_pool is not None:
-                    acquired = self._session_pool.acquire(
-                        active_prompt_ids,
-                        make_cache_fn=self.model.make_cache,
-                        make_ring_fn=self._make_session_ring_fn(),
-                    )
-                    state_out = {}
-
+                _commit_and_reacquire()
                 rem_tokens = max_tokens - len(generated_ids)
                 if rem_tokens <= 0 or (cancel_event is not None and cancel_event.is_set()):
                     break
 
-                step_iter = self._make_step_iter(
-                    active_prompt_ids,
-                    max_tokens=rem_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    presence_penalty=presence_penalty,
-                    acquired=acquired,
-                    state_out=state_out,
-                    checkpoint_offsets=None,
-                    progress_cb=_cooperative_progress_cb,
-                )
+                step_iter, phase_a_spec_active = _start_next_iter(rem_tokens, None)
 
             # Flush any buffered tail characters / reasoning / tool calls at completion
             if parser is not None and stop_filter is not None:
-                fin = parser.finish()
+                if finish_reason is None:
+                    finish_reason = "length" if len(generated_ids) >= max_tokens else "stop"
+                voluntary_eos = finish_reason != "length"
+                fin = (
+                    parser.finish(voluntary_eos=voluntary_eos)
+                    if isinstance(parser, QwenStreamParser)
+                    else parser.finish()
+                )
                 tail_content = ""
                 matched_stop = False
                 if fin.content:
                     tail_content, matched_stop = stop_filter.push(fin.content)
                 if not matched_stop:
                     tail_content += stop_filter.finish()
-                if finish_reason is None:
-                    finish_reason = "length" if len(generated_ids) >= max_tokens else "stop"
                 if parser.emitted_tool_calls > 0 and finish_reason == "stop":
                     finish_reason = "tool_calls"
                 yield GenerationDelta(
@@ -2483,6 +3386,7 @@ class CoastlineEngine:
         stop_strings: List[str],
         seed: Optional[int],
         presence_penalty: float = 0.0,
+        min_p: float = 0.0,
         checkpoint_offsets: Optional[Sequence[int]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[str, str, int, int, int, float]:
@@ -2503,6 +3407,7 @@ class CoastlineEngine:
                 top_p=top_p,
                 top_k=top_k,
                 presence_penalty=presence_penalty,
+                min_p=min_p,
                 stop_strings=stop_strings,
                 seed=seed,
                 cancel_event=ev,
@@ -2538,6 +3443,7 @@ class CoastlineEngine:
         stop_strings: List[str],
         seed: Optional[int],
         presence_penalty: float = 0.0,
+        min_p: float = 0.0,
         checkpoint_offsets: Optional[Sequence[int]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Tuple[str, str, int, int, float]:
@@ -2549,6 +3455,7 @@ class CoastlineEngine:
             top_p=top_p,
             top_k=top_k,
             presence_penalty=presence_penalty,
+            min_p=min_p,
             stop_strings=stop_strings,
             seed=seed,
             checkpoint_offsets=checkpoint_offsets,
@@ -2567,9 +3474,12 @@ class CoastlineEngine:
         stop_strings: List[str],
         seed: Optional[int],
         presence_penalty: float = 0.0,
+        min_p: float = 0.0,
         starts_in_thinking: bool = False,
         parse_tools: bool = False,
         param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+        declared_tools: Optional[Sequence[Any]] = None,
+        constraint: Optional[ResolvedConstraint] = None,
         checkpoint_offsets: Optional[Sequence[int]] = None,
         thinking_budget_tokens: Optional[int] = None,
         answer_room_tokens: Optional[int] = None,
@@ -2596,6 +3506,7 @@ class CoastlineEngine:
                 top_p=top_p,
                 top_k=top_k,
                 presence_penalty=presence_penalty,
+                min_p=min_p,
                 stop_strings=stop_strings,
                 seed=seed,
                 cancel_event=ev,
@@ -2603,6 +3514,8 @@ class CoastlineEngine:
                 starts_in_thinking=starts_in_thinking,
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
+                declared_tools=declared_tools,
+                constraint=constraint,
                 checkpoint_offsets=checkpoint_offsets,
                 thinking_budget_tokens=thinking_budget_tokens,
                 answer_room_tokens=answer_room_tokens,
@@ -2656,10 +3569,13 @@ class CoastlineEngine:
         stop_strings: List[str],
         seed: Optional[int],
         presence_penalty: float = 0.0,
+        min_p: float = 0.0,
         structured_chat: bool = False,
         starts_in_thinking: bool = False,
         parse_tools: bool = False,
         param_types_by_tool: Optional[Mapping[str, Mapping[str, str]]] = None,
+        declared_tools: Optional[Sequence[Any]] = None,
+        constraint: Optional[ResolvedConstraint] = None,
         checkpoint_offsets: Optional[Sequence[int]] = None,
         thinking_budget_tokens: Optional[int] = None,
         answer_room_tokens: Optional[int] = None,
@@ -2683,6 +3599,7 @@ class CoastlineEngine:
                         top_p=top_p,
                         top_k=top_k,
                         presence_penalty=presence_penalty,
+                        min_p=min_p,
                         stop_strings=stop_strings,
                         seed=seed,
                         cancel_event=ev,
@@ -2690,6 +3607,8 @@ class CoastlineEngine:
                         starts_in_thinking=starts_in_thinking,
                         parse_tools=parse_tools,
                         param_types_by_tool=param_types_by_tool,
+                        declared_tools=declared_tools,
+                        constraint=constraint,
                         checkpoint_offsets=checkpoint_offsets,
                         thinking_budget_tokens=thinking_budget_tokens,
                         answer_room_tokens=answer_room_tokens,
@@ -3174,7 +4093,14 @@ def _parse_anthropic_thinking(
         if isinstance(raw_bt, int) and not isinstance(raw_bt, bool) and raw_bt > 0
         else None
     )
-    eff = explicit_effort if (explicit_effort is not None and explicit_effort not in ("off", "none", "disabled", "0", "false")) else "high"
+    if explicit_effort is not None and explicit_effort not in ("off", "none", "disabled", "0", "false"):
+        eff = explicit_effort
+    elif budget is not None and 1 <= budget <= 2048:
+        eff = "low"
+    elif budget is not None and budget > 16384:
+        eff = "xhigh"
+    else:
+        eff = "high"
     return True, eff, budget
 
 
@@ -3406,6 +4332,29 @@ def create_app(
             headers=dict(headers) if headers else None,
         )
 
+    @app.exception_handler(ConstraintValidationError)
+    async def _constraint_validation_handler(_request: Request, exc: ConstraintValidationError):
+        return _error_envelope(
+            400,
+            str(exc),
+            error_type="invalid_request_error",
+            code="invalid_request",
+            param=getattr(exc, "param", None),
+        )
+
+    @app.exception_handler(MidPrefillMemoryPressureError)
+    async def _mid_prefill_memory_pressure_handler(
+        _request: Request, exc: MidPrefillMemoryPressureError
+    ):
+        retry_after = getattr(exc, "retry_after_secs", 2)
+        return _error_envelope(
+            503,
+            str(exc),
+            error_type="overloaded_error",
+            code="overloaded",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     @app.exception_handler(MemoryPressureError)
     async def _memory_pressure_handler(_request: Request, exc: MemoryPressureError):
         return _error_envelope(
@@ -3594,12 +4543,12 @@ def create_app(
         await eng.check_memory_admission()
         if req.messages:
             _validate_openai_messages(req.messages)
-            tools_disabled = isinstance(req.tool_choice, str) and req.tool_choice.strip().lower() == "none"
+            tools_disabled = _is_tool_choice_none(req.tool_choice)
             eff_tools = None if tools_disabled else normalize_tool_schemas(req.tools)
             prompt_text = eng.format_chat_prompt(
                 req.messages,
                 tools=eff_tools,
-                tool_choice=req.tool_choice,
+                tool_choice="none" if tools_disabled else req.tool_choice,
                 enable_thinking=req.enable_thinking,
                 reasoning_effort=req.reasoning_effort,
                 preserve_thinking=req.preserve_thinking,
@@ -3613,7 +4562,7 @@ def create_app(
                 prompt_ids,
                 messages=req.messages,
                 tools=eff_tools,
-                tool_choice=req.tool_choice,
+                tool_choice="none" if tools_disabled else req.tool_choice,
                 enable_thinking=req.enable_thinking,
                 reasoning_effort=req.reasoning_effort,
                 preserve_thinking=req.preserve_thinking,
@@ -3641,14 +4590,21 @@ def create_app(
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest, request: Request):
         _validate_openai_messages(req.messages)
+        # Validate structured output / forced tool_choice constraints upfront BEFORE queueing/prefill.
+        constraint = resolve_openai_constraint(
+            req.response_format,
+            req.tool_choice,
+            req.tools,
+            parallel_tool_calls=req.parallel_tool_calls,
+        )
         cpu_preramp.notify_work_start()
 
         eng = await _resolve_engine(req.model)
         await eng.check_memory_admission()
-        tools_disabled = isinstance(req.tool_choice, str) and req.tool_choice.strip().lower() == "none"
-        eff_tools = None if tools_disabled else normalize_tool_schemas(req.tools)
+        eff_tools = None if constraint.strip_tools else normalize_tool_schemas(req.tools)
         parse_tools = bool(eff_tools)
         param_types_by_tool = extract_tool_param_types(eff_tools) if parse_tools else None
+        prompt_tool_choice = "none" if constraint.strip_tools else req.tool_choice
 
         eff_enable_thinking, eff_reasoning_effort, resolved_budget = req.resolve_reasoning_controls()
         eff_preserve_thinking = req.resolve_preserve_thinking()
@@ -3661,7 +4617,7 @@ def create_app(
         prompt_text = eng.format_chat_prompt(
             req.messages,
             tools=eff_tools,
-            tool_choice=req.tool_choice,
+            tool_choice=prompt_tool_choice,
             enable_thinking=eff_enable_thinking,
             reasoning_effort=eff_reasoning_effort,
             preserve_thinking=eff_preserve_thinking,
@@ -3676,7 +4632,7 @@ def create_app(
             prompt_ids,
             messages=req.messages,
             tools=eff_tools,
-            tool_choice=req.tool_choice,
+            tool_choice=prompt_tool_choice,
             enable_thinking=eff_enable_thinking,
             reasoning_effort=eff_reasoning_effort,
             preserve_thinking=eff_preserve_thinking,
@@ -3690,6 +4646,7 @@ def create_app(
             if req.max_completion_tokens is not None
             else (req.max_tokens if req.max_tokens is not None else eng.default_max_tokens)
         )
+        eff_min_p = 0.0 if req.min_p is None else float(req.min_p)
         stop_strings = _normalize_stop_list(req.stop)
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -3707,12 +4664,15 @@ def create_app(
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
+                min_p=eff_min_p,
                 presence_penalty=req.presence_penalty,
                 stop_strings=stop_strings,
                 seed=req.seed,
                 starts_in_thinking=starts_in_thinking,
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
+                declared_tools=eff_tools,
+                constraint=constraint if constraint.is_active else None,
                 checkpoint_offsets=checkpoint_offsets,
                 thinking_budget_tokens=eff_thinking_budget,
                 answer_room_tokens=req.answer_room_tokens,
@@ -3768,6 +4728,7 @@ def create_app(
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
+                min_p=eff_min_p,
                 presence_penalty=req.presence_penalty,
                 stop_strings=stop_strings,
                 seed=req.seed,
@@ -3775,103 +4736,117 @@ def create_app(
                 starts_in_thinking=starts_in_thinking,
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
+                declared_tools=eff_tools,
+                constraint=constraint if constraint.is_active else None,
                 checkpoint_offsets=checkpoint_offsets,
                 thinking_budget_tokens=eff_thinking_budget,
                 answer_room_tokens=req.answer_room_tokens,
                 cancel_event=cancel_event,
             )
-            async for delta in _iter_sse_with_keepalive(
-                stream_aiter, request, cancel_event, sse_keepalive_interval
-            ):
-                if delta is None:
-                    yield ": keep-alive\n\n"
-                    continue
-                last_p = delta.prompt_tokens
-                last_c = delta.completion_tokens
-                last_cached = delta.cached_tokens
-                if delta.thinking_budget_forced_close:
-                    forced_close = True
-                if not sent_role:
-                    role_chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"role": "assistant", "content": ""},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    yield f"data: {json.dumps(role_chunk)}\n\n"
-                    sent_role = True
+            try:
+                async for delta in _iter_sse_with_keepalive(
+                    stream_aiter, request, cancel_event, sse_keepalive_interval
+                ):
+                    if delta is None:
+                        yield ": keep-alive\n\n"
+                        continue
+                    last_p = delta.prompt_tokens
+                    last_c = delta.completion_tokens
+                    last_cached = delta.cached_tokens
+                    if delta.thinking_budget_forced_close:
+                        forced_close = True
+                    if not sent_role:
+                        role_chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"role": "assistant", "content": ""},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(role_chunk)}\n\n"
+                        sent_role = True
 
-                if delta.reasoning:
-                    r_chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"reasoning_content": delta.reasoning},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    yield f"data: {json.dumps(r_chunk)}\n\n"
+                    if delta.reasoning:
+                        r_chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"reasoning_content": delta.reasoning},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(r_chunk)}\n\n"
 
-                if delta.text:
-                    txt_chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": delta.text},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    yield f"data: {json.dumps(txt_chunk)}\n\n"
+                    if delta.text:
+                        txt_chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": delta.text},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(txt_chunk)}\n\n"
 
-                for tc in delta.tool_calls:
-                    tc_chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"tool_calls": [tc.to_openai_delta_dict(tc_index)]},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    tc_index += 1
-                    yield f"data: {json.dumps(tc_chunk)}\n\n"
+                    for tc in delta.tool_calls:
+                        tc_chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"tool_calls": [tc.to_openai_delta_dict(tc_index)]},
+                                    "finish_reason": None,
+                                }
+                            ],
+                        }
+                        tc_index += 1
+                        yield f"data: {json.dumps(tc_chunk)}\n\n"
 
-                if delta.finish_reason is not None:
-                    end_chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {},
-                                "finish_reason": delta.finish_reason,
-                            }
-                        ],
+                    if delta.finish_reason is not None:
+                        end_chunk = {
+                            "id": completion_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {},
+                                    "finish_reason": delta.finish_reason,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(end_chunk)}\n\n"
+            except (MidPrefillMemoryPressureError, MemoryPressureError) as exc:
+                err_payload = {
+                    "error": {
+                        "type": "overloaded_error",
+                        "code": "overloaded",
+                        "message": str(exc),
                     }
-                    yield f"data: {json.dumps(end_chunk)}\n\n"
+                }
+                yield f"data: {json.dumps(err_payload)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
 
             if cancel_event.is_set() and await request.is_disconnected():
                 return
@@ -3923,6 +4898,7 @@ def create_app(
         created = int(time.time())
         model_name = req.model or eng.model_id
 
+        eff_min_p = 0.0 if req.min_p is None else float(req.min_p)
         if not req.stream:
             text, finish_reason, p_toks, cached_toks, c_toks, tps = await eng._generate_complete_details(
                 prompt_ids,
@@ -3930,6 +4906,7 @@ def create_app(
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
+                min_p=eff_min_p,
                 presence_penalty=req.presence_penalty,
                 stop_strings=stop_strings,
                 seed=req.seed,
@@ -3971,37 +4948,50 @@ def create_app(
                 temperature=req.temperature,
                 top_p=req.top_p,
                 top_k=req.top_k,
+                min_p=eff_min_p,
                 presence_penalty=req.presence_penalty,
                 stop_strings=stop_strings,
                 seed=req.seed,
                 checkpoint_offsets=checkpoint_offsets,
                 cancel_event=cancel_event,
             )
-            async for delta in _iter_sse_with_keepalive(
-                stream_aiter, request, cancel_event, sse_keepalive_interval
-            ):
-                if delta is None:
-                    yield ": keep-alive\n\n"
-                    continue
-                last_p = delta.prompt_tokens
-                last_c = delta.completion_tokens
-                last_cached = delta.cached_tokens
-                if delta.text or delta.finish_reason is not None:
-                    chunk = {
-                        "id": completion_id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "text": delta.text,
-                                "logprobs": None,
-                                "finish_reason": delta.finish_reason,
-                            }
-                        ],
+            try:
+                async for delta in _iter_sse_with_keepalive(
+                    stream_aiter, request, cancel_event, sse_keepalive_interval
+                ):
+                    if delta is None:
+                        yield ": keep-alive\n\n"
+                        continue
+                    last_p = delta.prompt_tokens
+                    last_c = delta.completion_tokens
+                    last_cached = delta.cached_tokens
+                    if delta.text or delta.finish_reason is not None:
+                        chunk = {
+                            "id": completion_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "text": delta.text,
+                                    "logprobs": None,
+                                    "finish_reason": delta.finish_reason,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(chunk)}\n\n"
+            except (MidPrefillMemoryPressureError, MemoryPressureError) as exc:
+                err_payload = {
+                    "error": {
+                        "type": "overloaded_error",
+                        "code": "overloaded",
+                        "message": str(exc),
                     }
-                    yield f"data: {json.dumps(chunk)}\n\n"
+                }
+                yield f"data: {json.dumps(err_payload)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
 
             if cancel_event.is_set() and await request.is_disconnected():
                 return
@@ -4039,14 +5029,14 @@ def create_app(
         """Anthropic-compatible token counting endpoint."""
         if not req.messages:
             raise HTTPException(status_code=400, detail="messages must be non-empty")
+        constraint = resolve_anthropic_constraint(
+            req.output_config,
+            req.tool_choice,
+            req.tools,
+        )
         eng = await _resolve_engine(req.model)
         chat_msgs = _anthropic_to_chat_messages(req.system, req.messages)
-        tc_type = (
-            str(req.tool_choice.get("type", "")).strip().lower()
-            if isinstance(req.tool_choice, Mapping)
-            else ""
-        )
-        eff_tools = None if tc_type == "none" else normalize_tool_schemas(req.tools)
+        eff_tools = None if constraint.strip_tools else normalize_tool_schemas(req.tools)
         enable_thinking, reasoning_effort, _ = _parse_anthropic_thinking(
             req.thinking, req.output_config
         )
@@ -4057,7 +5047,7 @@ def create_app(
         prompt_text = eng.format_chat_prompt(
             chat_msgs,
             tools=eff_tools,
-            tool_choice="none" if tc_type == "none" else None,
+            tool_choice="none" if constraint.strip_tools else None,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             preserve_thinking=eff_preserve,
@@ -4070,17 +5060,18 @@ def create_app(
         """Anthropic `/v1/messages` endpoint (streaming & non-streaming, thinking & tool_use)."""
         if not req.messages:
             raise HTTPException(status_code=400, detail="messages must be non-empty")
+        chat_msgs = _anthropic_to_chat_messages(req.system, req.messages)
+        # Validate Anthropic output_config.format / tool_choice constraints upfront BEFORE queueing/prefill.
+        constraint = resolve_anthropic_constraint(
+            req.output_config,
+            req.tool_choice,
+            req.tools,
+        )
         cpu_preramp.notify_work_start()
 
         eng = await _resolve_engine(req.model)
-        chat_msgs = _anthropic_to_chat_messages(req.system, req.messages)
         await eng.check_memory_admission()
-        tc_type = (
-            str(req.tool_choice.get("type", "")).strip().lower()
-            if isinstance(req.tool_choice, Mapping)
-            else ""
-        )
-        eff_tools = None if tc_type == "none" else normalize_tool_schemas(req.tools)
+        eff_tools = None if constraint.strip_tools else normalize_tool_schemas(req.tools)
         parse_tools = bool(eff_tools)
         param_types_by_tool = extract_tool_param_types(eff_tools) if parse_tools else None
         enable_thinking, reasoning_effort, thinking_budget = _parse_anthropic_thinking(
@@ -4094,7 +5085,7 @@ def create_app(
         prompt_text = eng.format_chat_prompt(
             chat_msgs,
             tools=eff_tools,
-            tool_choice="none" if tc_type == "none" else None,
+            tool_choice="none" if constraint.strip_tools else None,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             preserve_thinking=eff_preserve,
@@ -4105,7 +5096,7 @@ def create_app(
             prompt_ids,
             messages=chat_msgs,
             tools=eff_tools,
-            tool_choice="none" if tc_type == "none" else None,
+            tool_choice="none" if constraint.strip_tools else None,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             preserve_thinking=eff_preserve,
@@ -4130,6 +5121,8 @@ def create_app(
                 starts_in_thinking=starts_in_thinking,
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
+                declared_tools=eff_tools,
+                constraint=constraint if constraint.is_active else None,
                 checkpoint_offsets=checkpoint_offsets,
                 thinking_budget_tokens=thinking_budget,
             )
@@ -4150,12 +5143,13 @@ def create_app(
             stop_reason, stop_seq = _map_anthropic_stop_reason(
                 res.finish_reason, res.matched_stop_sequence
             )
-            cached_in = int(res.cached_tokens)
+            cached_in = min(int(res.cached_tokens), int(res.prompt_tokens))
             uncached_in = max(int(res.prompt_tokens) - cached_in, 0)
             usage_out: Dict[str, Any] = {
                 "input_tokens": uncached_in,
-                "output_tokens": int(res.completion_tokens),
+                "cache_creation_input_tokens": 0,
                 "cache_read_input_tokens": cached_in,
+                "output_tokens": int(res.completion_tokens),
             }
             if res.thinking_budget_forced_close:
                 usage_out["thinking_budget_forced_close"] = True
@@ -4187,7 +5181,7 @@ def create_app(
             cancel_event = threading.Event()
 
             def _make_message_start(inp_toks: int, cached_toks: int) -> str:
-                cached_in = int(cached_toks)
+                cached_in = min(int(cached_toks), int(inp_toks))
                 uncached_in = max(int(inp_toks) - cached_in, 0)
                 return _evt(
                     "message_start",
@@ -4203,8 +5197,9 @@ def create_app(
                             "stop_sequence": None,
                             "usage": {
                                 "input_tokens": uncached_in,
-                                "output_tokens": 0,
+                                "cache_creation_input_tokens": 0,
                                 "cache_read_input_tokens": cached_in,
+                                "output_tokens": 0,
                             },
                         },
                     },
@@ -4222,117 +5217,129 @@ def create_app(
                 starts_in_thinking=starts_in_thinking,
                 parse_tools=parse_tools,
                 param_types_by_tool=param_types_by_tool,
+                declared_tools=eff_tools,
+                constraint=constraint if constraint.is_active else None,
                 checkpoint_offsets=checkpoint_offsets,
                 thinking_budget_tokens=thinking_budget,
                 cancel_event=cancel_event,
             )
-            async for delta in _iter_sse_with_keepalive(
-                stream_aiter, request, cancel_event, sse_keepalive_interval
-            ):
-                if delta is None:
-                    yield ": keep-alive\n\n"
-                    continue
-                last_p = delta.prompt_tokens
-                last_c = delta.completion_tokens
-                last_cached = delta.cached_tokens
-                if delta.finish_reason is not None:
-                    last_finish = delta.finish_reason
-                if delta.matched_stop_sequence is not None:
-                    matched_stop_seq = delta.matched_stop_sequence
+            try:
+                async for delta in _iter_sse_with_keepalive(
+                    stream_aiter, request, cancel_event, sse_keepalive_interval
+                ):
+                    if delta is None:
+                        yield ": keep-alive\n\n"
+                        continue
+                    last_p = delta.prompt_tokens
+                    last_c = delta.completion_tokens
+                    last_cached = delta.cached_tokens
+                    if delta.finish_reason is not None:
+                        last_finish = delta.finish_reason
+                    if delta.matched_stop_sequence is not None:
+                        matched_stop_seq = delta.matched_stop_sequence
 
-                if not sent_start:
-                    yield _make_message_start(last_p, last_cached)
-                    sent_start = True
+                    if not sent_start:
+                        yield _make_message_start(last_p, last_cached)
+                        sent_start = True
 
-                if delta.reasoning:
-                    if open_block_type != "thinking":
+                    if delta.reasoning:
+                        if open_block_type != "thinking":
+                            if open_block_type is not None:
+                                yield _evt(
+                                    "content_block_stop",
+                                    {"type": "content_block_stop", "index": block_index},
+                                )
+                                block_index += 1
+                            yield _evt(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": block_index,
+                                    "content_block": {"type": "thinking", "thinking": ""},
+                                },
+                            )
+                            open_block_type = "thinking"
+                        yield _evt(
+                            "content_block_delta",
+                            {
+                                "type": "content_block_delta",
+                                "index": block_index,
+                                "delta": {"type": "thinking_delta", "thinking": delta.reasoning},
+                            },
+                        )
+
+                    if delta.text:
+                        if open_block_type != "text":
+                            if open_block_type is not None:
+                                yield _evt(
+                                    "content_block_stop",
+                                    {"type": "content_block_stop", "index": block_index},
+                                )
+                                block_index += 1
+                            yield _evt(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": block_index,
+                                    "content_block": {"type": "text", "text": ""},
+                                },
+                            )
+                            open_block_type = "text"
+                        yield _evt(
+                            "content_block_delta",
+                            {
+                                "type": "content_block_delta",
+                                "index": block_index,
+                                "delta": {"type": "text_delta", "text": delta.text},
+                            },
+                        )
+
+                    for tc in delta.tool_calls:
                         if open_block_type is not None:
                             yield _evt(
                                 "content_block_stop",
                                 {"type": "content_block_stop", "index": block_index},
                             )
                             block_index += 1
+                            open_block_type = None
                         yield _evt(
                             "content_block_start",
                             {
                                 "type": "content_block_start",
                                 "index": block_index,
-                                "content_block": {"type": "thinking", "thinking": ""},
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": tc.id,
+                                    "name": tc.name,
+                                    "input": {},
+                                },
                             },
                         )
-                        open_block_type = "thinking"
-                    yield _evt(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": block_index,
-                            "delta": {"type": "thinking_delta", "thinking": delta.reasoning},
-                        },
-                    )
-
-                if delta.text:
-                    if open_block_type != "text":
-                        if open_block_type is not None:
-                            yield _evt(
-                                "content_block_stop",
-                                {"type": "content_block_stop", "index": block_index},
-                            )
-                            block_index += 1
                         yield _evt(
-                            "content_block_start",
+                            "content_block_delta",
                             {
-                                "type": "content_block_start",
+                                "type": "content_block_delta",
                                 "index": block_index,
-                                "content_block": {"type": "text", "text": ""},
+                                "delta": {
+                                    "type": "input_json_delta",
+                                    "partial_json": tc.arguments_json,
+                                },
                             },
                         )
-                        open_block_type = "text"
-                    yield _evt(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": block_index,
-                            "delta": {"type": "text_delta", "text": delta.text},
-                        },
-                    )
-
-                for tc in delta.tool_calls:
-                    if open_block_type is not None:
                         yield _evt(
                             "content_block_stop",
                             {"type": "content_block_stop", "index": block_index},
                         )
                         block_index += 1
-                        open_block_type = None
-                    yield _evt(
-                        "content_block_start",
-                        {
-                            "type": "content_block_start",
-                            "index": block_index,
-                            "content_block": {
-                                "type": "tool_use",
-                                "id": tc.id,
-                                "name": tc.name,
-                                "input": {},
-                            },
-                        },
-                    )
-                    yield _evt(
-                        "content_block_delta",
-                        {
-                            "type": "content_block_delta",
-                            "index": block_index,
-                            "delta": {
-                                "type": "input_json_delta",
-                                "partial_json": tc.arguments_json,
-                            },
-                        },
-                    )
-                    yield _evt(
-                        "content_block_stop",
-                        {"type": "content_block_stop", "index": block_index},
-                    )
-                    block_index += 1
+            except (MidPrefillMemoryPressureError, MemoryPressureError) as exc:
+                yield _evt(
+                    "error",
+                    {
+                        "type": "error",
+                        "error": {"type": "overloaded_error", "message": str(exc)},
+                    },
+                )
+                return
 
             if cancel_event.is_set() and await request.is_disconnected():
                 return
@@ -4347,12 +5354,19 @@ def create_app(
                 block_index += 1
 
             stop_reason, stop_seq = _map_anthropic_stop_reason(last_finish, matched_stop_seq)
+            cached_in_final = min(int(last_cached), int(last_p))
+            uncached_in_final = max(int(last_p) - cached_in_final, 0)
             yield _evt(
                 "message_delta",
                 {
                     "type": "message_delta",
                     "delta": {"stop_reason": stop_reason, "stop_sequence": stop_seq},
-                    "usage": {"output_tokens": last_c},
+                    "usage": {
+                        "input_tokens": uncached_in_final,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": cached_in_final,
+                        "output_tokens": int(last_c),
+                    },
                 },
             )
             yield _evt("message_stop", {"type": "message_stop"})

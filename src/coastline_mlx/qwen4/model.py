@@ -45,6 +45,7 @@ from coastline_mlx.kernels.gdn_prefill_opt import (
     fused_gdn_norm_sigmoid_rht4096_multi,
     fused_gdn_packed_window_verify,
     fused_gdn_prefill_prework_slide4,
+    fused_gdn_prefill_prework_slide4_tree,
     fused_gdn_prompt_delta_xor,
     gdn_norm_rht_multi_enabled,
     gdn_packed_window_verify_enabled,
@@ -130,10 +131,12 @@ from coastline_mlx.qwen4.ple_kernels import (
     can_use_ple_mix_all_t,
     fused_ngram_ids_gpu_all_t,
     fused_ple_conv_all_t,
+    fused_ple_conv_tree,
     fused_ple_mix_all_t,
     gpu_ngram_all_t_enabled,
     ple_all_t_enabled,
     ple_mix_metal_enabled,
+    reconstruct_ple_conv_state_tree,
 )
 from coastline_mlx.qwen4.prefill_mma import (
     cquant_moe_prefill_mma_soa,
@@ -146,6 +149,7 @@ from coastline_mlx.qwen4.qsa_kernels import (
     qwen4_causal_softmax_prefill_sdpa,
     qwen4_direct_vector_sdpa,
     qwen4_direct_vector_sdpa_enabled,
+    qwen4_qsa_compact_kv_rows,
     qwen4_qsa_dense_gqa8_attention,
     qwen4_qsa_fast_indexer_enabled,
     qwen4_qsa_gqa8_attn_enabled,
@@ -157,6 +161,7 @@ from coastline_mlx.qwen4.qsa_kernels import (
     qwen4_qsa_sparse_prefill_split,
     qwen4_qsa_sparse_split_enabled,
 )
+from coastline_mlx.reclaim import get_metal_working_set_bytes
 from coastline_mlx.qwen4.basis import (
     PowerOf2BasisMLX,
     fused_moe_rht512_swiglu_rht512,
@@ -1487,6 +1492,18 @@ def compute_engram_indices(
     return np.concatenate(blocks, axis=-1)[:, -T:, :], history
 
 
+def _f32_to_bf16_u16_rne(x_f32: np.ndarray) -> np.ndarray:
+    """Round float32 NumPy array to IEEE-754 RNE bfloat16 bit patterns (`uint16`)."""
+    arr = np.ascontiguousarray(x_f32, dtype=np.float32)
+    u32 = arr.view(np.uint32)
+    is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
+    u16 = ((u32 + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
+    if np.any(is_nan):
+        u16 = np.where(is_nan, ((u32 >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16), u16)
+    return np.ascontiguousarray(u16)
+
+
 class Qwen4Q4_0EngramTable:
     """Zero-duplication Q4_0 Layer-2 Engram backing store (`metal_nocopy`, `cpu_mmap`, or `ssd_stream`)."""
 
@@ -2720,6 +2737,10 @@ class Qwen4Q4_0EngramTable:
         y_f32 = q_int.astype(np.float32) * s_sel.astype(np.float32)[..., None]
         return np.ascontiguousarray(y_f32.reshape(*orig_shape[:-1], orig_shape[-1] * 128))
 
+    def _gather_bf16_u16_np(self, indices_np: np.ndarray) -> np.ndarray:
+        """Pure-CPU/IO gather + Q4_0 dequant + RNE BF16 uint16 pack (halves CPU->GPU upload bytes)."""
+        return _f32_to_bf16_u16_rne(self.gather_np(indices_np))
+
     def gather(self, indices_np: np.ndarray) -> mx.array:
         """Gather `(B, T, 16)` int64 row indices -> `(B, T, 2048)` BF16."""
         orig_shape = indices_np.shape  # (B, T, 16)
@@ -2730,6 +2751,9 @@ class Qwen4Q4_0EngramTable:
             y = q4_0_engram_gather_mlx(self.q_packed_mx, self.scales_mx, idx_mx, out_dtype=mx.bfloat16)
             return y.reshape(*orig_shape[:-1], orig_shape[-1] * 128)
         y_f32 = self.gather_np(indices_np)
+        # CPU RNE BF16 pack is 2.3x-5.8x faster for decode/verify (<= 32 tokens), while GPU cast wins at prefill.
+        if y_f32.size <= 65536:
+            return mx.array(_f32_to_bf16_u16_rne(y_f32)).view(mx.bfloat16)
         return mx.array(y_f32).astype(mx.bfloat16)
 
 
@@ -2803,6 +2827,81 @@ class Qwen4PLELayer(nn.Module):
             ple_cache["ngram_ctx"] = history[:, -self.context_len:].copy()
             ple_cache["ngram_ctx_mx"] = mx.array(ple_cache["ngram_ctx"], dtype=mx.int64)
             ple_cache["ngram_ctx_gpu_dirty"] = False
+        return indices
+
+    def compute_ngram_ids_tree(
+        self,
+        input_ids_np: np.ndarray,
+        parents: Sequence[int],
+        ple_cache: Optional[Dict[str, Any]],
+        *,
+        snap_out: Optional[Dict[str, Any]] = None,
+    ) -> np.ndarray:
+        """Compute `(B, L, 16)` tree-aware Engram row indices walking `parents` without mutating `ple_cache`."""
+        ids = np.asarray(input_ids_np, dtype=np.int64)
+        if ids.ndim == 1:
+            ids = ids.reshape(1, -1)
+        B, L = ids.shape
+        if len(parents) != L:
+            raise ValueError(f"parents length ({len(parents)}) != L ({L})")
+        if ple_cache is not None and ple_cache.get("ngram_ctx_gpu_dirty") and ple_cache.get("ngram_ctx_mx") is not None:
+            ple_cache["ngram_ctx"] = np.asarray(ple_cache["ngram_ctx_mx"], dtype=np.int64).reshape(B, self.context_len).copy()
+            ple_cache["ngram_ctx_gpu_dirty"] = False
+        if ple_cache is not None and ple_cache.get("ngram_ctx") is not None:
+            prev_ctx = np.asarray(ple_cache["ngram_ctx"], dtype=np.int64)
+            if prev_ctx.ndim == 1:
+                prev_ctx = prev_ctx.reshape(1, -1)
+            if prev_ctx.shape != (B, self.context_len):
+                prev_ctx = np.broadcast_to(prev_ctx.reshape(1, self.context_len), (B, self.context_len)).copy()
+            else:
+                prev_ctx = prev_ctx.copy()
+        else:
+            prev_ctx = np.full((B, self.context_len), int(self.eos_id), dtype=np.int64)
+
+        assert self.layer_multipliers_np is not None and self.vocab_sizes_np is not None and self.offsets_np is not None
+        if self.engram_table is not None and not self.engram_table.has_ngram_spec():
+            self.engram_table.bind_ple_layer(self)
+
+        # Gather exact shifted ancestor tokens `[s0, s1, ..., s_{ngram_size-1}]` per node
+        # matching `_shift_right_ignore_eos_np` along the ancestor chain `[prev_ctx..., root, ..., node]`.
+        ng_sz = int(self.ngram_size)
+        eos = int(self.eos_id)
+        shifted = [np.empty((B, L), dtype=np.int64) for _ in range(ng_sz)]
+        p_list = [int(p) for p in parents]
+        for b in range(B):
+            for t in range(L):
+                shifted[0][b, t] = int(ids[b, t])
+                cur = p_list[t]
+                ctx_idx = self.context_len - 1
+                seen_eos = False
+                for step in range(1, ng_sz):
+                    if cur >= 0:
+                        tok = int(ids[b, cur])
+                        cur = p_list[cur]
+                    else:
+                        tok = int(prev_ctx[b, ctx_idx]) if ctx_idx >= 0 else eos
+                        ctx_idx -= 1
+                    if tok == eos:
+                        seen_eos = True
+                    shifted[step][b, t] = eos if seen_eos else tok
+
+        m = self.layer_multipliers_np
+        blocks = []
+        for ng in range(2, ng_sz + 1):
+            s0 = (ng - 2) * int(self.heads_per_ngram)
+            s1 = s0 + int(self.heads_per_ngram)
+            mixed = shifted[0] * m[0]
+            for pos in range(1, ng):
+                mixed = np.bitwise_xor(mixed, shifted[pos] * m[pos])
+            vs = self.vocab_sizes_np[s0:s1].reshape(1, 1, -1)
+            off = self.offsets_np[s0:s1].reshape(1, 1, -1)
+            blocks.append(np.mod(mixed[..., None], vs) + off)
+        indices = np.concatenate(blocks, axis=-1)
+
+        if snap_out is not None:
+            snap_out["is_tree"] = True
+            snap_out["tree_prev_ctx"] = prev_ctx.copy()
+            snap_out["tree_tokens"] = ids.copy()
         return indices
 
     def compute_ngram_ids_gpu_t1(self, cur_tok_mx: mx.array, ple_cache: Optional[Dict[str, Any]]) -> mx.array:
@@ -2891,9 +2990,11 @@ class Qwen4PLELayer(nn.Module):
         *,
         snap_out: Optional[Dict[str, Any]] = None,
         hidden_in: Optional[mx.array] = None,
+        tree_plan: Optional[Any] = None,
     ) -> mx.array:
         B, T, _ = hidden_states.shape
         assert self.key_proj is not None and self.value_proj is not None
+        is_tree = bool(tree_plan is not None and getattr(tree_plan, "is_tree", False))
 
         # Share input Basis_2048 FWHT ONCE across key_proj and value_proj when both share basis_right!
         if (
@@ -2915,6 +3016,57 @@ class Qwen4PLELayer(nn.Module):
         else:
             key_raw = self.key_proj(embeddings)
             value = self.value_proj(embeddings)
+
+        if is_tree:
+            prev_state = ple_cache.get("conv_state") if ple_cache is not None else None
+            if ple_mix_metal_enabled() and can_use_ple_mix_all_t(
+                key_raw,
+                hidden_states,
+                value,
+                self.norm_key.weight_plus_1,
+                self.norm_query.weight_plus_1,
+                self.norm_conv.weight_plus_1,
+            ):
+                gated, normed = fused_ple_mix_all_t(
+                    key_raw,
+                    hidden_states,
+                    value,
+                    self.norm_key.weight_plus_1,
+                    self.norm_query.weight_plus_1,
+                    self.norm_conv.weight_plus_1,
+                    eps=self.norm_key.eps,
+                )
+            else:
+                key_normed = self.norm_key(key_raw).reshape(B, T, self.hc_count, self.hidden_size)
+                query_normed = self.norm_query(hidden_states).reshape(B, T, self.hc_count, self.hidden_size)
+                gate = (
+                    mx.sum(
+                        key_normed.astype(mx.float32) * query_normed.astype(mx.float32),
+                        axis=-1,
+                        keepdims=True,
+                    )
+                    / math.sqrt(float(self.hidden_size))
+                )
+                gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
+                gated = (
+                    (mx.sigmoid(gate) * value.astype(mx.float32)[:, :, None, :])
+                    .astype(hidden_states.dtype)
+                    .reshape(B, T, self.hc_hidden_size)
+                )
+                normed = self.norm_conv(gated)
+            out_h = fused_ple_conv_tree(
+                gated,
+                normed,
+                prev_state,
+                self.conv_weight_2d,
+                tree_plan.parents,
+                hidden_in=hidden_in,
+            )
+            if snap_out is not None:
+                snap_out["is_tree"] = True
+                snap_out["tree_prev_conv"] = prev_state
+                snap_out["tree_gated_normed"] = normed
+            return out_h
 
         if (
             B == 1
@@ -3078,9 +3230,11 @@ class Qwen4GatedDeltaNet(nn.Module):
         *,
         capture_snapshots: bool = False,
         snap_out: Optional[Dict[str, Any]] = None,
+        tree_plan: Optional[Any] = None,
     ) -> mx.array:
         B, L, _ = hidden_states.shape
         assert self.in_proj_qkv is not None and self.in_proj_z is not None and self.out_proj is not None
+        is_tree = bool(tree_plan is not None and getattr(tree_plan, "is_tree", False))
 
         # Share input Basis_2048 once across in_proj_qkv and in_proj_z!
         prefill_rot_dtype = (
@@ -3099,6 +3253,7 @@ class Qwen4GatedDeltaNet(nn.Module):
             self.use_gdn_v2
             and use_fused
             and not capture_snapshots
+            and not is_tree
             and B == 1
             and L == 1
             and self._conv_weight_2d is not None
@@ -3161,6 +3316,7 @@ class Qwen4GatedDeltaNet(nn.Module):
 
         if (
             use_fused
+            and not is_tree
             and B == 1
             and 2 <= L <= 8
             and self._conv_weight_2d is not None
@@ -3198,7 +3354,84 @@ class Qwen4GatedDeltaNet(nn.Module):
                 snap_out["ssm_snaps"] = None
             return self.out_proj(y_normed, apply_right=True, apply_left=not return_rot, out_dtype=hidden_states.dtype)
 
-        if use_fused and L == 1 and self._conv_weight_2d is not None:
+        if is_tree:
+            if (
+                use_fused
+                and B == 1
+                and 1 <= L <= 16
+                and self._conv_weight_2d is not None
+                and self.head_k_dim == 128
+                and self.head_v_dim == 128
+                and self.conv_kernel_size == 4
+            ):
+                q_in, k_in, v, g, beta = fused_gdn_prefill_prework_slide4_tree(
+                    mixed_qkv,
+                    conv_state,
+                    self._conv_weight_2d,
+                    a,
+                    b,
+                    self.A_log,
+                    self.dt_bias,
+                    tree_plan.parents,
+                    num_k_heads=self.num_k_heads,
+                    num_v_heads=self.num_v_heads,
+                    head_k_dim=self.head_k_dim,
+                    head_v_dim=self.head_v_dim,
+                    fp32_silu=True,
+                )
+            else:
+                # Exact tree-walk conv1d + SiLU + L2-norm fallback for arbitrary test dimensions.
+                p_list = [int(p) for p in tree_plan.parents]
+                w2d = (
+                    self._conv_weight_2d
+                    if self._conv_weight_2d is not None
+                    else self.conv_weight[:, :, 0]
+                ).astype(mx.float32)  # (C, k)
+                conv_rows = []
+                for t_idx in range(L):
+                    taps: List[mx.array] = [mixed_qkv[:, t_idx, :]]
+                    cur = p_list[t_idx]
+                    hist_off = n_keep - 1
+                    for _step in range(1, self.conv_kernel_size):
+                        if cur >= 0:
+                            taps.append(mixed_qkv[:, cur, :])
+                            cur = p_list[cur]
+                        else:
+                            taps.append(conv_state[:, max(hist_off, 0), :])
+                            hist_off -= 1
+                    taps.reverse()  # oldest -> newest matching conv_w[:, 0..k-1]
+                    acc = mx.zeros((B, self.conv_dim), dtype=mx.float32)
+                    for j_tap, tap_val in enumerate(taps):
+                        acc = acc + tap_val.astype(mx.float32) * w2d[:, j_tap]
+                    conv_rows.append(nn.silu(acc).astype(mixed_qkv.dtype)[:, None, :])
+                conv_out = mx.concatenate(conv_rows, axis=1)
+                q_flat, k_flat, v_flat = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
+                q = q_flat.reshape(B, L, self.num_k_heads, self.head_k_dim)
+                k = k_flat.reshape(B, L, self.num_k_heads, self.head_k_dim)
+                v = v_flat.reshape(B, L, self.num_v_heads, self.head_v_dim)
+                q_f = q.astype(mx.float32)
+                q_in = (
+                    (q_f * mx.rsqrt(mx.sum(q_f * q_f, axis=-1, keepdims=True) + 1e-6))
+                    * (self.head_k_dim ** -0.5)
+                ).astype(v.dtype)
+                k_f = k.astype(mx.float32)
+                k_in = (k_f * mx.rsqrt(mx.sum(k_f * k_f, axis=-1, keepdims=True) + 1e-6)).astype(v.dtype)
+                g = mx.exp(-mx.exp(self.A_log) * nn.softplus(a.astype(mx.float32) + self.dt_bias))
+                beta = mx.sigmoid(b.astype(mx.float32))
+            # Never clobber cache[0] or cache[1] during tree verification!
+            out, new_state, base_ssm, pending = qwen4_gdn_step_or_deferred(
+                q_in, k_in, v, g, beta, cache, write_state=False, tree_meta=tree_plan
+            )
+            if want_snap:
+                snap_out["is_tree"] = True
+                snap_out["conv_history"] = None
+                snap_out["conv_pair"] = (conv_state, mixed_qkv)
+                snap_out["pre_ssm"] = base_ssm
+                snap_out["pending_prefix"] = pending
+                snap_out["replay_args"] = (q_in, k_in, v, g, beta)
+                snap_out["ssm_snaps"] = None
+                snap_out["state_written"] = new_state is not None
+        elif use_fused and L == 1 and self._conv_weight_2d is not None:
             q_in, k_in, v, g, beta, new_conv_state = fused_gdn_pre_delta_decode(
                 mixed_qkv, a, b, conv_state, self._conv_weight_2d, self.A_log, self.dt_bias,
                 key_dim=self.key_dim, value_dim=self.value_dim,
@@ -3216,7 +3449,7 @@ class Qwen4GatedDeltaNet(nn.Module):
                 snap_out["ssm_snaps"] = None
         elif (
             use_fused
-            and 2 <= L <= 8
+            and 2 <= L <= 16
             and self._conv_weight_2d is not None
             and self.head_k_dim == 128
             and self.head_v_dim == 128
@@ -3914,6 +4147,180 @@ class Qwen4Attention(nn.Module):
 
         return attn_parts[0] if len(attn_parts) == 1 else mx.concatenate(attn_parts, axis=2)
 
+    def _compute_qsa_tree_top_blocks(
+        self,
+        hidden_states: mx.array,
+        offset: int,
+        kv_len: int,
+        idx_cache: Optional[Dict[str, Any]],
+        depths: Sequence[int],
+        *,
+        capture_snapshots: bool = False,
+        idx_snap_out: Optional[Dict[str, Any]] = None,
+    ) -> Optional[mx.array]:
+        """Compute historical QSA `top_blocks` for a speculative tree WITHOUT pooling tree tokens."""
+        B, L, _ = hidden_states.shape
+        idx_q_w_t, idx_k_w_t = self._get_index_qk_weights_t()
+        raw_k_cur = mx.matmul(hidden_states, idx_k_w_t)  # (B, L, 128)
+
+        # Flush historical pending chunks strictly < offset BEFORE snapshotting when sparse or pending queue grows.
+        if idx_cache is not None and (
+            kv_len > self.idx_budget or len(idx_cache.get("pending_chunks") or ()) >= 16
+        ):
+            pending = idx_cache.get("pending_chunks")
+            if pending:
+                prev_partial = idx_cache.get("partial_keys")
+                parts = ([prev_partial] if prev_partial is not None else []) + list(pending)
+                partial = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+                pending.clear()
+                n_pooled = int(idx_cache.get("n_pooled", 0))
+                n_avail = int(partial.shape[1])
+                n_new = n_avail // self.idx_compress
+                rem = n_avail - n_new * self.idx_compress
+                pooled_keys = idx_cache.get("pooled_keys")
+                if n_new > 0:
+                    if (
+                        qwen4_qsa_fast_indexer_enabled()
+                        and self.idx_head_dim == 128
+                        and self.rotary_dim in (0, 64)
+                    ):
+                        new_pooled = qwen4_qsa_pool_aligned(
+                            partial[:, : n_new * self.idx_compress, :],
+                            self.idx_k_norm.weight_plus_1,
+                            block_offset=n_pooled,
+                            compress_ratio=self.idx_compress,
+                            rotary_dim=self.rotary_dim,
+                            rope_theta=self.rope_theta,
+                            eps=self.idx_k_norm.eps,
+                        )
+                    else:
+                        blk_k = partial[:, : n_new * self.idx_compress, :].reshape(
+                            B, n_new, self.idx_compress, self.idx_head_dim
+                        )
+                        new_pooled = self.idx_k_norm(
+                            mx.mean(blk_k.astype(mx.float32), axis=2).astype(partial.dtype)
+                        )
+                        new_pooled = mx.fast.rope(
+                            new_pooled[:, None, :, :],
+                            dims=self.rotary_dim,
+                            traditional=False,
+                            base=self.rope_theta,
+                            scale=float(self.idx_compress),
+                            offset=n_pooled,
+                        )[:, 0, :, :]
+                    step_blocks = 256
+                    need_blocks = n_pooled + n_new
+                    if pooled_keys is None or need_blocks > int(pooled_keys.shape[1]):
+                        cur_cap = int(pooled_keys.shape[1]) if pooled_keys is not None else 0
+                        geom_cap = min(cur_cap * 2, cur_cap + 2048) if cur_cap > 0 else step_blocks
+                        target_cap = max(need_blocks, geom_cap)
+                        new_cap = ((target_cap + step_blocks - 1) // step_blocks) * step_blocks
+                        new_buf = mx.zeros((B, new_cap, self.idx_head_dim), dtype=new_pooled.dtype)
+                        if pooled_keys is not None and n_pooled > 0:
+                            new_buf[:, :n_pooled, :] = pooled_keys[:, :n_pooled, :]
+                        pooled_keys = new_buf
+                    pooled_keys[:, n_pooled : n_pooled + n_new, :] = new_pooled
+                    n_pooled += n_new
+                    idx_cache["pooled_keys"] = pooled_keys
+                    idx_cache["n_pooled"] = n_pooled
+                idx_cache["partial_keys"] = partial[:, n_new * self.idx_compress :, :] if rem > 0 else None
+
+        if capture_snapshots and idx_snap_out is not None and idx_cache is not None:
+            idx_snap_out["is_tree"] = True
+            idx_snap_out["prev_offset"] = int(offset)
+            idx_snap_out["base_pooled"] = int(idx_cache.get("n_pooled", 0))
+            idx_snap_out["prev_partial"] = idx_cache.get("partial_keys")
+            idx_snap_out["prev_pending"] = list(idx_cache.get("pending_chunks") or ())
+            idx_snap_out["tree_raw_k"] = raw_k_cur
+            idx_snap_out["compress"] = int(self.idx_compress)
+
+        if kv_len <= self.idx_budget or idx_cache is None:
+            return None
+
+        n_blocks = int(idx_cache.get("n_pooled", 0))
+        if n_blocks <= self.idx_block_topk:
+            # Every completed historical block fits within top-k -> exact dense over history + tree_mask!
+            return None
+
+        pooled_k = idx_cache["pooled_keys"][:, :n_blocks, :]  # (B, n_blocks, 128)
+        idx_q_raw = mx.matmul(hidden_states, idx_q_w_t)
+        idx_q_n = self.idx_q_norm(
+            idx_q_raw.reshape(B, L, self.idx_n_heads, self.idx_head_dim)
+        ).transpose(0, 2, 1, 3)  # (B, H_idx, L, D_idx)
+        # Apply exact per-node NeoX RoPE at `offset + depths[t]`
+        if self.rotary_dim > 0:
+            half = self.rotary_dim // 2
+            pos = mx.array([offset + int(d) for d in depths], dtype=mx.float32)[:, None]
+            inv_freq = mx.exp(
+                -math.log(self.rope_theta)
+                * (2.0 * mx.arange(half, dtype=mx.float32) / float(self.rotary_dim))
+            )
+            ang = pos * inv_freq[None, :]
+            c_r = mx.cos(ang)[None, None, :, :]
+            s_r = mx.sin(ang)[None, None, :, :]
+            q_f = idx_q_n.astype(mx.float32)
+            q1 = q_f[..., :half]
+            q2 = q_f[..., half : self.rotary_dim]
+            q_rot = mx.concatenate([q1 * c_r - q2 * s_r, q2 * c_r + q1 * s_r], axis=-1)
+            idx_q = mx.concatenate([q_rot, q_f[..., self.rotary_dim :]], axis=-1).astype(idx_q_n.dtype)
+        else:
+            idx_q = idx_q_n
+        idx_q = idx_q.transpose(0, 2, 1, 3)  # (B, L, H_idx, D_idx)
+
+        k_sel = min(self.idx_block_topk, n_blocks)
+        if qwen4_qsa_fast_indexer_enabled() and self.idx_n_heads == 4 and self.idx_head_dim == 128:
+            return qwen4_qsa_indexer_select(
+                idx_q,
+                pooled_k,
+                offset,
+                top_k=k_sel,
+                compress_ratio=self.idx_compress,
+            )
+        scores = mx.matmul(
+            idx_q.astype(mx.float32),
+            pooled_k.astype(mx.float32)[:, None, :, :].swapaxes(-1, -2),
+        )
+        scores = mx.sum(mx.maximum(scores, 0.0), axis=2) / math.sqrt(float(self.idx_head_dim))
+        top_blk = mx.argpartition(-scores, kth=k_sel - 1, axis=-1)[..., :k_sel].astype(mx.int32)
+        return mx.sort(top_blk, axis=-1)
+
+    def _build_tree_bool_mask(
+        self,
+        ancestor_masks: Sequence[int],
+        past_len: int,
+        kv_len: int,
+        top_blocks: Optional[mx.array],
+    ) -> mx.array:
+        """Reference `(1, 1, L, kv_len)` boolean tree attention mask (dense or sparse + tree)."""
+        L = len(ancestor_masks)
+        tree_mat = np.zeros((L, L), dtype=np.bool_)
+        for i, m in enumerate(ancestor_masks):
+            mi = int(m)
+            for j in range(L):
+                if (mi >> j) & 1:
+                    tree_mat[i, j] = True
+        tree_part = mx.array(tree_mat)[None, None, :, :]  # (1, 1, L, L)
+        if past_len == 0:
+            return tree_part
+        if top_blocks is None:
+            hist_part = mx.ones((1, 1, L, past_len), dtype=mx.bool_)
+            return mx.concatenate([hist_part, tree_part], axis=-1)
+        tb = top_blocks
+        if tb.ndim == 3:
+            tb = tb[0]
+        comp = int(self.idx_compress)
+        n_complete = past_len // comp
+        hist_mat = np.zeros((L, past_len), dtype=np.bool_)
+        tb_np = np.asarray(tb, dtype=np.int32)
+        for i in range(L):
+            for blk in tb_np[i].tolist():
+                if 0 <= blk < n_complete:
+                    hist_mat[i, blk * comp : (blk + 1) * comp] = True
+            if n_complete * comp < past_len:
+                hist_mat[i, n_complete * comp : past_len] = True
+        hist_part = mx.array(hist_mat)[None, None, :, :]
+        return mx.concatenate([hist_part, tree_part], axis=-1)
+
     def __call__(
         self,
         hidden_states: mx.array,
@@ -3927,9 +4334,11 @@ class Qwen4Attention(nn.Module):
         capture_snapshots: bool = False,
         idx_snap_out: Optional[Dict[str, Any]] = None,
         last_only: bool = False,
+        tree_plan: Optional[Any] = None,
     ) -> mx.array:
         B, L, _ = hidden_states.shape
         assert self.q_proj is not None and self.k_proj is not None and self.v_proj is not None and self.o_proj is not None
+        is_tree = bool(tree_plan is not None and getattr(tree_plan, "is_tree", False))
 
         # Share input Basis_2048 ONCE across q, k, v!
         prefill_rot_dtype = (
@@ -3942,7 +4351,7 @@ class Qwen4Attention(nn.Module):
         )
 
         # Wave 1.2: Layer-39 `last_only=True` skips Q/SDPA/gate/O on rows 0..L-2 while caching ALL L K/V + index keys!
-        narrow_q = bool(last_only and L > 1 and not capture_snapshots)
+        narrow_q = bool(last_only and L > 1 and not capture_snapshots and not is_tree)
         L_q = 1 if narrow_q else L
         offset = cache.offset if cache is not None else 0
         q_offset = (offset + L - 1) if narrow_q else offset
@@ -3963,7 +4372,47 @@ class Qwen4Attention(nn.Module):
             mask = None
         else:
             q_out = self.q_proj(x_rot, apply_right=False, apply_left=True, out_dtype=hidden_states.dtype)
-            if use_fused and L == 1:
+            if is_tree and use_fused and 1 <= L <= 16:
+                queries, keys, gate = fused_qknorm_rope_multi(
+                    q_out, k_flat, self.q_norm.weight_plus_1, self.k_norm.weight_plus_1,
+                    self.q_norm.eps, offset, rope_theta=self.rope_theta,
+                    num_q_heads=self.num_heads, num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim, rotary_dim=self.rotary_dim,
+                    depths=tree_plan.depths,
+                )
+                values = v_flat.reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            elif is_tree:
+                q_split = q_out.reshape(B, L, self.num_heads, self.head_dim * 2)
+                queries, gate = mx.split(q_split, 2, axis=-1)
+                gate = gate.reshape(B, L, self.num_heads * self.head_dim)
+                queries = self.q_norm(queries).transpose(0, 2, 1, 3)
+                keys = self.k_norm(k_flat.reshape(B, L, self.num_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
+                values = v_flat.reshape(B, L, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+                q_parts = [
+                    mx.fast.rope(
+                        queries[:, :, t : t + 1, :],
+                        dims=self.rotary_dim,
+                        traditional=False,
+                        base=self.rope_theta,
+                        scale=1.0,
+                        offset=offset + int(tree_plan.depths[t]),
+                    )
+                    for t in range(L)
+                ]
+                k_parts = [
+                    mx.fast.rope(
+                        keys[:, :, t : t + 1, :],
+                        dims=self.rotary_dim,
+                        traditional=False,
+                        base=self.rope_theta,
+                        scale=1.0,
+                        offset=offset + int(tree_plan.depths[t]),
+                    )
+                    for t in range(L)
+                ]
+                queries = mx.concatenate(q_parts, axis=2)
+                keys = mx.concatenate(k_parts, axis=2)
+            elif use_fused and L == 1:
                 queries, keys, gate = fused_qknorm_rope_decode(
                     q_out, k_flat, self.q_norm.weight_plus_1, self.k_norm.weight_plus_1,
                     self.q_norm.eps, offset, rope_theta=self.rope_theta,
@@ -4019,7 +4468,80 @@ class Qwen4Attention(nn.Module):
         )
         gate_fused = False
 
-        if isinstance(cache, TQ4KVCache):
+        if is_tree:
+            tree_mask_mx = mx.array(tree_plan.ancestor_masks, dtype=mx.uint32)
+            if isinstance(cache, TQ4KVCache):
+                raw_kv = (keys, values)
+                kv_len = int(cache.update(keys, values))
+                top_blk = self._compute_qsa_tree_top_blocks(
+                    hidden_states,
+                    offset,
+                    kv_len,
+                    idx_cache,
+                    tree_plan.depths,
+                    capture_snapshots=capture_snapshots,
+                    idx_snap_out=idx_snap_out,
+                )
+                pass_gate = gate if (std_qsa_geom and L_q >= 2) else None
+                attn = cache.quantized_sdpa(
+                    queries,
+                    scale=self.scale,
+                    mask=None,
+                    top_blocks=top_blk,
+                    compress_ratio=self.idx_compress,
+                    raw_kv=raw_kv,
+                    past_len=offset,
+                    gate=pass_gate,
+                    tree_mask=tree_mask_mx,
+                )
+                gate_fused = pass_gate is not None
+            else:
+                if cache is not None:
+                    keys, values = cache.update_and_fetch(keys, values)
+                kv_len = int(keys.shape[2])
+                top_blk = self._compute_qsa_tree_top_blocks(
+                    hidden_states,
+                    offset,
+                    kv_len,
+                    idx_cache,
+                    tree_plan.depths,
+                    capture_snapshots=capture_snapshots,
+                    idx_snap_out=idx_snap_out,
+                )
+                if std_qsa_geom and 1 <= L_q <= 16 and top_blk is None and qwen4_direct_vector_sdpa_enabled():
+                    pass_gate = gate if L_q >= 2 else None
+                    attn = qwen4_direct_vector_sdpa(
+                        queries,
+                        keys,
+                        values,
+                        past_len=offset,
+                        scale=self.scale,
+                        gate=pass_gate,
+                        tree_mask=tree_mask_mx,
+                    )
+                    gate_fused = pass_gate is not None
+                elif std_qsa_geom and 1 <= L_q <= 16 and qwen4_qsa_gqa8_attn_enabled():
+                    pass_gate = gate if L_q >= 2 else None
+                    attn = qwen4_qsa_dense_gqa8_attention(
+                        queries,
+                        keys,
+                        values,
+                        past_len=offset,
+                        scale=self.scale,
+                        top_blocks=top_blk,
+                        compress_ratio=self.idx_compress,
+                        gate=pass_gate,
+                        tree_mask=tree_mask_mx,
+                    )
+                    gate_fused = pass_gate is not None
+                else:
+                    eff_tree_mask = self._build_tree_bool_mask(
+                        tree_plan.ancestor_masks, offset, kv_len, top_blk
+                    )
+                    attn = _sdpa_prefill_maybe_fused(
+                        queries, keys, values, scale=self.scale, mask=eff_tree_mask
+                    )
+        elif isinstance(cache, TQ4KVCache):
             raw_kv = (keys, values)
             kv_len = int(cache.update(keys, values))
             want_top_blocks = (
@@ -5011,8 +5533,10 @@ class Qwen4DecoderLayer(nn.Module):
         attn_last_only: bool = False,
         pre_multi_hc: Optional[Tuple[mx.array, mx.array, Optional[mx.array]]] = None,
         next_multi_hc: Optional[Qwen4GatedResidual] = None,
+        tree_plan: Optional[Any] = None,
     ):
         B, T, _ = hidden_states.shape
+        is_tree = bool(tree_plan is not None and getattr(tree_plan, "is_tree", False))
         if self.ple is not None:
             assert ple_embeddings is not None
             hidden_states = self.ple(
@@ -5021,11 +5545,18 @@ class Qwen4DecoderLayer(nn.Module):
                 ple_cache=ple_cache,
                 snap_out=ple_snap_out,
                 hidden_in=hidden_states,
+                tree_plan=tree_plan if is_tree else None,
             )
             pre_prologue = None
             pre_multi_hc = None
 
-        use_hc_fuse_path = B == 1 and T == 1 and not capture_snapshots and self.supports_hc_fuse_decode(use_fused)
+        use_hc_fuse_path = (
+            B == 1
+            and T == 1
+            and not capture_snapshots
+            and not is_tree
+            and self.supports_hc_fuse_decode(use_fused)
+        )
         if use_hc_fuse_path:
             if pre_prologue is not None:
                 normed, normed_rot = pre_prologue
@@ -5109,6 +5640,7 @@ class Qwen4DecoderLayer(nn.Module):
             not last_only
             and not attn_last_only
             and not capture_snapshots
+            and not is_tree
             and 9 <= B * T <= 4096
             and qwen4_hc_prefill_fused_enabled()
             and self.attn_hyper_connection.supports_hc_multi_fused(hyper_in)
@@ -5120,7 +5652,7 @@ class Qwen4DecoderLayer(nn.Module):
         attn_inj_w: Optional[mx.array] = None
         attn_hyper_0: Optional[mx.array] = None
 
-        if self.attn_hyper_connection.use_fused_hc and B == 1 and T == 1 and use_fused and not capture_snapshots:
+        if self.attn_hyper_connection.use_fused_hc and B == 1 and T == 1 and use_fused and not capture_snapshots and not is_tree:
             if self.is_linear:
                 assert self.linear_attn is not None and self.linear_attn.out_proj is not None
                 sub_rot = self.linear_attn(mixed, cache=layer_cache, use_fused=use_fused, return_rot=True)
@@ -5139,6 +5671,7 @@ class Qwen4DecoderLayer(nn.Module):
                     use_fused=use_fused,
                     capture_snapshots=capture_snapshots,
                     snap_out=gdn_snap_out,
+                    tree_plan=tree_plan if is_tree else None,
                 )
             else:
                 assert self.self_attn is not None
@@ -5151,6 +5684,7 @@ class Qwen4DecoderLayer(nn.Module):
                     capture_snapshots=capture_snapshots,
                     idx_snap_out=idx_snap_out,
                     last_only=attn_last_only,
+                    tree_plan=tree_plan if is_tree else None,
                 )
             if (last_only or attn_last_only) and T > 1:
                 hyper_in = hyper_in[:, -1:, :]
@@ -5352,14 +5886,147 @@ class CoastlineQwen4Cache:
         """Materialize any deferred in-register GDN rollback tuples back into layer caches."""
         return flush_qwen4_cache_deferred(self)
 
-    def rollback(self, keep: int, verify_len: int) -> None:
-        """Exact O(1) rollback after a `verify_len`-token speculative verify, keeping `keep` tokens."""
+    def rollback(
+        self,
+        keep: int,
+        verify_len: int,
+        *,
+        commit_indices: Optional[Sequence[int]] = None,
+    ) -> None:
+        """Exact O(1) rollback after a linear or tree speculative verify, keeping `keep` tokens."""
         keep = int(keep)
         verify_len = int(verify_len)
         if keep < 0 or keep > verify_len:
             raise ValueError(f"Invalid rollback keep={keep} for verify_len={verify_len}")
+        is_tree_snap = (
+            commit_indices is not None
+            or any(s.get("is_tree") for s in self._verify_gdn_snaps.values())
+            or any(s.get("is_tree") for s in self._verify_idx_snaps.values())
+            or bool(self._verify_ple_snap.get("is_tree"))
+        )
         try:
-            if keep < verify_len:
+            if is_tree_snap:
+                c_idx = (
+                    [int(x) for x in commit_indices]
+                    if commit_indices is not None
+                    else list(range(keep))
+                )
+                if len(c_idx) != keep:
+                    raise ValueError(
+                        f"commit_indices length ({len(c_idx)}) != keep ({keep})"
+                    )
+                for pos_i, idx in enumerate(c_idx):
+                    if idx < 0 or idx >= verify_len:
+                        raise ValueError(
+                            f"commit_indices[{pos_i}]={idx} out of range [0, {verify_len})"
+                        )
+                    if pos_i > 0 and idx <= c_idx[pos_i - 1]:
+                        raise ValueError(
+                            f"commit_indices must be strictly ascending, got {c_idx}"
+                        )
+                is_linear_cidx = c_idx == list(range(keep))
+                c_idx_mx = mx.array(c_idx, dtype=mx.int32) if (keep > 0 and not is_linear_cidx) else None
+
+                for i, c in enumerate(self.layer_caches):
+                    if isinstance(c, TQ4KVCache):
+                        past_len = int(c.offset) - verify_len
+                        c.compact_commit(past_len, c_idx, verify_len)
+                    elif isinstance(c, KVCache):
+                        past_len = int(c.offset) - verify_len
+                        if keep == 0:
+                            c.trim(verify_len)
+                        else:
+                            assert c.keys is not None and c.values is not None
+                            c.keys, c.values = qwen4_qsa_compact_kv_rows(
+                                c.keys, c.values, past_len, c_idx
+                            )
+                            c.offset = past_len + keep
+                    else:
+                        snap = self._verify_gdn_snaps.get(i)
+                        if snap is None:
+                            raise RuntimeError(
+                                f"Missing GDN verification snapshot for layer {i} during tree rollback({keep}, {verify_len})."
+                            )
+                        n_keep = int(self.config.linear_conv_kernel_dim) - 1
+                        prev_conv, mqkv = snap["conv_pair"]
+                        if keep == 0:
+                            c[0] = prev_conv
+                        else:
+                            kept_mqkv = (
+                                mqkv[:, :keep, :]
+                                if is_linear_cidx
+                                else mqkv[:, c_idx_mx, :]
+                            )
+                            if keep >= n_keep:
+                                c[0] = mx.contiguous(kept_mqkv[:, -n_keep:, :])
+                            else:
+                                c[0] = mx.concatenate(
+                                    [prev_conv[:, keep:, :], kept_mqkv], axis=1
+                                )
+                        qwen4_gdn_rollback_layer(
+                            c, snap, keep, verify_len, commit_indices=c_idx
+                        )
+
+                for i, d in self.idx_caches.items():
+                    isnap = self._verify_idx_snaps.get(i)
+                    if isnap is None:
+                        raise RuntimeError(
+                            f"Missing QSA indexer snapshot for layer {i} during tree rollback({keep}, {verify_len})."
+                        )
+                    if isnap.get("is_tree"):
+                        d["n_pooled"] = int(isnap["base_pooled"])
+                        if d["n_pooled"] == 0:
+                            d.pop("pooled_keys", None)
+                        d["partial_keys"] = isnap.get("prev_partial")
+                        prev_pend = list(isnap.get("prev_pending") or ())
+                        if keep > 0:
+                            raw_k = isnap["tree_raw_k"]
+                            kept_raw_k = (
+                                raw_k[:, :keep, :]
+                                if is_linear_cidx
+                                else raw_k[:, c_idx_mx, :]
+                            )
+                            d["pending_chunks"] = prev_pend + [mx.contiguous(kept_raw_k)]
+                        else:
+                            d["pending_chunks"] = prev_pend
+                    else:
+                        compress = int(isnap["compress"])
+                        new_off = int(isnap["prev_offset"]) + keep
+                        new_n_pooled = new_off // compress
+                        rem = new_off - new_n_pooled * compress
+                        s0 = (new_n_pooled - int(isnap["base_pooled"])) * compress
+                        raw_tail = isnap["raw_tail"]
+                        d["n_pooled"] = new_n_pooled
+                        d["pending_chunks"] = []
+                        if new_n_pooled == 0:
+                            d.pop("pooled_keys", None)
+                        d["partial_keys"] = (
+                            mx.contiguous(raw_tail[:, s0 : s0 + rem, :]) if rem > 0 else None
+                        )
+
+                if self._verify_ple_snap:
+                    if "tree_prev_ctx" in self._verify_ple_snap and "tree_tokens" in self._verify_ple_snap:
+                        ctx_len = int(self.config.ngram_size) - 1
+                        prev_ctx = self._verify_ple_snap["tree_prev_ctx"]
+                        tree_toks = self._verify_ple_snap["tree_tokens"]
+                        if keep > 0:
+                            kept_toks = tree_toks[:, c_idx]
+                            full_ctx = np.concatenate([prev_ctx, kept_toks], axis=-1)
+                            ctx = full_ctx[:, -ctx_len:].copy()
+                        else:
+                            ctx = prev_ctx.copy()
+                        self.ple_cache["ngram_ctx"] = ctx
+                        self.ple_cache["ngram_ctx_mx"] = mx.array(ctx, dtype=mx.int64)
+                        self.ple_cache["ngram_ctx_gpu_dirty"] = False
+                    if "tree_gated_normed" in self._verify_ple_snap:
+                        short_len = (int(self.config.ple_conv_kernel_size) - 1) * int(self.config.ngram_size)
+                        self.ple_cache["conv_state"] = reconstruct_ple_conv_state_tree(
+                            self._verify_ple_snap.get("tree_prev_conv"),
+                            self._verify_ple_snap["tree_gated_normed"],
+                            c_idx,
+                            state_len=short_len,
+                        )
+            elif keep < verify_len:
                 trim_n = verify_len - keep
                 for i, c in enumerate(self.layer_caches):
                     if isinstance(c, (KVCache, TQ4KVCache)):
@@ -5435,6 +6102,7 @@ class CoastlineQwen4Model(nn.Module):
     _supports_tail_absorb_last_only = True
     _supports_forward_hidden_last_only = True
     _supports_input_ids_np = True
+    _supports_spec_tree = True
 
     def __init__(
         self,
@@ -5511,10 +6179,12 @@ class CoastlineQwen4Model(nn.Module):
         tap_mode: str = "post_next_hc_mix",
         capture_snapshots: bool = False,
         last_only: bool = False,
+        tree_plan: Optional[Any] = None,
     ) -> Union[mx.array, Tuple[mx.array, mx.array]]:
         del variant
         assert self.embed_tokens is not None
         B, T = input_ids.shape
+        is_tree = bool(tree_plan is not None and getattr(tree_plan, "is_tree", False))
         tap_order = [int(x) for x in tap_layers] if tap_layers else []
         tap_set = set(tap_order)
         if tap_order and tap_mode not in ("post_next_hc_mix", "layer_output_mean"):
@@ -5539,7 +6209,8 @@ class CoastlineQwen4Model(nn.Module):
         )
         async_batch_on = _resolve_engram_async_batch()
         if (
-            async_pipe_explicit_off
+            is_tree
+            or async_pipe_explicit_off
             or self.engram_table is None
             or self.engram_table.mode == "metal_nocopy"
             or B != 1
@@ -5624,7 +6295,7 @@ class CoastlineQwen4Model(nn.Module):
                     # Deterministic main-thread ngram_ctx update & verify snapshot BEFORE async I/O.
                     ngram_ids = ple_lyr.compute_ngram_ids(ids_np, ple_c, snap_out=ple_snap_dict)
                     engram_future = self._get_engram_exec().submit(
-                        self.engram_table.gather_np, ngram_ids
+                        self.engram_table._gather_bf16_u16_np, ngram_ids
                     )
 
                 # 1. Queue Embed + pre-PLE layers (0 .. first_ple_idx - 1) on Metal GPU immediately!
@@ -5698,8 +6369,8 @@ class CoastlineQwen4Model(nn.Module):
 
                 # 2. Join background Engram gather (or run concurrently while GPU executes Layer 0).
                 if engram_future is not None:
-                    y_f32 = engram_future.result()
-                    ple_embeddings = mx.array(y_f32).astype(mx.bfloat16)
+                    y_bf16_u16 = engram_future.result()
+                    ple_embeddings = mx.array(y_bf16_u16).view(mx.bfloat16)
                 else:
                     ids_np = np.array([[int(input_ids.item())]], dtype=np.int64)
                     ngram_ids = ple_lyr.compute_ngram_ids(ids_np, ple_c, snap_out=ple_snap_dict)
@@ -5802,7 +6473,14 @@ class CoastlineQwen4Model(nn.Module):
         # Pre-Layer-0 Engram gather (zero mid-network sync!)
         ple_embeddings: Optional[mx.array] = None
         if ple_lyr is not None and self.engram_table is not None:
-            if (
+            if is_tree:
+                ple_c = cache.ple_cache if cache is not None else None
+                ids_np = input_ids_np if input_ids_np is not None else np.asarray(input_ids, dtype=np.int64)
+                ngram_ids = ple_lyr.compute_ngram_ids_tree(
+                    ids_np, tree_plan.parents, ple_c, snap_out=ple_snap_dict
+                )
+                ple_embeddings = self.engram_table.gather(ngram_ids)
+            elif (
                 self.engram_table.mode == "metal_nocopy"
                 and self.engram_table.q_packed_mx is not None
                 and self.engram_table.scales_mx is not None
@@ -5901,19 +6579,25 @@ class CoastlineQwen4Model(nn.Module):
         n_layers = len(self.layers)
         narrow_last = bool(
             last_only
+            and not is_tree
             and T >= 32
             and tail_narrow_enabled()
             and (n_layers - 1) not in tap_set
         )
         attn_narrow_last = bool(
             last_only
+            and not is_tree
             and T >= 32
             and (n_layers - 1) not in tap_set
             and qwen4_attn_last_only_enabled(self.config.hidden_size, self.config.head_dim)
         )
         pre_pro: Optional[Tuple[mx.array, mx.array]] = None
         pre_multi_hc: Optional[Tuple[mx.array, mx.array, Optional[mx.array]]] = None
-        eval_per_layer = (B * T >= 512) and (_qwen4_gpu_moe_prefill_enabled() or qwen4_fused_moe_mma_enabled())
+        _ws_bytes = get_metal_working_set_bytes()
+        _tight_ws = (get_host_memory_gib() < 20.0) or (0 < _ws_bytes < 20 * (1024 ** 3))
+        eval_per_layer = (B * T >= (256 if _tight_ws else 512)) and (
+            _qwen4_gpu_moe_prefill_enabled() or qwen4_fused_moe_mma_enabled()
+        )
         prefill_async_window = resolve_qwen4_prefill_async_window() if eval_per_layer else 0
         decode_async_cuts: Tuple[int, ...] = (
             _resolve_async_pipe_cuts()
@@ -5923,7 +6607,13 @@ class CoastlineQwen4Model(nn.Module):
         pending_layer_evals: "deque[List[Any]]" = deque()
         for i, layer in enumerate(self.layers):
             next_hc = None
-            if B == 1 and T == 1 and not capture_snapshots and layer.supports_hc_fuse_decode(self.use_fused):
+            if (
+                B == 1
+                and T == 1
+                and not capture_snapshots
+                and not is_tree
+                and layer.supports_hc_fuse_decode(self.use_fused)
+            ):
                 cand_hc = (
                     self.layers[i + 1].attn_hyper_connection
                     if (i + 1 < n_layers and self.layers[i + 1].ple is None)
@@ -5939,6 +6629,7 @@ class CoastlineQwen4Model(nn.Module):
                 next_hc is None
                 and 9 <= B * T <= 4096
                 and not capture_snapshots
+                and not is_tree
                 and qwen4_hc_prefill_fused_enabled()
                 and not (is_last_layer and (narrow_last or attn_narrow_last))
                 and attn_hc is not None
@@ -5992,6 +6683,8 @@ class CoastlineQwen4Model(nn.Module):
                 layer_kwargs["last_only"] = True
             if attn_narrow_last and is_last_layer and getattr(layer, "_supports_last_only", False):
                 layer_kwargs["attn_last_only"] = True
+            if is_tree:
+                layer_kwargs["tree_plan"] = tree_plan
             res = layer(h, **layer_kwargs)
             if next_hc is not None:
                 h, pre_pro = res
@@ -6070,6 +6763,7 @@ class CoastlineQwen4Model(nn.Module):
         last_only: bool = False,
         variant: str = "auto",
         input_ids_np: Optional[np.ndarray] = None,
+        tree_plan: Optional[Any] = None,
     ) -> mx.array:
         assert self.lm_head is not None
         h_out = self.forward_hidden(
@@ -6078,6 +6772,7 @@ class CoastlineQwen4Model(nn.Module):
             variant=variant,
             input_ids_np=input_ids_np,
             last_only=last_only,
+            tree_plan=tree_plan,
         )
         if last_only and h_out.shape[1] > 1:
             h_out = h_out[:, -1:, :]

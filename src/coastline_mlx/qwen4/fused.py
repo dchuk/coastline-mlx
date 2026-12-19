@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import mlx.core as mx
 from mlx_lm.models.gated_delta import gated_delta_kernel as _mlx_lm_gated_delta_kernel
@@ -29,8 +29,11 @@ from coastline_mlx.kernels.gdn_deferred import (
     replay_gated_delta_state,
 )
 from coastline_mlx.kernels.gdn_prefill_opt import (
+    _reference_gdn_verify_tree,
     fused_gdn_commit_4row,
     fused_gdn_verify_4row,
+    fused_gdn_verify_tree_s1,
+    fused_gdn_verify_tree_s3,
     gdn_verify_4row_enabled,
 )
 from coastline_mlx.qwen4.basis import _FWHT_POW2_HEADER
@@ -593,6 +596,40 @@ def flush_qwen4_cache_deferred(cache: Any) -> int:
     return flushed
 
 
+def _extract_tree_gdn_meta(
+    tree_meta: Any,
+) -> Tuple[bool, int, Optional[Any], Optional[Any]]:
+    """Extract `(is_tree, max_fork_slots, load_slots, save_slots)` from dict or dataclass `tree_meta`."""
+    if isinstance(tree_meta, dict):
+        load_slots = tree_meta.get("load_slots", tree_meta.get("gdn_load_slots"))
+        save_slots = tree_meta.get("save_slots", tree_meta.get("gdn_save_slots"))
+        max_fork_slots = tree_meta.get("max_fork_slots")
+        is_tree_raw = tree_meta.get("is_tree")
+    else:
+        load_slots = getattr(tree_meta, "load_slots", getattr(tree_meta, "gdn_load_slots", None))
+        save_slots = getattr(tree_meta, "save_slots", getattr(tree_meta, "gdn_save_slots", None))
+        max_fork_slots = getattr(tree_meta, "max_fork_slots", None)
+        is_tree_raw = getattr(tree_meta, "is_tree", None)
+
+    if load_slots is None or save_slots is None:
+        return False, 0, None, None
+
+    if max_fork_slots is None:
+        if isinstance(save_slots, mx.array):
+            # Conservative 3-slot route without forcing a host sync when caller omitted max_fork_slots.
+            eff_slots = 3
+        else:
+            eff_slots = max((int(s) + 1 for s in save_slots if 0 <= int(s) < 254), default=0)
+    else:
+        eff_slots = int(max_fork_slots)
+
+    if is_tree_raw is None:
+        is_tree = eff_slots > 0
+    else:
+        is_tree = bool(is_tree_raw)
+    return is_tree, eff_slots, load_slots, save_slots
+
+
 def qwen4_gdn_step_or_deferred(
     q_in: mx.array,
     k_in: mx.array,
@@ -603,22 +640,105 @@ def qwen4_gdn_step_or_deferred(
     *,
     t1_f4_fn: Optional[Callable[..., Tuple[mx.array, mx.array]]] = None,
     write_state: bool = True,
+    tree_meta: Optional[Any] = None,
 ) -> Tuple[mx.array, Optional[mx.array], mx.array, Optional[Tuple[mx.array, mx.array, mx.array, mx.array]]]:
-    """Run Qwen4 GDN recurrence, fusing any pending deferred replay in registers.
+    """Run Qwen4 GDN recurrence, fusing any pending deferred replay in registers (or tree verify).
 
     Matches `fused_gated_delta_t1_f4` and `mlx_lm.models.gated_delta.gated_delta_kernel`
     (`Hv=32, Hk=16, Dk=128, Dv=128`, scalar `g [B, T, Hv]`, grouped `hk = hv // 2`).
 
+    When `tree_meta is not None` and represents a branching tree, flushes any `pending`
+    replay first via `fused_gdn_commit_4row` so tree verify always starts from exact base
+    state, then dispatches `fused_gdn_verify_tree_s1` (`max_fork_slots <= 1`) or
+    `fused_gdn_verify_tree_s3` (`2 <= max_fork_slots <= 3`).
+
     Returns:
         `(out, new_state, base_ssm, pending_prefix)` where `(base_ssm, pending_prefix)`
         can be stored directly in `snap_out["pre_ssm"]` / `snap_out["pending_prefix"]`.
-        `new_state` may be `None` when `write_state=False` and the 4-row verify kernel runs.
+        `new_state` may be `None` when `write_state=False` and a 4-row/tree verify kernel runs.
     """
     state, pending = get_qwen4_gdn_ssm_and_pending(layer_cache)
     B, L, Hk, Dk = (int(x) for x in q_in.shape)
     Hv, Dv = int(v.shape[2]), int(v.shape[3])
     if state is None:
         state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
+
+    if tree_meta is not None:
+        is_tree, max_fork_slots, load_slots, save_slots = _extract_tree_gdn_meta(tree_meta)
+        if is_tree and load_slots is not None and save_slots is not None:
+            if pending is not None:
+                kp, vp, gp, bp = pending
+                if (
+                    int(kp.shape[0]) == 1
+                    and 1 <= int(kp.shape[1]) <= 16
+                    and int(kp.shape[-1]) == 128
+                    and int(vp.shape[-1]) == 128
+                    and int(vp.shape[2]) % int(kp.shape[2]) == 0
+                    and gdn_verify_4row_enabled()
+                ):
+                    state = fused_gdn_commit_4row(kp, vp, gp, bp, state_in=state)
+                else:
+                    state = replay_gated_delta_state(kp, vp, gp, bp, state_in=state)
+                set_qwen4_gdn_ssm_state(layer_cache, state, clear_pending=True)
+                pending = None
+
+            if (
+                B == 1
+                and 1 <= L <= 16
+                and Dk == 128
+                and Dv == 128
+                and Hv % Hk == 0
+                and gdn_verify_4row_enabled()
+            ):
+                if max_fork_slots <= 1:
+                    out, new_state = fused_gdn_verify_tree_s1(
+                        q_in,
+                        k_in,
+                        v,
+                        g,
+                        beta,
+                        state,
+                        load_slots,
+                        save_slots,
+                        write_state=bool(write_state),
+                    )
+                elif max_fork_slots <= 3:
+                    out, new_state = fused_gdn_verify_tree_s3(
+                        q_in,
+                        k_in,
+                        v,
+                        g,
+                        beta,
+                        state,
+                        load_slots,
+                        save_slots,
+                        write_state=bool(write_state),
+                    )
+                else:
+                    out, new_state = _reference_gdn_verify_tree(
+                        q_in,
+                        k_in,
+                        v,
+                        g,
+                        beta,
+                        state,
+                        load_slots,
+                        save_slots,
+                        write_state=bool(write_state),
+                    )
+            else:
+                out, new_state = _reference_gdn_verify_tree(
+                    q_in,
+                    k_in,
+                    v,
+                    g,
+                    beta,
+                    state,
+                    load_slots,
+                    save_slots,
+                    write_state=bool(write_state),
+                )
+            return out, new_state, state, None
 
     if pending is not None:
         out, new_state = fused_gated_delta_deferred_step(
@@ -648,18 +768,37 @@ def qwen4_gdn_rollback_layer(
     snap: Dict[str, Any],
     keep: int,
     verify_len: int,
+    commit_indices: Optional[Sequence[int]] = None,
 ) -> None:
     """Roll back one Qwen4 GDN layer's SSM state using deferred in-register replay.
 
     `keep` is the count of kept tokens from the verify block (`0 <= keep <= verify_len`).
-    On `0 < keep < verify_len` (and `total_keep <= MAX_DEFERRED_REPLAY`), leaves the
+    When `commit_indices` is provided (arbitrary strictly-ascending tree path indices in
+    `[0, verify_len)`), gathers `k_r`, `v_r`, `g_r`, `b_r` along `commit_indices` instead of
+    slicing `[:, :keep]`.
+    On `0 < eff_keep < verify_len` (and `total_keep <= MAX_DEFERRED_REPLAY`), leaves the
     base SSM untouched at `snap["pre_ssm"]` (0 DRAM state write!) and stashes only
     the tiny pending replay inputs on `layer_cache._pending_replay`.
-    When `snap.get("state_written") is False`, commits or defers even when `keep == verify_len`.
+    When `snap.get("state_written") is False`, commits or defers even when `eff_keep == verify_len`.
     """
-    keep = int(keep)
     verify_len = int(verify_len)
-    if keep >= verify_len and snap.get("state_written", True):
+    idx_list: Optional[list[int]] = None
+    if commit_indices is not None:
+        idx_list = [int(i) for i in commit_indices]
+        for pos_i, idx in enumerate(idx_list):
+            if idx < 0 or idx >= verify_len:
+                raise ValueError(
+                    f"commit_indices[{pos_i}]={idx} out of range [0, {verify_len})"
+                )
+            if pos_i > 0 and idx <= idx_list[pos_i - 1]:
+                raise ValueError(f"commit_indices must be strictly ascending, got {idx_list}")
+        keep = len(idx_list)
+        is_linear_full = idx_list == list(range(verify_len))
+    else:
+        keep = int(keep)
+        is_linear_full = keep >= verify_len
+
+    if is_linear_full and snap.get("state_written", True):
         if hasattr(layer_cache, "set_ssm_state"):
             layer_cache.set_ssm_state(layer_cache.raw_ssm_state, clear_pending=True)
         else:
@@ -699,17 +838,29 @@ def qwen4_gdn_rollback_layer(
         else:
             k_r, v_r, g_r, b_r = replay_args
 
+        if idx_list is not None and idx_list != list(range(keep)):
+            idx_mx = mx.array(idx_list, dtype=mx.int32)
+            k_sel = mx.take(k_r, idx_mx, axis=1)
+            v_sel = mx.take(v_r, idx_mx, axis=1)
+            g_sel = mx.take(g_r, idx_mx, axis=1)
+            b_sel = mx.take(b_r, idx_mx, axis=1)
+        else:
+            k_sel = k_r[:, :keep]
+            v_sel = v_r[:, :keep]
+            g_sel = g_r[:, :keep]
+            b_sel = b_r[:, :keep]
+
         if pending_prefix is not None:
             kp, vp, gp, bp = pending_prefix
-            k_tot = mx.concatenate([kp, k_r[:, :keep]], axis=1)
-            v_tot = mx.concatenate([vp, v_r[:, :keep]], axis=1)
-            g_tot = mx.concatenate([gp, g_r[:, :keep]], axis=1)
-            b_tot = mx.concatenate([bp, b_r[:, :keep]], axis=1)
+            k_tot = mx.concatenate([kp, k_sel], axis=1)
+            v_tot = mx.concatenate([vp, v_sel], axis=1)
+            g_tot = mx.concatenate([gp, g_sel], axis=1)
+            b_tot = mx.concatenate([bp, b_sel], axis=1)
         else:
-            k_tot = k_r[:, :keep]
-            v_tot = v_r[:, :keep]
-            g_tot = g_r[:, :keep]
-            b_tot = b_r[:, :keep]
+            k_tot = k_sel
+            v_tot = v_sel
+            g_tot = g_sel
+            b_tot = b_sel
 
         total_keep = int(k_tot.shape[1])
         head_k_dim = int(k_tot.shape[-1])
@@ -745,7 +896,8 @@ def qwen4_gdn_rollback_layer(
         raise RuntimeError(
             f"Missing GDN ssm_snaps/replay_args at keep={keep}, verify_len={verify_len}."
         )
-    set_qwen4_gdn_ssm_state(layer_cache, mx.contiguous(ssm_snaps[keep - 1]), clear_pending=True)
+    snap_idx = idx_list[-1] if idx_list is not None else (keep - 1)
+    set_qwen4_gdn_ssm_state(layer_cache, mx.contiguous(ssm_snaps[snap_idx]), clear_pending=True)
 
 
 __all__ = [

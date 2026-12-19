@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1048,12 +1049,25 @@ def _phys_mem_gib() -> float:
         return 16.0
 
 
-def _resolve_prefill_step_size(prefill_step_size: Optional[int]) -> Tuple[int, bool]:
-    """Return `(eff_prefill_step, low_mem)` for chunked prefill (1024 on >=20 GiB, 512 on <20 GiB)."""
-    low_mem = _phys_mem_gib() < 20.0
+def _resolve_prefill_step_size(
+    prefill_step_size: Optional[int],
+    *,
+    is_trellis: bool = True,
+) -> Tuple[int, bool]:
+    """Return `(eff_prefill_step, low_mem)` for chunked prefill via `resolve_prefill_step_tokens()`."""
+    ram_gib = _phys_mem_gib()
+    low_mem = ram_gib < 20.0
     if prefill_step_size is not None:
         return max(int(prefill_step_size), 1), low_mem
-    return (512 if low_mem else 1024), low_mem
+    from coastline_mlx.reclaim import get_metal_working_set_bytes, resolve_prefill_step_tokens
+
+    ws = get_metal_working_set_bytes()
+    step = resolve_prefill_step_tokens(
+        is_trellis=is_trellis,
+        working_set_bytes=ws if ws > 0 else None,
+        host_ram_gib=ram_gib,
+    )
+    return step, (low_mem or step <= 256)
 
 
 def _maybe_clear_prefill_cache(low_mem: bool, max_cache_bytes: float = 2.5e9) -> None:
@@ -1094,6 +1108,9 @@ def speculative_stream_generate(
     cache_state_out: Optional[Dict[str, Any]] = None,
     prefill_progress_cb: Optional[Callable[[int, int, float], None]] = None,
     stats_out: Optional[SpeculativeStats] = None,
+    cancel_event: Optional[threading.Event] = None,
+    mid_prefill_check_cb: Optional[Callable[[], None]] = None,
+    max_extra_checkpoints: Optional[int] = None,
 ) -> Generator[SpeculativeStep, None, None]:
     """Exact lossless speculative decoding using `CoastlineMTPDrafter` + `CoastlineQwen38Model`.
 
@@ -1221,6 +1238,10 @@ def speculative_stream_generate(
     extra_checkpoints: List[Tuple[Any, Optional[Any]]] = []
 
     while pos < total_prompt:
+        if cancel_event is not None and cancel_event.is_set():
+            if cache_state_out is not None:
+                cache_state_out["cancelled"] = True
+            return
         end = min(pos + eff_prefill_step, total_prompt)
         for cp_off in cp_sorted:
             if pos < cp_off < end:
@@ -1261,13 +1282,16 @@ def speculative_stream_generate(
         else:
             mx.eval(prev_last_hidden, [c.state for c in target_cache], [c.state for c in mtp_cache])
             if end in cp_set and cache_state_out is not None:
-                from coastline_mlx.qwen4.session import snapshot_qwen4_cache
+                from coastline_mlx.qwen4.session import prune_extra_checkpoints, snapshot_qwen4_cache
 
                 if mtp_state is not None:
                     mtp_state.last_hidden = prev_last_hidden
                 cp_snap = snapshot_qwen4_cache(target_cache)
                 cp_ring = mtp_state.snapshot() if mtp_state is not None else None
                 extra_checkpoints.append((cp_snap, cp_ring))
+                if max_extra_checkpoints is not None:
+                    prune_extra_checkpoints(extra_checkpoints, max_keep=max_extra_checkpoints)
+                cache_state_out["extra_checkpoints"] = extra_checkpoints
             _maybe_clear_prefill_cache(low_mem)
         if prefill_progress_cb is not None:
             prefill_progress_cb(
@@ -1275,6 +1299,12 @@ def speculative_stream_generate(
                 total_prompt - prefix_len,
                 time.perf_counter() - t_prefill_start,
             )
+        if cancel_event is not None and cancel_event.is_set():
+            if cache_state_out is not None:
+                cache_state_out["cancelled"] = True
+            return
+        if not is_last and mid_prefill_check_cb is not None:
+            mid_prefill_check_cb()
         pos = end
 
     if mtp_state is not None:
@@ -1346,6 +1376,8 @@ def speculative_stream_generate(
         verify_rng = random.Random()
 
         while gen_count < int(max_tokens):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             cycle += 1
             remaining = int(max_tokens) - gen_count
             max_neural_k = min(K, remaining - 1) if remaining > 1 else 0
@@ -1884,6 +1916,8 @@ def speculative_stream_generate(
                 cache_state_out["post_prefill_ring_snap"] = post_prefill_ring_snap
             if extra_checkpoints:
                 cache_state_out["extra_checkpoints"] = list(extra_checkpoints)
+            else:
+                cache_state_out.pop("extra_checkpoints", None)
 
     stats.generation_sec = max(time.perf_counter() - t_gen_start, 1e-9)
     stats.peak_memory_gb = _get_peak_gb()
@@ -2002,6 +2036,9 @@ def stream_generate_tokens(
     checkpoint_offsets: Optional[Sequence[int]] = None,
     cache_state_out: Optional[Dict[str, Any]] = None,
     prefill_progress_cb: Optional[Callable[[int, int, float], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    mid_prefill_check_cb: Optional[Callable[[], None]] = None,
+    max_extra_checkpoints: Optional[int] = None,
 ) -> Generator[StreamStep, None, None]:
     """Double-buffered streaming token generator using `mx.async_eval` pipelining."""
     prompt_arr = (
@@ -2071,22 +2108,47 @@ def stream_generate_tokens(
         else:
             chunks = plan_prefill_chunks(suffix_len, prefill_step_size=eff_prefill_step, tail_absorb=tail_absorb)
         for c_start, c_end in chunks[:-1]:
+            if cancel_event is not None and cancel_event.is_set():
+                if cache_state_out is not None:
+                    cache_state_out["cancelled"] = True
+                return
             chunk = suffix_arr[c_start:c_end]
             model.forward_hidden(chunk[None, :], cache=cache, variant=variant)
             _eval_prefill_cache(cache)
             if c_end in cp_rel_set and cache_state_out is not None:
-                from coastline_mlx.qwen4.session import snapshot_qwen4_cache
+                from coastline_mlx.qwen4.session import prune_extra_checkpoints, snapshot_qwen4_cache
 
                 extra_checkpoints.append((snapshot_qwen4_cache(cache), None))
+                if max_extra_checkpoints is not None:
+                    prune_extra_checkpoints(extra_checkpoints, max_keep=max_extra_checkpoints)
+                cache_state_out["extra_checkpoints"] = extra_checkpoints
             _maybe_clear_prefill_cache(low_mem)
             if prefill_progress_cb is not None:
                 prefill_progress_cb(c_end, suffix_len, time.perf_counter() - t_prefill_start)
+            if cancel_event is not None and cancel_event.is_set():
+                if cache_state_out is not None:
+                    cache_state_out["cancelled"] = True
+                return
+            if mid_prefill_check_cb is not None:
+                mid_prefill_check_cb()
+        if cancel_event is not None and cancel_event.is_set():
+            if cache_state_out is not None:
+                cache_state_out["cancelled"] = True
+            return
         last_start, last_end = chunks[-1]
         y = _decode_step(suffix_arr[last_start:last_end])
+        if cancel_event is not None and cancel_event.is_set():
+            if cache_state_out is not None:
+                cache_state_out["cancelled"] = True
+            return
     else:
         prompt_prefix = suffix_arr[:-1]
         pos = 0
         while pos < int(prompt_prefix.shape[0]):
+            if cancel_event is not None and cancel_event.is_set():
+                if cache_state_out is not None:
+                    cache_state_out["cancelled"] = True
+                return
             end = min(pos + eff_prefill_step, int(prompt_prefix.shape[0]))
             for cp_r in cp_rel_sorted:
                 if pos < cp_r < end:
@@ -2096,14 +2158,31 @@ def stream_generate_tokens(
             model.forward_hidden(chunk[None, :], cache=cache, variant=variant)
             mx.eval([c.state for c in cache])
             if end in cp_rel_set and cache_state_out is not None:
-                from coastline_mlx.qwen4.session import snapshot_qwen4_cache
+                from coastline_mlx.qwen4.session import prune_extra_checkpoints, snapshot_qwen4_cache
 
                 extra_checkpoints.append((snapshot_qwen4_cache(cache), None))
+                if max_extra_checkpoints is not None:
+                    prune_extra_checkpoints(extra_checkpoints, max_keep=max_extra_checkpoints)
+                cache_state_out["extra_checkpoints"] = extra_checkpoints
             _maybe_clear_prefill_cache(low_mem)
             if prefill_progress_cb is not None:
                 prefill_progress_cb(end, suffix_len, time.perf_counter() - t_prefill_start)
+            if cancel_event is not None and cancel_event.is_set():
+                if cache_state_out is not None:
+                    cache_state_out["cancelled"] = True
+                return
+            if mid_prefill_check_cb is not None:
+                mid_prefill_check_cb()
             pos = end
+        if cancel_event is not None and cancel_event.is_set():
+            if cache_state_out is not None:
+                cache_state_out["cancelled"] = True
+            return
         y = _decode_step(suffix_arr[-1:])
+        if cancel_event is not None and cancel_event.is_set():
+            if cache_state_out is not None:
+                cache_state_out["cancelled"] = True
+            return
     post_prefill_snap: Optional[Any] = None
     if cache_state_out is not None:
         from coastline_mlx.qwen4.session import snapshot_qwen4_cache
@@ -2127,6 +2206,8 @@ def stream_generate_tokens(
 
     try:
         for n in range(int(max_tokens)):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             next_y = None
             in_flight_tok = None
             if eff_presence == 0.0 and n + 1 < int(max_tokens):
@@ -2194,6 +2275,8 @@ def stream_generate_tokens(
                 cache_state_out["post_prefill_snap"] = post_prefill_snap
             if extra_checkpoints:
                 cache_state_out["extra_checkpoints"] = list(extra_checkpoints)
+            else:
+                cache_state_out.pop("extra_checkpoints", None)
 
 
 __all__ = [

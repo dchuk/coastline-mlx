@@ -1447,6 +1447,7 @@ def _get_logits_gather_split_kernel():
         threadgroup uint hsum[64];
         threadgroup float eff_thresh;
         threadgroup float row_rmax;
+        threadgroup uint row_overflow;
         if (t < 64u) {
             uint s = 0u;
             for (uint k = 0u; k < uint(SPLITS); ++k) {
@@ -1474,30 +1475,39 @@ def _get_logits_gather_split_kernel():
         if (t == 0u) {
             const float bw = metal::max(cutoff * (1.0f / 64.0f), 1e-6f);
             const float coarse_thresh = rmax - cutoff;
+            const float eps = metal::max(1e-4f, 1e-4f * metal::fabs(rmax));
             uint cum = 0u;
             float chosen = coarse_thresh;
+            uint ov = 0u;
             if (eff_k > 0u) {
                 for (uint b = 0u; b < 64u; ++b) {
                     cum += hsum[b];
                     if (cum >= eff_k) {
-                        chosen = (b == 63u) ? coarse_thresh : (rmax - float(b + 1u) * bw - 1e-4f);
+                        chosen = (b == 63u) ? coarse_thresh : (rmax - float(b + 1u) * bw - eps);
                         break;
                     }
                 }
             } else {
-                uint prev_cum = 0u;
                 for (uint b = 0u; b < 64u; ++b) {
-                    uint next_cum = prev_cum + hsum[b];
-                    if (next_cum > uint(MAX_CANDS)) {
-                        chosen = (b == 0u) ? (rmax - bw - 1e-4f) : (rmax - float(b) * bw - 1e-4f);
-                        break;
+                    cum += hsum[b];
+                }
+                if (cum > uint(MAX_CANDS)) {
+                    ov = 1u;
+                    if (sp == 0u) {
+                        // Signal exact overflow count (`cum >= MAX_CANDS + 1`) and short-circuit gather
+                        // so pure top_p/cutoff mode falls back to exact full-row sampling without truncation.
+                        out_counts[row] = cum;
                     }
-                    prev_cum = next_cum;
                 }
             }
             eff_thresh = chosen;
+            row_overflow = ov;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (row_overflow != 0u) {
+            return;
+        }
 
         const float thresh = eff_thresh;
         device atomic_uint* row_cnt = (device atomic_uint*)(out_counts + row);
@@ -1622,22 +1632,21 @@ def _fallback_logits_tail_pruned(
         bins = np.minimum(63, (d * inv_bw).astype(np.int64))
         hsum = np.bincount(bins, minlength=64)
 
+        eps = max(1e-4, 1e-4 * abs(rmax))
         chosen = coarse_thresh
         if eff_k > 0:
             cum = 0
             for b in range(64):
                 cum += int(hsum[b])
                 if cum >= eff_k:
-                    chosen = coarse_thresh if b == 63 else (rmax - float(b + 1) * bw - 1e-4)
+                    chosen = coarse_thresh if b == 63 else (rmax - float(b + 1) * bw - eps)
                     break
         else:
-            prev_cum = 0
-            for b in range(64):
-                next_cum = prev_cum + int(hsum[b])
-                if next_cum > max_cands:
-                    chosen = (rmax - bw - 1e-4) if b == 0 else (rmax - float(b) * bw - 1e-4)
-                    break
-                prev_cum = next_cum
+            total_cum = int(np.sum(hsum))
+            if total_cum > max_cands:
+                out_counts[r] = total_cum
+                overflow = True
+                continue
 
         keep_mask = finite_mask & (row >= chosen)
         keep_idx = np.flatnonzero(keep_mask)

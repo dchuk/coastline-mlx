@@ -648,6 +648,26 @@ class AcquiredSession:
         return self.ring
 
 
+def prune_extra_checkpoints(extra_checkpoints: List[Any], max_keep: int = 4) -> int:
+    """Bound an in-flight `extra_checkpoints` list during long prefill, releasing dropped refs immediately.
+
+    Preserves checkpoint `0` (root/turn-0) and the most recent `max_keep - 1` checkpoints in-place.
+    Returns the number of pruned checkpoint entries.
+    """
+    limit = max(0, int(max_keep))
+    n = len(extra_checkpoints)
+    if limit == 0:
+        if n > 0:
+            extra_checkpoints.clear()
+        return n
+    if n <= limit:
+        return 0
+    drop_end = n - (limit - 1)
+    dropped = drop_end - 1
+    del extra_checkpoints[1:drop_end]
+    return dropped
+
+
 def _release_slot_refs(slot: HotSessionSlot) -> None:
     slot.cache = None
     slot.ring = None
@@ -784,6 +804,58 @@ class HotSessionPool:
         """Evict oldest LRU slots BEFORE prefill allocates when slot count or `max_pool_bytes` would overflow."""
         with self._lock:
             return self._evict_for_new_slot_locked(incoming_tokens, kv_quant=kv_quant)
+
+    def _evict_lru_for_parked_side_locked(self, incoming_est_bytes: int) -> int:
+        if self.max_pool_bytes is None or not self._slots:
+            return 0
+        inc = max(0, int(incoming_est_bytes))
+        if (self._total_bytes_locked() + inc) <= self.max_pool_bytes:
+            return 0
+
+        mru = max(self._slots, key=lambda s: (s.last_used, s.last_used_seq))
+        trimmed_any = False
+        evicted_slots = 0
+
+        # 1. Trim unshared rewind checkpoints on older idle LRU slots first.
+        lru_slots = sorted(
+            (s for s in self._slots if (not s.in_use and s is not mru)),
+            key=lambda s: (s.last_used, s.last_used_seq),
+        )
+        for slot in lru_slots:
+            if (self._total_bytes_locked() + inc) <= self.max_pool_bytes:
+                break
+            live_len = len(slot.tokens)
+            before = len(slot.checkpoints)
+            slot.checkpoints = [cp for cp in slot.checkpoints if cp.offset == live_len]
+            if len(slot.checkpoints) < before:
+                trimmed_any = True
+
+        # 2. Evict oldest idle LRU slots while ALWAYS keeping at least 1 MRU slot (`len(self._slots) > 1`).
+        while len(self._slots) > 1 and (self._total_bytes_locked() + inc) > self.max_pool_bytes:
+            idle_lru = [s for s in self._slots if (not s.in_use and s is not mru)]
+            if not idle_lru:
+                break
+            victim = min(idle_lru, key=lambda s: (s.last_used, s.last_used_seq))
+            self._slots.remove(victim)
+            _release_slot_refs(victim)
+            evicted_slots += 1
+
+        # 3. If still over budget with only MRU remaining, trim its unshared checkpoints while keeping MRU live.
+        if (self._total_bytes_locked() + inc) > self.max_pool_bytes and not mru.in_use:
+            live_len = len(mru.tokens)
+            before = len(mru.checkpoints)
+            mru.checkpoints = [cp for cp in mru.checkpoints if cp.offset == live_len]
+            if len(mru.checkpoints) < before:
+                trimmed_any = True
+
+        if trimmed_any or evicted_slots > 0:
+            _clear_mlx_cache()
+        return evicted_slots
+
+    def evict_lru_for_parked_side(self, incoming_est_bytes: int) -> int:
+        """Trim unshared checkpoints and evict older LRU slots for a `parked_side` call while ALWAYS keeping the MRU slot."""
+        with self._lock:
+            return self._evict_lru_for_parked_side_locked(incoming_est_bytes)
 
     def should_park_side_request(
         self,
@@ -1185,6 +1257,10 @@ class HotSessionPool:
             # 3. Cold miss: check parked_side guard so short side calls never evict a warm long session.
             parked = self.should_park_side_request(prompt_len)
             if parked:
+                incoming_est = estimate_slot_bytes(
+                    prompt_len, kv_quant=self.kv_quant, n_checkpoints=0
+                )
+                self._evict_lru_for_parked_side_locked(incoming_est)
                 ephemeral = True
             else:
                 self._evict_for_new_slot_locked(prompt_len)
@@ -1472,6 +1548,231 @@ def _eval_arbitrary_outputs(obj: Any) -> None:
         mx.eval(*arrays)
 
 
+_WARMUP_FALSY_ENV = frozenset({"0", "false", "no", "off"})
+
+
+def _warmup_sparse_qsa_enabled() -> bool:
+    raw = os.environ.get("COASTLINE_WARMUP_SPARSE_QSA", "1").strip().lower()
+    return raw not in _WARMUP_FALSY_ENV
+
+
+def warmup_qwen4_sparse_qsa(model: Any) -> float:
+    """Eagerly compile all `> 2K` sparse QSA & TQ4 Metal PSOs on tiny (~1.5 MB) synthetic tensors.
+
+    Compiles:
+      - `qwen4_qsa_pool_aligned`
+      - `qwen4_qsa_index_query_norm_rope` (`L_q in (1, 8, 16)`)
+      - `qwen4_qsa_indexer_select` (`L_q in (1, 8, 16)`, `kL=32`, `top_k=4`)
+      - `qwen4_qsa_dense_gqa8_attention` (`top_blocks != None`, `L_q in (1, 8)`)
+      - When `kv_quant == "tq4"`: `tq4_qsa_attention` (`L_q in (1, 8)`) and
+        `tq4_qsa_attention_mma` (`L_q=16`, `top_blocks != None`)
+
+    Gated by `COASTLINE_WARMUP_SPARSE_QSA` (default enabled). Guarded with `try/except` so
+    mock or tiny synthetic models never break. Returns elapsed duration in milliseconds.
+    """
+    if not _warmup_sparse_qsa_enabled():
+        return 0.0
+
+    t0 = time.perf_counter()
+    cfg = getattr(model, "config", None)
+    h_q = int(getattr(cfg, "num_attention_heads", 16)) if cfg is not None else 16
+    h_kv = int(getattr(cfg, "num_key_value_heads", 2)) if cfg is not None else 2
+    head_dim = int(getattr(cfg, "head_dim", 256)) if cfg is not None else 256
+    idx_n_heads = int(getattr(cfg, "indexer_n_heads", 4)) if cfg is not None else 4
+    idx_head_dim = int(getattr(cfg, "indexer_head_dim", 128)) if cfg is not None else 128
+    compress_ratio = int(getattr(cfg, "indexer_compress_ratio", 4)) if cfg is not None else 4
+    rotary_dim = int(getattr(cfg, "rotary_dim", 64)) if cfg is not None else 64
+    rope_theta = float(getattr(cfg, "rope_theta", 10_000_000.0)) if cfg is not None else 10_000_000.0
+    eps = float(getattr(cfg, "rms_norm_eps", 1e-6)) if cfg is not None else 1e-6
+
+    if (
+        head_dim != 256
+        or h_kv <= 0
+        or h_q != h_kv * 8
+        or idx_n_heads != 4
+        or idx_head_dim != 128
+        or compress_ratio != 4
+    ):
+        return 0.0
+
+    kv_quant_str = str(getattr(model, "kv_quant", "") or "").strip().lower()
+    is_tq4 = kv_quant_str in ("tq4", "4bit", "q4")
+
+    outputs: List[mx.array] = []
+    try:
+        from coastline_mlx.qwen4.qsa_kernels import (
+            qwen4_qsa_dense_gqa8_attention,
+            qwen4_qsa_index_query_norm_rope,
+            qwen4_qsa_indexer_select,
+            qwen4_qsa_pool_aligned,
+        )
+
+        tq4_attn_fn: Optional[Callable[..., mx.array]] = None
+        tq4_mma_fn: Optional[Callable[..., mx.array]] = None
+        if is_tq4:
+            from coastline_mlx.qwen4.tq4 import (
+                tq4_qsa_attention,
+                tq4_qsa_attention_mma,
+            )
+
+            tq4_attn_fn = tq4_qsa_attention
+            tq4_mma_fn = tq4_qsa_attention_mma
+
+        dt = mx.bfloat16
+        k_len = 32  # 8 blocks > top_k=4 so real Metal score & bitonic top-k PSOs compile
+        top_k = 4
+        scale = float(head_dim) ** -0.5
+
+        norm_w = mx.ones((idx_head_dim,), dtype=mx.float32)
+        raw_keys = mx.zeros((1, k_len, idx_head_dim), dtype=dt)
+        pooled_k = qwen4_qsa_pool_aligned(
+            raw_keys,
+            norm_w,
+            block_offset=0,
+            compress_ratio=compress_ratio,
+            rotary_dim=rotary_dim,
+            rope_theta=rope_theta,
+            eps=eps,
+        )
+        outputs.append(pooled_k)
+
+        k_dense = mx.zeros((1, h_kv, k_len, head_dim), dtype=dt)
+        v_dense = mx.zeros((1, h_kv, k_len, head_dim), dtype=dt)
+        k_codes = v_codes = k_scales = v_scales = None
+        if is_tq4:
+            k_codes = mx.zeros((1, h_kv, k_len, head_dim // 2), dtype=mx.uint8)
+            v_codes = mx.zeros((1, h_kv, k_len, head_dim // 2), dtype=mx.uint8)
+            k_scales = mx.ones((1, h_kv, k_len, head_dim // 64), dtype=mx.float16)
+            v_scales = mx.ones((1, h_kv, k_len, head_dim // 64), dtype=mx.float16)
+
+        for l_q in (1, 8, 16):
+            past_len = k_len - l_q
+            idx_q_raw = mx.zeros((1, l_q, idx_n_heads, idx_head_dim), dtype=dt)
+            idx_q = qwen4_qsa_index_query_norm_rope(
+                idx_q_raw,
+                norm_w,
+                past_len,
+                rotary_dim=rotary_dim,
+                rope_theta=rope_theta,
+                eps=eps,
+            )
+            top_blk = qwen4_qsa_indexer_select(
+                idx_q,
+                pooled_k,
+                past_len,
+                top_k=top_k,
+                compress_ratio=compress_ratio,
+            )
+            outputs.append(top_blk)
+
+            q_t = mx.zeros((1, h_q, l_q, head_dim), dtype=dt)
+            gate_t = mx.zeros((1, l_q, h_q * head_dim), dtype=dt) if l_q >= 2 else None
+
+            if l_q in (1, 8):
+                outputs.append(
+                    qwen4_qsa_dense_gqa8_attention(
+                        q_t,
+                        k_dense,
+                        v_dense,
+                        past_len=past_len,
+                        scale=scale,
+                        top_blocks=top_blk,
+                        compress_ratio=compress_ratio,
+                        gate=gate_t,
+                    )
+                )
+                if is_tq4 and tq4_attn_fn is not None:
+                    assert (
+                        k_codes is not None
+                        and k_scales is not None
+                        and v_codes is not None
+                        and v_scales is not None
+                    )
+                    outputs.append(
+                        tq4_attn_fn(
+                            q_t,
+                            k_codes,
+                            k_scales,
+                            v_codes,
+                            v_scales,
+                            scale=scale,
+                            past_len=past_len,
+                            top_blocks=top_blk,
+                            compress_ratio=compress_ratio,
+                            gate=gate_t,
+                        )
+                    )
+                if l_q == 8:
+                    # Also pre-compile sparse+tree Metal PSOs when adaptive spec trees are enabled.
+                    try:
+                        from coastline_mlx.qwen4.spec_tree import spec_tree_enabled
+
+                        if spec_tree_enabled():
+                            tm8 = mx.array([1, 3, 7, 15, 19, 51, 65, 193], dtype=mx.uint32)
+                            outputs.append(
+                                qwen4_qsa_dense_gqa8_attention(
+                                    q_t,
+                                    k_dense,
+                                    v_dense,
+                                    past_len=past_len,
+                                    scale=scale,
+                                    top_blocks=top_blk,
+                                    compress_ratio=compress_ratio,
+                                    gate=gate_t,
+                                    tree_mask=tm8,
+                                )
+                            )
+                            if is_tq4 and tq4_attn_fn is not None:
+                                outputs.append(
+                                    tq4_attn_fn(
+                                        q_t,
+                                        k_codes,
+                                        k_scales,
+                                        v_codes,
+                                        v_scales,
+                                        scale=scale,
+                                        past_len=past_len,
+                                        top_blocks=top_blk,
+                                        compress_ratio=compress_ratio,
+                                        gate=gate_t,
+                                        tree_mask=tm8,
+                                    )
+                                )
+                    except Exception:
+                        pass
+            elif l_q == 16 and is_tq4 and tq4_mma_fn is not None:
+                assert (
+                    k_codes is not None
+                    and k_scales is not None
+                    and v_codes is not None
+                    and v_scales is not None
+                )
+                outputs.append(
+                    tq4_mma_fn(
+                        q_t,
+                        k_codes,
+                        k_scales,
+                        v_codes,
+                        v_scales,
+                        scale=scale,
+                        past_len=past_len,
+                        top_blocks=top_blk,
+                        compress_ratio=compress_ratio,
+                        gate=gate_t,
+                    )
+                )
+
+        if outputs:
+            mx.eval(*outputs)
+    except Exception:
+        return 0.0
+    finally:
+        outputs.clear()
+        _clear_mlx_cache()
+
+    return float((time.perf_counter() - t0) * 1000.0)
+
+
 def warmup_qwen4_engine(
     model: Any,
     *,
@@ -1601,7 +1902,57 @@ def warmup_qwen4_engine(
                     tmp_cache.rollback(1, trunc_w)
                     eval_qwen4_cache(tmp_cache)
 
+            # Warm adaptive speculative tree Metal PSOs (`s1` & `s3` GDN tree, PLE conv tree,
+            # depth-aware RoPE, and tree-masked QSA/TQ4) when enabled on a tree-capable model.
+            if getattr(model, "_supports_spec_tree", False) and block_size >= 4:
+                try:
+                    from coastline_mlx.qwen4.spec_tree import (
+                        SpecTreePlan,
+                        build_tree_schedule,
+                        spec_tree_enabled,
+                    )
+
+                    if spec_tree_enabled():
+                        warm_tree_specs = [
+                            ([-1, 0, 1, 0], 4),  # max_fork_slots=1 -> compiles GDN tree_s1
+                        ]
+                        if block_size >= 8:
+                            warm_tree_specs.append(
+                                ([-1, 0, 1, 2, 1, 4, 0, 6], 8)  # max_fork_slots=2 -> compiles GDN tree_s3
+                            )
+                        for parents_w, w_len in warm_tree_specs:
+                            t_ids = _make_synthetic_tokens(w_len, v_lim, eos_ids, offset_seed=61 + w_len)
+                            d_w, m_w, ls_w, ss_w, ms_w = build_tree_schedule(parents_w)
+                            t_plan = SpecTreePlan(
+                                tokens=t_ids,
+                                parents=parents_w,
+                                depths=d_w,
+                                ancestor_masks=m_w,
+                                load_slots=ls_w,
+                                save_slots=ss_w,
+                                max_fork_slots=ms_w,
+                                is_tree=True,
+                            )
+                            t_res = model.forward_hidden(
+                                mx.array([t_ids], dtype=mx.int32),
+                                cache=tmp_cache,
+                                tap_layers=target_layer_ids,
+                                tap_mode=tap_mode,
+                                capture_snapshots=True,
+                                tree_plan=t_plan,
+                            )
+                            _eval_arbitrary_outputs(t_res)
+                            if hasattr(tmp_cache, "rollback"):
+                                tmp_cache.rollback(1, w_len)
+                                eval_qwen4_cache(tmp_cache)
+                except Exception:
+                    pass
+
             dflash_ms = (time.perf_counter() - t_df) * 1000.0
+
+        # 4. Eagerly pre-compile `> 2K` sparse QSA & TQ4 Metal PSOs (gated by COASTLINE_WARMUP_SPARSE_QSA).
+        if _warmup_sparse_qsa_enabled():
+            warmup_qwen4_sparse_qsa(model)
     finally:
         # Release all local tensor/cache references before clearing MLX memory pools.
         del (
@@ -1643,9 +1994,11 @@ __all__ = [
     "Qwen4CacheSnapshot",
     "snapshot_qwen4_cache",
     "rewind_qwen4_cache",
+    "prune_extra_checkpoints",
     "HotSessionCheckpoint",
     "HotSessionSlot",
     "AcquiredSession",
     "HotSessionPool",
+    "warmup_qwen4_sparse_qsa",
     "warmup_qwen4_engine",
 ]

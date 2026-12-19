@@ -1203,6 +1203,38 @@ class _DiskEntry:
 class WarmDiskCache:
     """Background LRU SSD cache for exact Warm Start session persistence across restarts."""
 
+    @staticmethod
+    def default_max_pending_bytes(host_ram_gib: Optional[float] = None) -> int:
+        """Compute RAM-tier default cap for queued SSD write tensors.
+
+        Tiers:
+          - `<= 18 GiB`: `128 MiB`
+          - `<= 28 GiB`: `256 MiB`
+          - `>  28 GiB` (or unknown): `1 GiB`
+        """
+        mib = 1024 * 1024
+        gib = 1024 * mib
+        if host_ram_gib is None:
+            try:
+                page_size = int(os.sysconf("SC_PAGE_SIZE"))
+                phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+                ram_gib = (
+                    float(page_size * phys_pages) / float(gib)
+                    if (page_size > 0 and phys_pages > 0)
+                    else 0.0
+                )
+            except Exception:
+                ram_gib = 0.0
+        else:
+            ram_gib = float(host_ram_gib)
+        if ram_gib <= 0.0:
+            return gib
+        if ram_gib <= 18.0:
+            return 128 * mib
+        if ram_gib <= 28.0:
+            return 256 * mib
+        return gib
+
     def __init__(
         self,
         cache_dir: str | Path,
@@ -1211,7 +1243,7 @@ class WarmDiskCache:
         max_disk_bytes: int = 4 * 1024**3,
         min_tokens: int = 64,
         max_queue_size: int = 16,
-        max_pending_bytes: int = 1024**3,
+        max_pending_bytes: Optional[int] = None,
     ) -> None:
         self.root = Path(cache_dir).expanduser().resolve() / str(fingerprint)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -1219,7 +1251,12 @@ class WarmDiskCache:
         self.max_disk_bytes = max(64 * 1024**2, int(max_disk_bytes))
         self.min_tokens = max(1, int(min_tokens))
         self.max_queue_size = max(1, int(max_queue_size))
-        self.max_pending_bytes = max(1, int(max_pending_bytes))
+        eff_pending = (
+            self.default_max_pending_bytes()
+            if max_pending_bytes is None
+            else int(max_pending_bytes)
+        )
+        self.max_pending_bytes = max(1, eff_pending)
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)

@@ -63,11 +63,28 @@ from coastline_mlx.qwen4.dflash_kernels import (
     dflash_ring_attn,
     dflash_swiglu_split,
 )
+from coastline_mlx.qwen4.spec_tree import (
+    EdgeObs,
+    SparseDist,
+    SpecTreePlan,
+    StepCosts,
+    VerifyBudget,
+    build_adaptive_spec_tree,
+    build_stochastic_tree_unbiased,
+    penalize_tree_logits_rows,
+    resolve_spec_tree_max_nodes,
+    spec_tree_enabled,
+    tree_row_seen_sets,
+    verify_greedy_tree_observed,
+    verify_stochastic_tree,
+)
 from coastline_mlx.rad1 import (
     CrossRequestSessionIndex,
     EmpiricalSpecController,
     StatefulPromptLookup,
+    propose_chain_suffix,
     propose_free_lookup,
+    rad1_chain_enabled,
 )
 from coastline_mlx.runtime_qos import MacOSWorkInterval, get_shared_cpu_preramp
 
@@ -76,6 +93,7 @@ DFLASH_DEFAULT_REPO_ID: str = "RadixArk/Qwen4-35B-A3B-Dflash2"
 # Qwen4 special token IDs used by the adaptive DFlash2 <-> L=1 controller.
 TOOL_CALL_OPEN_ID: int = 248_058
 TOOL_CALL_CLOSE_ID: int = 248_059
+THINK_OPEN_ID: int = 248_068
 THINK_CLOSE_ID: int = 248_069
 CODE_FENCE_IDS: Tuple[int, int] = (71_093, 52_451)  # "```" and " ```"
 
@@ -1034,6 +1052,8 @@ class SelectedDraftPath:
     candidate_ids: List[List[int]]
     q_rows: List[List[float]]
     slot0_prob: Optional[float] = None
+    unary_logits: Optional[List[List[float]]] = None
+    pair_scores: Optional[Any] = None
 
 
 def walk_lattice(
@@ -1044,16 +1064,26 @@ def walk_lattice(
     rng: Optional[Any] = None,
     *,
     uniforms: Optional[Sequence[float]] = None,
+    return_lattice: bool = False,
 ) -> SelectedDraftPath:
     """Walk the unary + bilinear transition lattice greedily (`temp <= 0`) or stochastically (`temp > 0`).
 
     `pair_scores` may be shaped `[S, K, K]` or flat `[S * K * K]`, indexed as
     `pair_scores[slot, prev_cand_idx, cur_cand_idx]`.
+    When `return_lattice=True`, attaches `unary_logits` and flattened `float32` `pair_scores`
+    onto `SelectedDraftPath` for adaptive speculative tree construction.
     """
     slots = len(cand_ids)
     k = len(cand_ids[0]) if slots > 0 else 0
     if slots == 0 or k == 0:
-        return SelectedDraftPath(tokens=[], candidate_ids=[], q_rows=[], slot0_prob=None)
+        return SelectedDraftPath(
+            tokens=[],
+            candidate_ids=[],
+            q_rows=[],
+            slot0_prob=None,
+            unary_logits=[] if return_lattice else None,
+            pair_scores=np.empty((0,), dtype=np.float32) if return_lattice else None,
+        )
 
     pair_np = np.asarray(pair_scores, dtype=np.float32).reshape(slots, k, k)
     greedy = float(temperature) <= 0.0
@@ -1130,6 +1160,10 @@ def walk_lattice(
         candidate_ids=[[int(x) for x in row] for row in cand_ids],
         q_rows=q_rows,
         slot0_prob=slot0_prob,
+        unary_logits=[[float(x) for x in row] for row in unary_logits] if return_lattice else None,
+        pair_scores=np.ascontiguousarray(pair_np, dtype=np.float32).reshape(-1)
+        if return_lattice
+        else None,
     )
 
 
@@ -1247,6 +1281,7 @@ class CandidateSelector:
         rng: Optional[Any] = None,
         uniforms: Optional[Sequence[float]] = None,
         shortlist_row_ids: Optional[mx.array] = None,
+        return_lattice: bool = False,
     ) -> SelectedDraftPath:
         """Score unary top-K candidates from `logits [1, S, V]` & `hs [1, S, H]` and walk lattice."""
         if logits.ndim != 3 or int(logits.shape[0]) != 1:
@@ -1387,6 +1422,7 @@ class CandidateSelector:
             temperature=temperature,
             rng=rng,
             uniforms=uniforms,
+            return_lattice=return_lattice,
         )
 
 
@@ -1590,6 +1626,7 @@ class CoastlineQwen4DFlashDrafter:
         uniforms: Optional[Sequence[float]] = None,
         shortlist_tiles: Optional[mx.array] = None,
         shortlist_row_ids: Optional[mx.array] = None,
+        return_lattice: bool = False,
     ) -> SelectedDraftPath:
         """Run one parallel DFlash2 block pass on `[anchor, MASK * (block_size - 1)]` without mutating `ring`."""
         block = self.config.block_size
@@ -1648,6 +1685,7 @@ class CoastlineQwen4DFlashDrafter:
             rng=rng,
             uniforms=uniforms,
             shortlist_row_ids=row_ids,
+            return_lattice=return_lattice,
         )
 
 
@@ -1805,6 +1843,7 @@ class DFlashAdaptiveController:
 
         self.in_tool_call: bool = int(first_token) == TOOL_CALL_OPEN_ID
         self.in_code_fence: bool = (not self.in_tool_call) and (int(first_token) in CODE_FENCE_IDS)
+        self.in_think: bool = int(first_token) == THINK_OPEN_ID
         self.active_dflash: bool = (not self.enabled) or (not self.in_tool_call)
 
         self.df_win_steps: int = 0
@@ -1823,6 +1862,27 @@ class DFlashAdaptiveController:
     @property
     def use_dflash(self) -> bool:
         return (not self.enabled) or self.active_dflash
+
+    def seed_prompt_context(self, prompt_tail: Sequence[int], first_tok: int) -> None:
+        """Seed initial `<think>` state from the prompt tail and `first_tok`.
+
+        Detects an unclosed `<think>` tag at the end of a prompt (e.g.
+        `<|im_start|>assistant\\n<think>\\n`) so algorithmic reasoning traces do not
+        prematurely eject `DFlash2` on a single low-acceptance window.
+        """
+        thinking = False
+        for tok in prompt_tail:
+            tid = int(tok)
+            if tid == THINK_OPEN_ID:
+                thinking = True
+            elif tid == THINK_CLOSE_ID:
+                thinking = False
+        ft = int(first_tok)
+        if ft == THINK_OPEN_ID:
+            thinking = True
+        elif ft == THINK_CLOSE_ID:
+            thinking = False
+        self.in_think = thinking
 
     def update_margin(self, margin: Optional[float]) -> None:
         """Record the latest target top-2 logit margin (`top1 - top2`) at the carry position."""
@@ -1846,7 +1906,7 @@ class DFlashAdaptiveController:
         self.l1_steps_since_probe = 0
         min_iv = (
             self.reprobe_code_interval
-            if (self.in_code_fence and not self.in_tool_call)
+            if ((self.in_code_fence or self.in_think) and not self.in_tool_call)
             else self.reprobe_min_interval
         )
         if backoff_probe:
@@ -1860,7 +1920,7 @@ class DFlashAdaptiveController:
     def observe_lookup(self, emitted: Sequence[int]) -> bool:
         """Observe tokens emitted by a lookup round without blaming DFlash2's window.
 
-        Keeps `<tool_call>` and code-fence state synchronized, and switches to `L=1`
+        Keeps `<tool_call>`, `<think>`, and code-fence state synchronized, and switches to `L=1`
         with `backoff_probe=False` if `TOOL_CALL_OPEN_ID` appears.
         """
         saw_tool_open = False
@@ -1871,6 +1931,10 @@ class DFlashAdaptiveController:
                 saw_tool_open = True
             elif tid == TOOL_CALL_CLOSE_ID:
                 self.in_tool_call = False
+            elif tid == THINK_OPEN_ID:
+                self.in_think = True
+            elif tid == THINK_CLOSE_ID:
+                self.in_think = False
             elif (not self.in_tool_call) and (tid in CODE_FENCE_IDS):
                 self.in_code_fence = not self.in_code_fence
 
@@ -1896,6 +1960,10 @@ class DFlashAdaptiveController:
                 saw_tool_open = True
             elif tid == TOOL_CALL_CLOSE_ID:
                 self.in_tool_call = False
+            elif tid == THINK_OPEN_ID:
+                self.in_think = True
+            elif tid == THINK_CLOSE_ID:
+                self.in_think = False
             elif (not self.in_tool_call) and (tid in CODE_FENCE_IDS):
                 self.in_code_fence = not self.in_code_fence
 
@@ -1910,8 +1978,9 @@ class DFlashAdaptiveController:
         self.df_win_toks += n_emitted
         self.df_win_secs += max(float(step_secs), 1e-6)
 
-        code_like = self.in_code_fence or self.in_tool_call
-        if self.stochastic:
+        code_like = self.in_code_fence or self.in_tool_call or self.in_think
+        require_streak = self.stochastic or (self.in_think and not self.in_tool_call)
+        if require_streak:
             eval_win = self.dflash_stochastic_eval_window
             ratio = self.switch_to_l1_code_ratio if code_like else self.switch_to_l1_ratio
         elif code_like:
@@ -1932,7 +2001,7 @@ class DFlashAdaptiveController:
             min_df_al = self.l1_ema_al * time_ratio * ratio
             self._reset_dflash_window()
             if df_al < min_df_al:
-                if self.stochastic:
+                if require_streak:
                     self.df_low_streak += 1
                     if self.df_low_streak < 2:
                         return False
@@ -1944,7 +2013,7 @@ class DFlashAdaptiveController:
             self.df_windows_passed += 1
             self.reprobe_interval = (
                 self.reprobe_code_interval
-                if (self.in_code_fence and not self.in_tool_call)
+                if ((self.in_code_fence or self.in_think) and not self.in_tool_call)
                 else self.reprobe_min_interval
             )
 
@@ -1965,7 +2034,10 @@ class DFlashAdaptiveController:
             elif tid == TOOL_CALL_CLOSE_ID:
                 self.in_tool_call = False
                 saw_tool_close = True
+            elif tid == THINK_OPEN_ID:
+                self.in_think = True
             elif tid == THINK_CLOSE_ID:
+                self.in_think = False
                 saw_think_close = True
             elif (not self.in_tool_call) and (tid in CODE_FENCE_IDS):
                 self.in_code_fence = not self.in_code_fence
@@ -3085,6 +3157,332 @@ def _verify_stochastic_logits(
     return n_accepted, _sample_dense_probs_mx(p_bonus, rng)
 
 
+def _verify_greedy_tree_logits(
+    verify_logits: mx.array,
+    verify_taps: Optional[mx.array],
+    tree_plan: SpecTreePlan,
+    *,
+    presence_penalty: float = 0.0,
+    seen_tokens: Optional[Set[int]] = None,
+) -> Tuple[List[int], int, List[EdgeObs], Optional[float]]:
+    """Run exact greedy tree verification with tree-scoped `presence_penalty` (no sibling leak).
+
+    Returns `(commit_indices, bonus_or_fix, edge_obs, last_top2_margin)`.
+    """
+    rows_2d = verify_logits[0]  # [L, V]
+    n_rows = int(rows_2d.shape[0])
+    vocab = int(rows_2d.shape[1])
+    valid_v = qwen4_valid_vocab(vocab)
+    pen = float(presence_penalty or 0.0)
+    row_seens = tree_row_seen_sets(tree_plan, seen_tokens)
+    max_seen_len = max((len(s) for s in row_seens), default=0)
+
+    if pen == 0.0 or max_seen_len == 0:
+        target_preds, target_v1, target_v2 = parallel_argmax_top2(
+            rows_2d, axis=-1, valid_vocab=valid_v
+        )
+        if verify_taps is not None:
+            mx.eval(target_preds, target_v1, target_v2, verify_taps)
+        else:
+            mx.eval(target_preds, target_v1, target_v2)
+        pred_list = [int(x) for x in target_preds.tolist()]
+        v1_list = target_v1.tolist()
+        v2_list = target_v2.tolist()
+        commit_indices, bonus_or_fix, edge_obs = verify_greedy_tree_observed(tree_plan, pred_list)
+        carry_row = min(commit_indices[-1], len(pred_list) - 1)
+        margin_raw = float(v1_list[carry_row]) - float(v2_list[carry_row])
+        margin = margin_raw if (math.isfinite(margin_raw) and margin_raw >= 0.0) else None
+        return commit_indices, bonus_or_fix, edge_obs, margin
+
+    if pen > 0.0 and (1 + max_seen_len) <= 4096:
+        c_ids, c_vals, c_cnts, ovf = logits_tail_pruned(
+            rows_2d,
+            top_k=0,
+            temp=0.0,
+            presence_penalty=pen,
+            seen_len=max_seen_len,
+            valid_vocab=valid_v,
+            max_cands=4096,
+        )
+        if verify_taps is not None:
+            mx.eval(c_ids, c_vals, c_cnts, ovf, verify_taps)
+        else:
+            mx.eval(c_ids, c_vals, c_cnts, ovf)
+        cnt_list = [int(x) for x in c_cnts.tolist()]
+        if (not bool(ovf.item())) and all(0 < c <= 4096 for c in cnt_list):
+            ids_list = c_ids.tolist()
+            vals_list = c_vals.tolist()
+            pred_list = []
+            v1_list_f: List[float] = []
+            v2_list_f: List[float] = []
+            for r in range(n_rows):
+                tok_r, v1_r, v2_r = _penalized_argmax_from_pruned_row(
+                    ids_list[r], vals_list[r], cnt_list[r], row_seens[r], pen
+                )
+                pred_list.append(tok_r)
+                v1_list_f.append(v1_r)
+                v2_list_f.append(v2_r)
+            commit_indices, bonus_or_fix, edge_obs = verify_greedy_tree_observed(
+                tree_plan, pred_list
+            )
+            carry_row = min(commit_indices[-1], len(pred_list) - 1)
+            margin_raw = float(v1_list_f[carry_row]) - float(v2_list_f[carry_row])
+            margin = margin_raw if (math.isfinite(margin_raw) and margin_raw >= 0.0) else None
+            return commit_indices, bonus_or_fix, edge_obs, margin
+
+    pen_rows = penalize_tree_logits_rows(rows_2d, tree_plan, seen_tokens, pen)
+    target_preds, target_v1, target_v2 = parallel_argmax_top2(
+        pen_rows, axis=-1, valid_vocab=valid_v
+    )
+    if verify_taps is not None:
+        mx.eval(target_preds, target_v1, target_v2, verify_taps)
+    else:
+        mx.eval(target_preds, target_v1, target_v2)
+    pred_list = [int(x) for x in target_preds.tolist()]
+    v1_list = target_v1.tolist()
+    v2_list = target_v2.tolist()
+    commit_indices, bonus_or_fix, edge_obs = verify_greedy_tree_observed(tree_plan, pred_list)
+    carry_row = min(commit_indices[-1], len(pred_list) - 1)
+    margin_raw = float(v1_list[carry_row]) - float(v2_list[carry_row])
+    margin = margin_raw if (math.isfinite(margin_raw) and margin_raw >= 0.0) else None
+    return commit_indices, bonus_or_fix, edge_obs, margin
+
+
+def _verify_stochastic_tree_logits(
+    verify_logits: mx.array,
+    verify_taps: Optional[mx.array],
+    tree_plan: SpecTreePlan,
+    *,
+    temp: float,
+    top_p: float,
+    top_k: int,
+    rng: Any,
+    presence_penalty: float = 0.0,
+    seen_tokens: Optional[Set[int]] = None,
+) -> Tuple[List[int], int, List[EdgeObs]]:
+    """Run exact Multi-Draft Leviathan tree verification (`KL = 0`) with tree-scoped penalty."""
+    rows_2d = verify_logits[0]  # [L, V]
+    n_rows = int(rows_2d.shape[0])
+    vocab = int(rows_2d.shape[1])
+    valid_v = qwen4_valid_vocab(vocab)
+    scan_v = valid_v if valid_v is not None else vocab
+    tk = int(top_k)
+    pen = float(presence_penalty or 0.0)
+    row_seens = tree_row_seen_sets(tree_plan, seen_tokens)
+    max_seen_len = max((len(s) for s in row_seens), default=0)
+    has_pen = pen != 0.0 and max_seen_len > 0
+
+    if not has_pen:
+        if 0 < tk <= 32 and tk < scan_v:
+            raw_vals, raw_idx = parallel_topk(
+                rows_2d, k=tk, axis=-1, sanitize_nonfinite=True, valid_vocab=valid_v
+            )
+            if verify_taps is not None:
+                mx.eval(raw_idx, raw_vals, verify_taps)
+            else:
+                mx.eval(raw_idx, raw_vals)
+            idx_rows = raw_idx.tolist()
+            val_rows = raw_vals.tolist()
+            target_dists = [
+                SparseDist(
+                    _sparse_dist_from_raw_candidates(
+                        idx_rows[r], val_rows[r], tk, temp=temp, top_p=top_p, top_k=tk
+                    )
+                )
+                for r in range(n_rows)
+            ]
+            return verify_stochastic_tree(tree_plan, target_dists, rng=rng)
+
+        c_ids, c_vals, c_cnts, ovf = logits_tail_pruned(
+            rows_2d,
+            top_k=max(0, tk),
+            temp=temp,
+            presence_penalty=0.0,
+            seen_len=0,
+            valid_vocab=valid_v,
+            max_cands=4096,
+        )
+        if verify_taps is not None:
+            mx.eval(c_ids, c_vals, c_cnts, ovf, verify_taps)
+        else:
+            mx.eval(c_ids, c_vals, c_cnts, ovf)
+        cnt_list = [int(x) for x in c_cnts.tolist()]
+        if (not bool(ovf.item())) and all(0 < c <= 4096 for c in cnt_list):
+            idx_rows = c_ids.tolist()
+            val_rows = c_vals.tolist()
+            target_dists = [
+                SparseDist(
+                    _sparse_dist_from_raw_candidates(
+                        idx_rows[r], val_rows[r], cnt_list[r], temp=temp, top_p=top_p, top_k=tk
+                    )
+                )
+                for r in range(n_rows)
+            ]
+            return verify_stochastic_tree(tree_plan, target_dists, rng=rng)
+    elif pen > 0.0 and tk > 0 and (tk + max_seen_len) <= 4096:
+        c_ids, c_vals, c_cnts, ovf = logits_tail_pruned(
+            rows_2d,
+            top_k=tk,
+            temp=temp,
+            presence_penalty=pen,
+            seen_len=max_seen_len,
+            valid_vocab=valid_v,
+            max_cands=4096,
+        )
+        if verify_taps is not None:
+            mx.eval(c_ids, c_vals, c_cnts, ovf, verify_taps)
+        else:
+            mx.eval(c_ids, c_vals, c_cnts, ovf)
+        cnt_list = [int(x) for x in c_cnts.tolist()]
+        if (not bool(ovf.item())) and all(0 < c <= 4096 for c in cnt_list):
+            idx_rows = c_ids.tolist()
+            val_rows = c_vals.tolist()
+            target_dists = [
+                SparseDist(
+                    _sparse_dist_from_raw_candidates(
+                        idx_rows[r],
+                        val_rows[r],
+                        cnt_list[r],
+                        temp=temp,
+                        top_p=top_p,
+                        top_k=tk,
+                        seen_set=row_seens[r],
+                        penalty=pen,
+                    )
+                )
+                for r in range(n_rows)
+            ]
+            return verify_stochastic_tree(tree_plan, target_dists, rng=rng)
+
+    eff_rows = (
+        penalize_tree_logits_rows(rows_2d, tree_plan, seen_tokens, pen) if has_pen else rows_2d
+    )
+
+    if 0 < tk <= 32 and tk < scan_v:
+        raw_vals, raw_idx = parallel_topk(
+            eff_rows, k=tk, axis=-1, sanitize_nonfinite=True, valid_vocab=valid_v
+        )
+        if verify_taps is not None:
+            mx.eval(raw_idx, raw_vals, verify_taps)
+        else:
+            mx.eval(raw_idx, raw_vals)
+        idx_rows = raw_idx.tolist()
+        val_rows = raw_vals.tolist()
+        target_dists = [
+            SparseDist(
+                _sparse_dist_from_raw_candidates(
+                    idx_rows[r], val_rows[r], tk, temp=temp, top_p=top_p, top_k=tk
+                )
+            )
+            for r in range(n_rows)
+        ]
+        return verify_stochastic_tree(tree_plan, target_dists, rng=rng)
+
+    if has_pen:
+        c_ids, c_vals, c_cnts, ovf = logits_tail_pruned(
+            eff_rows,
+            top_k=max(0, tk),
+            temp=temp,
+            presence_penalty=0.0,
+            seen_len=0,
+            valid_vocab=valid_v,
+            max_cands=4096,
+        )
+        if verify_taps is not None:
+            mx.eval(c_ids, c_vals, c_cnts, ovf, verify_taps)
+        else:
+            mx.eval(c_ids, c_vals, c_cnts, ovf)
+        cnt_list = [int(x) for x in c_cnts.tolist()]
+        if (not bool(ovf.item())) and all(0 < c <= 4096 for c in cnt_list):
+            idx_rows = c_ids.tolist()
+            val_rows = c_vals.tolist()
+            target_dists = [
+                SparseDist(
+                    _sparse_dist_from_raw_candidates(
+                        idx_rows[r], val_rows[r], cnt_list[r], temp=temp, top_p=top_p, top_k=tk
+                    )
+                )
+                for r in range(n_rows)
+            ]
+            return verify_stochastic_tree(tree_plan, target_dists, rng=rng)
+
+    # Full-vocab filtered distribution fallback.
+    src_rows = eff_rows[:, :scan_v] if valid_v is not None else eff_rows
+    if verify_taps is not None:
+        mx.eval(src_rows, verify_taps)
+    else:
+        mx.eval(src_rows)
+    target_dists = []
+    for r in range(n_rows):
+        p_r = _compute_filtered_probs(src_rows[r], temp=temp, top_p=top_p, top_k=tk)
+        mx.eval(p_r)
+        p_np = np.asarray(p_r, dtype=np.float64)
+        nz = np.flatnonzero(p_np > 0.0)
+        if nz.size > 0:
+            entries = sorted(
+                ((int(idx), float(p_np[idx])) for idx in nz),
+                key=lambda item: (-item[1], item[0]),
+            )
+            dist = SparseDist.from_f64_pairs(
+                [e[0] for e in entries], [e[1] for e in entries]
+            )
+            target_dists.append(
+                dist if dist is not None else SparseDist([(int(np.argmax(p_np)), 1.0)])
+            )
+        else:
+            target_dists.append(SparseDist([(int(np.argmax(p_np)), 1.0)]))
+    return verify_stochastic_tree(tree_plan, target_dists, rng=rng)
+
+
+def _gather_kept_taps(
+    verify_taps: mx.array,
+    plan: SpecTreePlan,
+    commit_indices: Sequence[int],
+) -> mx.array:
+    """Gather `[1, keep, K*H]` target taps along the winning branch in chronological order."""
+    keep = len(commit_indices)
+    if plan.is_linear_prefix(commit_indices):
+        return verify_taps[:, :keep, :]
+    return verify_taps[:, mx.array(list(commit_indices), dtype=mx.int32), :]
+
+
+def _rollback_target_cache(
+    target_cache: Any,
+    plan: SpecTreePlan,
+    commit_indices: Sequence[int],
+    verify_len: int,
+) -> None:
+    """Commit winning branch in `target_cache`, keeping 2-arg rollback compatibility on linear prefixes."""
+    keep = len(commit_indices)
+    if plan.is_linear_prefix(commit_indices):
+        target_cache.rollback(keep, verify_len)
+    else:
+        target_cache.rollback(keep, verify_len, commit_indices=list(commit_indices))
+
+
+def _prune_extra_checkpoints(
+    checkpoints: Sequence[Tuple[Any, Optional[Any]]],
+    max_checkpoints: int,
+) -> List[Tuple[Any, Optional[Any]]]:
+    """Prune in-flight `(cache_snap, ring_snap)` checkpoints to `max_checkpoints` (keeps first + newest)."""
+    cap = int(max_checkpoints)
+    if cap <= 0 or not checkpoints:
+        return []
+    by_off: Dict[int, Tuple[Any, Optional[Any]]] = {}
+    for cp_snap, cp_ring in checkpoints:
+        if cp_snap is None:
+            continue
+        off = int(getattr(cp_snap, "offset", 0))
+        if off > 0:
+            by_off[off] = (cp_snap, cp_ring)
+    ordered = [by_off[off] for off in sorted(by_off)]
+    if len(ordered) <= cap:
+        return ordered
+    if cap == 1:
+        return [ordered[-1]]
+    return [ordered[0]] + ordered[-(cap - 1) :]
+
+
 # ==============================================================================
 # 9. Lossless DFlash2 Speculative Streaming Decode Loop
 # ==============================================================================
@@ -3093,16 +3491,29 @@ def _verify_stochastic_logits(
 def _resolve_qwen4_prefill_step_size(prefill_step_size: Optional[int]) -> Tuple[int, bool]:
     """Return `(step_size, low_mem)` for Qwen4 chunked prefill.
 
-    On >= 20 GiB Macs with GPU MoE prefill enabled, defaults to 1024-token chunks
-    (amortizes 256-expert unpack 2x); on < 20 GiB Macs or when disabled, uses 512.
+    Delegates to `coastline_mlx.reclaim.resolve_prefill_step_tokens` for working-set-aware
+    micro-step sizing (`256` on compact `< 20 GiB` working-set Macs, `1024` on `>= 20 GiB`
+    Macs with GPU MoE prefill enabled, capped at `512` when GPU MoE prefill is disabled
+    unless `COASTLINE_PREFILL_STEP_TOKENS` is explicitly set).
     """
     from coastline_mlx.qwen4.model import _qwen4_gpu_moe_prefill_enabled, get_host_memory_gib
+    from coastline_mlx.reclaim import get_metal_working_set_bytes, resolve_prefill_step_tokens
 
-    low_mem = get_host_memory_gib() < 20.0
+    ram_gib = get_host_memory_gib()
+    low_mem = ram_gib < 20.0
     if prefill_step_size is not None:
         return max(int(prefill_step_size), 1), low_mem
-    step = 1024 if (not low_mem and _qwen4_gpu_moe_prefill_enabled()) else 512
-    return step, low_mem
+
+    ws = get_metal_working_set_bytes()
+    step = resolve_prefill_step_tokens(
+        is_trellis=True,
+        working_set_bytes=ws if ws > 0 else None,
+        host_ram_gib=ram_gib,
+    )
+    has_explicit_env = bool(os.environ.get("COASTLINE_PREFILL_STEP_TOKENS", "").strip())
+    if not has_explicit_env and not _qwen4_gpu_moe_prefill_enabled():
+        step = min(step, 512)
+    return max(int(step), 1), (low_mem or step <= 256)
 
 
 def _prefetch_engram_tokens(model: Any, target_cache: Any, token_ids: Sequence[int]) -> None:
@@ -3154,6 +3565,9 @@ def speculative_stream_generate_qwen4_dflash(
     checkpoint_offsets: Optional[Sequence[int]] = None,
     cache_state_out: Optional[Dict[str, Any]] = None,
     prefill_progress_cb: Optional[Callable[[int, int, float], None]] = None,
+    mid_prefill_check_cb: Optional[Callable[[], None]] = None,
+    max_extra_checkpoints: Optional[int] = None,
+    cancel_event: Optional[Any] = None,
     stats_out: Optional[DFlashSpecStats] = None,
 ) -> Generator[StreamStep, None, None]:
     """Lossless DFlash2 block-diffusion speculative streaming generator for Coastline Qwen4.
@@ -3219,9 +3633,17 @@ def speculative_stream_generate_qwen4_dflash(
     ingested_gen_tokens: List[int] = []
     deferred_taps: List[mx.array] = []
     deferred_tap_tokens: int = 0
-    # (verify_toks, verify_taps, emitted_drafts, pre_ring_snap_if_eager_ring, cache_committed)
+    # (verify_toks, verify_taps, tree_plan, commit_indices, emitted_drafts, pre_ring_snap, cache_committed)
     pending_verify: Optional[
-        Tuple[List[int], Optional[mx.array], int, Optional[DFlashRingSnapshot], bool]
+        Tuple[
+            List[int],
+            Optional[mx.array],
+            SpecTreePlan,
+            List[int],
+            int,
+            Optional[DFlashRingSnapshot],
+            bool,
+        ]
     ] = None
     post_prefill_snap: Optional[Any] = None
     post_prefill_ring_snap: Optional[Any] = None
@@ -3295,7 +3717,11 @@ def speculative_stream_generate_qwen4_dflash(
 
         pos = eff_prefix
         last_hidden: Optional[mx.array] = None
+        prefill_cancelled = False
         while pos < total_prompt:
+            if cancel_event is not None and cancel_event.is_set():
+                prefill_cancelled = True
+                break
             end = min(pos + step_size, total_prompt)
             for cp_off in cp_sorted:
                 if pos < cp_off < end:
@@ -3338,6 +3764,10 @@ def speculative_stream_generate_qwen4_dflash(
                     extra_checkpoints.append(
                         (snapshot_qwen4_cache(target_cache), dflash_ring.snapshot())
                     )
+                    if max_extra_checkpoints is not None:
+                        extra_checkpoints = _prune_extra_checkpoints(
+                            extra_checkpoints, int(max_extra_checkpoints)
+                        )
                 _maybe_clear_prefill_cache(low_mem)
                 if prefill_progress_cb is not None:
                     prefill_progress_cb(
@@ -3345,11 +3775,14 @@ def speculative_stream_generate_qwen4_dflash(
                         total_prompt - eff_prefix,
                         time.perf_counter() - t_prefill_start,
                     )
+                if mid_prefill_check_cb is not None:
+                    mid_prefill_check_cb()
             else:
                 last_hidden = h_chunk[:, -1:, :]
             pos = end
 
-        assert last_hidden is not None
+        if prefill_cancelled or last_hidden is None:
+            return
         if temp <= 0.0 and eff_presence == 0.0 and _has_fused_argmax_top2:
             tok_arr, v1_arr, v2_arr = model.lm_head.forward_argmax_top2(last_hidden)
             mx.eval(tok_arr, v1_arr, v2_arr)
@@ -3404,9 +3837,11 @@ def speculative_stream_generate_qwen4_dflash(
             return
 
         seen_tokens.add(int(first_tok))
+        prompt_list: List[int] = [int(x) for x in prompt_arr.tolist()]
         controller = DFlashAdaptiveController(
             first_token=first_tok, enabled=adaptive_l1, stochastic=(temp > 0.0)
         )
+        controller.seed_prompt_context(prompt_list[-64:], first_tok)
         controller.update_margin(last_top2_margin)
         prompt_lookup = StatefulPromptLookup(min_ngram=2, max_ngram=4) if enable_rad1 else None
         rad1_ctrl = (
@@ -3425,12 +3860,25 @@ def speculative_stream_generate_qwen4_dflash(
         )
         if rad1_ctrl is not None and last_top2_margin is not None:
             rad1_ctrl.set_last_top2_margin(last_top2_margin)
-        context_tokens: List[int] = [int(x) for x in prompt_arr.tolist()] + [int(first_tok)]
+        context_tokens: List[int] = prompt_list + [int(first_tok)]
         cur_tok = first_tok
         _pass_ids_np = bool(
             getattr(model, "_supports_input_ids_np", False)
             and getattr(getattr(model, "engram_table", None), "mode", None) != "metal_nocopy"
         )
+        use_spec_tree = spec_tree_enabled() and bool(getattr(model, "_supports_spec_tree", False))
+        max_tree_nodes = resolve_spec_tree_max_nodes()
+        spec_budget = VerifyBudget(is_stochastic=(temp > 0.0))
+        step_costs = StepCosts()
+        _propose_accepts_lattice = False
+        try:
+            _psig = inspect.signature(drafter.propose_block)
+            _propose_accepts_lattice = (
+                "return_lattice" in _psig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _psig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            _propose_accepts_lattice = False
 
         # Zero-RAM draft vocab shortlist (target verification ALWAYS runs full 248K vocab -> 100% lossless!)
         static_shortlist: Optional[DFlashStaticPrefixShortlist] = None
@@ -3450,6 +3898,7 @@ def speculative_stream_generate_qwen4_dflash(
                 extra_special = set(eos_set) | {
                     TOOL_CALL_OPEN_ID,
                     TOOL_CALL_CLOSE_ID,
+                    THINK_OPEN_ID,
                     THINK_CLOSE_ID,
                     *CODE_FENCE_IDS,
                 }
@@ -3495,6 +3944,8 @@ def speculative_stream_generate_qwen4_dflash(
 
         # 2. Main speculative decode loop (RAD-1 Lookup + `DFlash2 L=8` <-> adaptive `L=1`).
         while gen_count < int(max_tokens):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             remaining = int(max_tokens) - gen_count
             active_props = min(num_props, max(remaining - 1, 0))
 
@@ -3619,7 +4070,8 @@ def speculative_stream_generate_qwen4_dflash(
             draft_source = "lookup" if lookup_draft_toks is not None else "neural"
             # Rule 6 (v0.1.8): defer DFlashKvRing tap projection during lookup streaks!
             # Only flush before a lookup verify if queued taps hit MAX_DEFERRED_DFLASH_TOKENS;
-            # before a neural DFlash2 draft, catch-up flush once and reset `t_step0` right after.
+            # before a neural DFlash2 draft, catch-up flush once and reset timers right after
+            # so deferred tap flush cost never pollutes `StepCosts.observe_draft` or policy timing.
             if draft_source == "lookup":
                 if deferred_tap_tokens >= MAX_DEFERRED_DFLASH_TOKENS:
                     _flush_deferred_taps()
@@ -3627,48 +4079,153 @@ def speculative_stream_generate_qwen4_dflash(
                 _flush_deferred_taps()
 
             t_step0 = time.perf_counter()
+            t_draft0 = t_step0
             draft_elapsed = 0.0
             slot0_prob: Optional[float] = None
+            built_adaptive_tree = False
+            draft_toks: List[int] = []
+            cand_ids_for_ver: List[List[int]] = []
+            q_rows_for_ver: List[List[float]] = []
+
             if lookup_draft_toks is not None:
-                draft_toks = lookup_draft_toks
+                draft_toks = list(lookup_draft_toks)
                 cand_ids_for_ver = [[d] for d in draft_toks]
                 q_rows_for_ver = [[1.0] for _ in draft_toks]
+                eff_props = len(draft_toks)
+                verify_toks = [cur_tok, *draft_toks]
+                tree_plan = SpecTreePlan.from_linear(verify_toks)
             else:
+                want_tree = bool(use_spec_tree and active_props >= 2 and _propose_accepts_lattice)
                 propose_kw: Dict[str, Any] = {"temp": temp, "rng": rng}
                 if shortlist_tiles is not None:
                     propose_kw["shortlist_tiles"] = shortlist_tiles
                     propose_kw["shortlist_row_ids"] = shortlist_row_ids
+                if want_tree:
+                    propose_kw["return_lattice"] = True
+                t_draft0 = time.perf_counter()
                 path = drafter.propose_block(
                     model,
                     cur_tok,
                     dflash_ring,
                     **propose_kw,
                 )
-                draft_elapsed = time.perf_counter() - t_step0
+                draft_elapsed = time.perf_counter() - t_draft0
                 stats.draft_ms += draft_elapsed * 1000.0
-                draft_toks = path.tokens[:active_props]
-                cand_ids_for_ver = path.candidate_ids[:active_props]
-                q_rows_for_ver = path.q_rows[:active_props]
-                slot0_prob = path.slot0_prob
+                step_costs.observe_draft(draft_elapsed * 1000.0)
 
-                # Confidence-gated verify window truncation (lossless; greedy `temp <= 0.0` ONLY!).
-                if temp <= 0.0 and controller.enabled and len(draft_toks) > 2:
-                    trunc_props = compute_conf_truncated_props(
-                        len(draft_toks),
-                        slot0_prob=slot0_prob,
-                        last_top2_margin=last_top2_margin,
-                        rad1_ctrl=rad1_ctrl,
-                        controller=controller,
-                        temp=temp,
+                if (
+                    want_tree
+                    and path.unary_logits is not None
+                    and path.pair_scores is not None
+                    and len(path.candidate_ids) > 0
+                ):
+                    tree_depth_cap = min(max_tree_nodes - 1, max(remaining - 1, 0))
+                    sam_peek = (
+                        prompt_lookup.peek_continuation(
+                            context_tokens, tree_depth_cap, min_match=3
+                        )
+                        if (enable_rad1 and prompt_lookup is not None and tree_depth_cap > 0)
+                        else None
                     )
-                    if trunc_props < len(draft_toks):
-                        draft_toks = draft_toks[:trunc_props]
-                        cand_ids_for_ver = cand_ids_for_ver[:trunc_props]
-                        q_rows_for_ver = q_rows_for_ver[:trunc_props]
+                    if temp > 0.0:
+                        assert rng is not None
+                        tree_plan = build_stochastic_tree_unbiased(
+                            cur_tok,
+                            path.unary_logits,
+                            path.candidate_ids,
+                            path.pair_scores,
+                            spec_budget,
+                            step_costs,
+                            rng=rng,
+                            sam_peek=sam_peek,
+                            max_nodes=max_tree_nodes,
+                            depth_cap=tree_depth_cap,
+                            temp=temp,
+                            rad1_ctrl=rad1_ctrl,
+                        )
+                    else:
+                        tree_plan = build_adaptive_spec_tree(
+                            cur_tok,
+                            path.unary_logits,
+                            path.candidate_ids,
+                            path.pair_scores,
+                            spec_budget,
+                            step_costs,
+                            sam_peek=sam_peek,
+                            max_nodes=max_tree_nodes,
+                            depth_cap=tree_depth_cap,
+                            temp=0.0,
+                            rad1_ctrl=rad1_ctrl,
+                        )
+                    # Skip `compute_conf_truncated_props` when adaptive tree builder is active
+                    # so we never double-truncate a calibrated tree!
+                    verify_toks = list(tree_plan.tokens)
+                    eff_props = tree_plan.max_depth()
+                    built_adaptive_tree = True
+                else:
+                    draft_toks = list(path.tokens[:active_props])
+                    cand_ids_for_ver = list(path.candidate_ids[:active_props])
+                    q_rows_for_ver = list(path.q_rows[:active_props])
+                    slot0_prob = path.slot0_prob
 
-            eff_props = len(draft_toks)
-            verify_toks = [cur_tok, *draft_toks]
-            _prefetch_engram_tokens(model, target_cache, verify_toks)
+                    # Confidence-gated verify window truncation (lossless; greedy `temp <= 0.0` ONLY!).
+                    if temp <= 0.0 and controller.enabled and len(draft_toks) > 2:
+                        trunc_props = compute_conf_truncated_props(
+                            len(draft_toks),
+                            slot0_prob=slot0_prob,
+                            last_top2_margin=last_top2_margin,
+                            rad1_ctrl=rad1_ctrl,
+                            controller=controller,
+                            temp=temp,
+                        )
+                        if trunc_props < len(draft_toks):
+                            draft_toks = draft_toks[:trunc_props]
+                            cand_ids_for_ver = cand_ids_for_ver[:trunc_props]
+                            q_rows_for_ver = q_rows_for_ver[:trunc_props]
+
+                    # P1.2 linear SAM tail-chaining when `spec_tree` is off or target lacks tree verify.
+                    if (
+                        enable_rad1
+                        and rad1_chain_enabled()
+                        and prompt_lookup is not None
+                        and len(draft_toks) > 0
+                    ):
+                        max_sam_props = min(
+                            max(active_props, max_tree_nodes - 1), max(remaining - 1, 0)
+                        )
+                        chained_extra: List[int] = []
+                        if max_sam_props > len(draft_toks):
+                            min_agree_match = 8 if temp > 0.0 else 6
+                            sam_peek = prompt_lookup.peek_continuation(
+                                context_tokens, max_sam_props, min_match=min_agree_match
+                            )
+                            if (
+                                sam_peek is not None
+                                and len(sam_peek[1]) > len(draft_toks)
+                                and sam_peek[1][: len(draft_toks)] == draft_toks
+                            ):
+                                chained_extra = sam_peek[1][len(draft_toks) : max_sam_props]
+                        if not chained_extra and len(draft_toks) < active_props:
+                            chained_extra, _ = propose_chain_suffix(
+                                context_tokens,
+                                draft_toks,
+                                prompt_lookup=prompt_lookup,
+                                session_index=session_index,
+                                max_extra=active_props - len(draft_toks),
+                                min_ngram=3,
+                            )
+                        if chained_extra:
+                            draft_toks.extend(chained_extra)
+                            for c_tok in chained_extra:
+                                cand_ids_for_ver.append([int(c_tok)])
+                                q_rows_for_ver.append([1.0])
+
+                    eff_props = len(draft_toks)
+                    verify_toks = [cur_tok, *draft_toks]
+                    tree_plan = SpecTreePlan.from_linear(verify_toks)
+
+            if not tree_plan.is_tree:
+                _prefetch_engram_tokens(model, target_cache, verify_toks)
 
             t_v0 = time.perf_counter()
             verify_ids = mx.array([verify_toks], dtype=mx.int32)
@@ -3680,6 +4237,8 @@ def speculative_stream_generate_qwen4_dflash(
             }
             if _pass_ids_np:
                 ver_kwargs["input_ids_np"] = np.asarray([verify_toks], dtype=np.int64)
+            if tree_plan.is_tree:
+                ver_kwargs["tree_plan"] = tree_plan
             h_ver, verify_taps = _unpack_forward_hidden(
                 model.forward_hidden(
                     verify_ids,
@@ -3696,52 +4255,120 @@ def speculative_stream_generate_qwen4_dflash(
             if gap_reorder:
                 gap_holder.release()
 
-            if temp <= 0.0:
-                if use_fused_verify_argmax:
-                    target_preds, target_v1, target_v2 = model.lm_head.forward_argmax_top2(h_ver)
-                    if verify_taps is not None:
-                        mx.eval(target_preds, target_v1, target_v2, verify_taps)
+            edge_obs: List[EdgeObs] = []
+            if built_adaptive_tree:
+                if temp <= 0.0:
+                    if use_fused_verify_argmax:
+                        target_preds, target_v1, target_v2 = model.lm_head.forward_argmax_top2(
+                            h_ver
+                        )
+                        if verify_taps is not None:
+                            mx.eval(target_preds, target_v1, target_v2, verify_taps)
+                        else:
+                            mx.eval(target_preds, target_v1, target_v2)
+                        work_interval.restart_period()
+                        pred_list = [int(x) for x in target_preds.reshape(-1).tolist()]
+                        v1_list = target_v1.reshape(-1).tolist()
+                        v2_list = target_v2.reshape(-1).tolist()
+                        commit_indices, bonus_or_fix, edge_obs = verify_greedy_tree_observed(
+                            tree_plan, pred_list
+                        )
+                        carry_row = min(commit_indices[-1], len(pred_list) - 1)
+                        margin_raw = float(v1_list[carry_row]) - float(v2_list[carry_row])
+                        last_top2_margin = (
+                            margin_raw
+                            if (math.isfinite(margin_raw) and margin_raw >= 0.0)
+                            else None
+                        )
                     else:
-                        mx.eval(target_preds, target_v1, target_v2)
-                    work_interval.restart_period()
-                    pred_list = [int(x) for x in target_preds.reshape(-1).tolist()]
-                    v1_list = target_v1.reshape(-1).tolist()
-                    v2_list = target_v2.reshape(-1).tolist()
-                    n_accepted, bonus_or_fix = verify_greedy_chain(draft_toks, pred_list)
-                    carry_row = min(n_accepted, len(pred_list) - 1)
-                    margin_raw = float(v1_list[carry_row]) - float(v2_list[carry_row])
-                    last_top2_margin = (
-                        margin_raw if (math.isfinite(margin_raw) and margin_raw >= 0.0) else None
-                    )
+                        assert verify_logits is not None
+                        (
+                            commit_indices,
+                            bonus_or_fix,
+                            edge_obs,
+                            last_top2_margin,
+                        ) = _verify_greedy_tree_logits(
+                            verify_logits,
+                            verify_taps,
+                            tree_plan,
+                            presence_penalty=eff_presence,
+                            seen_tokens=seen_tokens,
+                        )
+                        work_interval.restart_period()
                 else:
-                    assert verify_logits is not None
-                    n_accepted, bonus_or_fix, last_top2_margin = _verify_greedy_logits(
+                    assert rng is not None and verify_logits is not None
+                    commit_indices, bonus_or_fix, edge_obs = _verify_stochastic_tree_logits(
                         verify_logits,
                         verify_taps,
-                        draft_toks,
+                        tree_plan,
+                        temp=temp,
+                        top_p=top_p,
+                        top_k=top_k,
+                        rng=rng,
                         presence_penalty=eff_presence,
                         seen_tokens=seen_tokens,
                     )
                     work_interval.restart_period()
+                    last_top2_margin = None
+                accepted_toks = [int(tree_plan.tokens[idx]) for idx in commit_indices[1:]]
+                n_accepted = len(accepted_toks)
             else:
-                assert rng is not None and verify_logits is not None
-                n_accepted, bonus_or_fix = _verify_stochastic_logits(
-                    verify_logits,
-                    verify_taps,
-                    draft_toks,
-                    cand_ids_for_ver,
-                    q_rows_for_ver,
-                    temp=temp,
-                    top_p=top_p,
-                    top_k=top_k,
-                    rng=rng,
-                    presence_penalty=eff_presence,
-                    seen_tokens=seen_tokens,
-                )
-                work_interval.restart_period()
-                last_top2_margin = None
+                if temp <= 0.0:
+                    if use_fused_verify_argmax:
+                        target_preds, target_v1, target_v2 = model.lm_head.forward_argmax_top2(
+                            h_ver
+                        )
+                        if verify_taps is not None:
+                            mx.eval(target_preds, target_v1, target_v2, verify_taps)
+                        else:
+                            mx.eval(target_preds, target_v1, target_v2)
+                        work_interval.restart_period()
+                        pred_list = [int(x) for x in target_preds.reshape(-1).tolist()]
+                        v1_list = target_v1.reshape(-1).tolist()
+                        v2_list = target_v2.reshape(-1).tolist()
+                        n_accepted, bonus_or_fix = verify_greedy_chain(draft_toks, pred_list)
+                        carry_row = min(n_accepted, len(pred_list) - 1)
+                        margin_raw = float(v1_list[carry_row]) - float(v2_list[carry_row])
+                        last_top2_margin = (
+                            margin_raw
+                            if (math.isfinite(margin_raw) and margin_raw >= 0.0)
+                            else None
+                        )
+                    else:
+                        assert verify_logits is not None
+                        n_accepted, bonus_or_fix, last_top2_margin = _verify_greedy_logits(
+                            verify_logits,
+                            verify_taps,
+                            draft_toks,
+                            presence_penalty=eff_presence,
+                            seen_tokens=seen_tokens,
+                        )
+                        work_interval.restart_period()
+                else:
+                    assert rng is not None and verify_logits is not None
+                    n_accepted, bonus_or_fix = _verify_stochastic_logits(
+                        verify_logits,
+                        verify_taps,
+                        draft_toks,
+                        cand_ids_for_ver,
+                        q_rows_for_ver,
+                        temp=temp,
+                        top_p=top_p,
+                        top_k=top_k,
+                        rng=rng,
+                        presence_penalty=eff_presence,
+                        seen_tokens=seen_tokens,
+                    )
+                    work_interval.restart_period()
+                    last_top2_margin = None
+                commit_indices = list(range(n_accepted + 1))
+                accepted_toks = list(draft_toks[:n_accepted])
+
             ver_elapsed = time.perf_counter() - t_v0
             stats.verify_ms += ver_elapsed * 1000.0
+            step_costs.observe_verify(len(verify_toks), ver_elapsed * 1000.0)
+            if edge_obs:
+                spec_budget.observe_step(edge_obs)
 
             stats.dflash_cycles += 1
             stats.total_drafted += eff_props
@@ -3754,8 +4381,9 @@ def speculative_stream_generate_qwen4_dflash(
                     prompt_lookup.observe_match_gate_outcome(
                         n_accepted, stochastic=(temp > 0.0)
                     )
-            if n_accepted < len(stats.accepted_hist):
-                stats.accepted_hist[n_accepted] += 1
+            while len(stats.accepted_hist) <= n_accepted:
+                stats.accepted_hist.append(0)
+            stats.accepted_hist[n_accepted] += 1
 
             controller.update_margin(last_top2_margin)
             if rad1_ctrl is not None:
@@ -3773,9 +4401,9 @@ def speculative_stream_generate_qwen4_dflash(
             planned_stop = False
             planned_emitted_drafts = 0
             sim_gen = gen_count
-            for idx_d in range(n_accepted):
+            for d_tok in accepted_toks:
                 sim_gen += 1
-                if draft_toks[idx_d] in eos_set or sim_gen >= int(max_tokens):
+                if d_tok in eos_set or sim_gen >= int(max_tokens):
                     planned_stop = True
                     break
                 planned_emitted_drafts += 1
@@ -3784,6 +4412,7 @@ def speculative_stream_generate_qwen4_dflash(
                 if bonus_or_fix in eos_set or sim_gen >= int(max_tokens):
                     planned_stop = True
             planned_keep = planned_emitted_drafts + 1
+            planned_commit_indices = commit_indices[:planned_keep]
 
             # GapReorder: hold stale verify arrays and queue rollback + drafter ring async_eval
             # BEFORE yielding StreamSteps / detokenization so the GPU stays busy during host yield.
@@ -3798,13 +4427,17 @@ def speculative_stream_generate_qwen4_dflash(
                     cache is None and cache_state_out is None
                 )
                 if eager_cache_done:
-                    target_cache.rollback(planned_keep, len(verify_toks))
-                    ingested_gen_tokens.extend(verify_toks[:planned_keep])
+                    _rollback_target_cache(
+                        target_cache, tree_plan, planned_commit_indices, len(verify_toks)
+                    )
+                    ingested_gen_tokens.extend(
+                        int(verify_toks[idx]) for idx in planned_commit_indices
+                    )
                 if draft_source == "neural" and verify_taps is not None:
                     if not eager_cache_done:
                         pre_ring_snap = dflash_ring.snapshot()
                     drafter.append_context_hidden(
-                        verify_taps[:, :planned_keep, :],
+                        _gather_kept_taps(verify_taps, tree_plan, planned_commit_indices),
                         dflash_ring,
                         lazy=(not planned_stop),
                     )
@@ -3824,13 +4457,20 @@ def speculative_stream_generate_qwen4_dflash(
                 not eager_ring_done and verify_taps is not None
             )
             pending_verify = (
-                (verify_toks, verify_taps, 0, pre_ring_snap, eager_cache_done)
+                (
+                    verify_toks,
+                    verify_taps,
+                    tree_plan,
+                    commit_indices,
+                    0,
+                    pre_ring_snap,
+                    eager_cache_done,
+                )
                 if need_pending
                 else None
             )
 
-            for idx_d in range(n_accepted):
-                d_tok = draft_toks[idx_d]
+            for d_tok in accepted_toks:
                 gen_count += 1
                 step_emitted.append(d_tok)
                 context_tokens.append(int(d_tok))
@@ -3853,6 +4493,8 @@ def speculative_stream_generate_qwen4_dflash(
                     pending_verify = (
                         verify_toks,
                         verify_taps,
+                        tree_plan,
+                        commit_indices,
                         emitted_drafts,
                         pre_ring_snap,
                         eager_cache_done,
@@ -3879,11 +4521,16 @@ def speculative_stream_generate_qwen4_dflash(
             if not eager_cache_done or not eager_ring_done:
                 t_rb0 = time.perf_counter()
                 keep = emitted_drafts + 1
+                final_commit_indices = commit_indices[:keep]
                 if not eager_cache_done:
-                    target_cache.rollback(keep, len(verify_toks))
-                    ingested_gen_tokens.extend(verify_toks[:keep])
+                    _rollback_target_cache(
+                        target_cache, tree_plan, final_commit_indices, len(verify_toks)
+                    )
+                    ingested_gen_tokens.extend(
+                        int(verify_toks[idx]) for idx in final_commit_indices
+                    )
                 if not eager_ring_done and verify_taps is not None:
-                    kept_taps = verify_taps[:, :keep, :]
+                    kept_taps = _gather_kept_taps(verify_taps, tree_plan, final_commit_indices)
                     if draft_source == "lookup":
                         deferred_taps.append(kept_taps)
                         deferred_tap_tokens += keep
@@ -3900,11 +4547,13 @@ def speculative_stream_generate_qwen4_dflash(
                 switched = (not stop) and controller.observe_dflash(
                     step_emitted, time.perf_counter() - t_step0
                 )
-                # P0.2: gate consecutive_zeros hair-trigger strictly to greedy `temp <= 0.0`!
+                # P0.2 + P1.1: gate consecutive_zeros hair-trigger strictly to greedy `temp <= 0.0`
+                # and suppress hair-trigger ejection during `<think>` reasoning traces!
                 if (
                     not switched
                     and not stop
                     and temp <= 0.0
+                    and not controller.in_think
                     and enable_rad1
                     and controller.enabled
                     and rad1_ctrl is not None
@@ -3933,15 +4582,16 @@ def speculative_stream_generate_qwen4_dflash(
         _clear_engram_prefetch(model)
         if pending_verify is not None:
             t_rb0 = time.perf_counter()
-            v_toks, v_taps, e_drafts, pre_snap, cache_committed = pending_verify
+            v_toks, v_taps, v_plan, v_cidx, e_drafts, pre_snap, cache_committed = pending_verify
             keep = e_drafts + 1
+            final_cidx = v_cidx[:keep]
             if not cache_committed:
-                target_cache.rollback(keep, len(v_toks))
-                ingested_gen_tokens.extend(v_toks[:keep])
+                _rollback_target_cache(target_cache, v_plan, final_cidx, len(v_toks))
+                ingested_gen_tokens.extend(int(v_toks[idx]) for idx in final_cidx)
             if pre_snap is not None:
                 dflash_ring.rewind(pre_snap)
             if v_taps is not None:
-                deferred_taps.append(v_taps[:, :keep, :])
+                deferred_taps.append(_gather_kept_taps(v_taps, v_plan, final_cidx))
                 deferred_tap_tokens += keep
             pending_verify = None
             stats.rollback_ms += (time.perf_counter() - t_rb0) * 1000.0
@@ -3963,6 +4613,7 @@ __all__ = [
     "DFLASH_DEFAULT_REPO_ID",
     "TOOL_CALL_OPEN_ID",
     "TOOL_CALL_CLOSE_ID",
+    "THINK_OPEN_ID",
     "THINK_CLOSE_ID",
     "CODE_FENCE_IDS",
     "DFLASH_STOCHASTIC_EVAL_WINDOW",

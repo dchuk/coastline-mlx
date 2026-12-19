@@ -43,7 +43,7 @@ from __future__ import annotations
 import functools
 import math
 import os
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import mlx.core as mx
 
@@ -63,6 +63,7 @@ __all__ = [
     "qwen4_qsa_dense_gqa8_attention",
     "qwen4_qsa_sparse_prefill_split",
     "qwen4_qsa_sparse_decode_parallel",
+    "qwen4_qsa_compact_kv_rows",
     "qwen4_direct_vector_sdpa",
 ]
 
@@ -1944,6 +1945,7 @@ _BITONIC_TOPK_SRC = r"""
             const uint bmask = nbins - 1u;
             const uint pmask = (pass == 0) ? 0xFFE00000u : 0xFFFFC000u;
             const uint pref = st[0];
+            const uint rem = st[1];
             if (tid < nbins) atomic_store_explicit(&hist_sub[tid], 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint i = tid; i < real_eq; i += TG) {
@@ -1966,7 +1968,6 @@ _BITONIC_TOPK_SRC = r"""
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint before = sg_base[sg] + (sg_pref - c);
-            const uint rem = st[1];
             if (tid < nbins && before < rem && before + c >= rem) {
                 st[0] = pref | ((nbins - 1u - tid) << sh);
                 st[1] = rem - before;
@@ -2022,6 +2023,7 @@ _BITONIC_TOPK_SRC = r"""
             const uint bmask = nbins - 1u;
             const uint pmask = pmasks[pass];
             const uint pref = st[0];
+            const uint rem = st[1];
             if (tid < nbins) atomic_store_explicit(&shared_8k[tid], 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint e = tid; e < active; e += TG) {
@@ -2044,7 +2046,6 @@ _BITONIC_TOPK_SRC = r"""
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint before = sg_base[sg] + (sg_pref - c);
-            const uint rem = st[1];
             if (tid < nbins && before < rem && before + c >= rem) {
                 st[0] = pref | ((nbins - 1u - tid) << sh);
                 st[1] = rem - before;
@@ -2360,6 +2361,38 @@ def _normalize_top_blocks(top_blocks: mx.array, q_len: int) -> Tuple[mx.array, i
     return mx.contiguous(tb.astype(mx.int32)), k_sel
 
 
+def _normalize_tree_mask(tree_mask: Union[mx.array, Sequence[int]], l_q: int) -> mx.array:
+    """Validate and normalize `[L_q]` (or `[1, L_q]`) tree ancestor bitmask to contiguous `uint32`."""
+    if not isinstance(tree_mask, mx.array):
+        seq = [int(x) for x in tree_mask]
+        if len(seq) != l_q:
+            raise ValueError(f"tree_mask length must be {l_q}, got {len(seq)}")
+        return mx.array(seq, dtype=mx.uint32)
+    tm = tree_mask
+    if tm.ndim == 2 and int(tm.shape[0]) == 1:
+        tm = tm[0]
+    if tm.ndim != 1 or int(tm.shape[0]) != l_q:
+        raise ValueError(f"tree_mask must have shape ({l_q},) or (1, {l_q}), got {tree_mask.shape}")
+    return mx.contiguous(tm if tm.dtype == mx.uint32 else tm.astype(mx.uint32))
+
+
+def _build_tree_visibility_mask(
+    tree_mask_u32: mx.array,
+    past_len: int,
+    q_len: int,
+    k_len: int,
+) -> mx.array:
+    """Build exact `(q_len, k_len)` boolean visibility mask for tree-masked causal attention."""
+    q_abs = mx.arange(past_len, past_len + q_len, dtype=mx.int32)[:, None]
+    k_pos = mx.arange(k_len, dtype=mx.int32)[None, :]
+    in_past = k_pos < past_len
+    rel = mx.maximum(mx.zeros_like(k_pos), k_pos - past_len)
+    in_tree_range = (k_pos >= past_len) & (k_pos <= q_abs) & (rel < 32)
+    rel_u32 = mx.minimum(rel, mx.array(31, dtype=mx.int32)).astype(mx.uint32)
+    bit_set = ((tree_mask_u32[:, None] >> rel_u32) & mx.array(1, dtype=mx.uint32)) != 0
+    return in_past | (in_tree_range & bit_set)
+
+
 def _reference_sparse_qsa_sdpa(
     q: mx.array,
     k: mx.array,
@@ -2368,14 +2401,18 @@ def _reference_sparse_qsa_sdpa(
     past_len: int,
     scale: float,
     compress_ratio: int,
+    tree_mask_u32: Optional[mx.array] = None,
 ) -> mx.array:
-    """Exact per-query masked SDPA fallback matching QSA complete blocks + causal tail."""
+    """Exact per-query masked SDPA fallback matching QSA complete blocks + causal tail (+ optional tree)."""
     q_len = int(q.shape[2])
     k_len = int(k.shape[2])
     tb_2d, k_sel = _normalize_top_blocks(top_blocks, q_len)
 
     q_abs = mx.arange(past_len, past_len + q_len, dtype=mx.int32)[:, None]  # (qL, 1)
-    complete_blks = (q_abs + 1) // compress_ratio  # (qL, 1)
+    if tree_mask_u32 is not None:
+        complete_blks = mx.full((q_len, 1), past_len // compress_ratio, dtype=mx.int32)
+    else:
+        complete_blks = (q_abs + 1) // compress_ratio  # (qL, 1)
     n_blocks_tot = k_len // compress_ratio
     k_pos = mx.arange(k_len, dtype=mx.int32)[None, :]  # (1, kL)
 
@@ -2394,6 +2431,8 @@ def _reference_sparse_qsa_sdpa(
 
     tail_mask = (k_pos >= complete_blks * compress_ratio) & (k_pos <= q_abs)
     causal_mask = (tok_mask | tail_mask) & (k_pos <= q_abs)
+    if tree_mask_u32 is not None:
+        causal_mask = causal_mask & _build_tree_visibility_mask(tree_mask_u32, past_len, q_len, k_len)
     return mx.fast.scaled_dot_product_attention(
         q, k, v, scale=scale, mask=causal_mask[None, None, :, :]
     )
@@ -3387,10 +3426,64 @@ def qwen4_qsa_sparse_decode_parallel(
 # ==============================================================================
 
 
-def _make_direct_vector_sdpa_source(is_16bit: bool) -> str:
-    """Contiguous D=256 vector SDPA with HPT=1/2, UNR=2, BDP=33 padded transpose & optional gate."""
+def _make_direct_vector_sdpa_source(is_16bit: bool, has_tree: bool = False) -> str:
+    """Contiguous D=256 vector SDPA with HPT=1/2, UNR=2, BDP=33 padded transpose & optional gate/tree."""
     if is_16bit:
-        unr_load_and_score = r"""
+        if has_tree:
+            unr_load_and_score = r"""
+            bool vis[UNR];
+            uint4 kp[UNR];
+            uint4 vp[UNR];
+            QSA_PRAGMA_UNROLL
+            for (int u = 0; u < UNR; ++u) {
+                const int tpos = i + BN * u;
+                const bool v_u = (tpos < past_len)
+                    || ((uint(tpos - past_len) < 32u) && (((q_tmask >> uint(tpos - past_len)) & 1u) != 0u));
+                vis[u] = v_u;
+                if (v_u) {
+                    const size_t off = size_t(tpos) * size_t(D);
+                    kp[u] = qsa_load_u4_16bit<T>(k_head + off);
+                    vp[u] = qsa_load_u4_16bit<T>(v_head + off);
+                }
+            }
+            float sc[UNR][HPT];
+            QSA_PRAGMA_UNROLL
+            for (int u = 0; u < UNR; ++u) {
+                if (vis[u]) {
+                    qsa_unpack8_16bit<T>(kp[u], kv);
+                    QSA_PRAGMA_UNROLL
+                    for (int h = 0; h < HPT; ++h) {
+                        float score = 0.0f;
+                        QSA_PRAGMA_UNROLL
+                        for (int j = 0; j < 8; ++j) {
+                            score = metal::fma(qv[h][j], kv[j], score);
+                        }
+                        sc[u][h] = metal::simd_sum(score);
+                    }
+                }
+            }
+            QSA_PRAGMA_UNROLL
+            for (int u = 0; u < UNR; ++u) {
+                if (vis[u]) {
+                    qsa_unpack8_16bit<T>(vp[u], vv);
+                    QSA_PRAGMA_UNROLL
+                    for (int h = 0; h < HPT; ++h) {
+                        const float score = sc[u][h];
+                        const float new_max = metal::max(max_score[h], score);
+                        const float factor = metal::fast::exp(max_score[h] - new_max);
+                        const float exp_score = metal::fast::exp(score - new_max);
+                        max_score[h] = new_max;
+                        sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+                        QSA_PRAGMA_UNROLL
+                        for (int j = 0; j < 8; ++j) {
+                            o[h][j] = metal::fma(o[h][j], factor, exp_score * vv[j]);
+                        }
+                    }
+                }
+            }
+        """
+        else:
+            unr_load_and_score = r"""
             uint4 kp[UNR];
             uint4 vp[UNR];
             QSA_PRAGMA_UNROLL
@@ -3432,7 +3525,59 @@ def _make_direct_vector_sdpa_source(is_16bit: bool) -> str:
             }
         """
     else:
-        unr_load_and_score = r"""
+        if has_tree:
+            unr_load_and_score = r"""
+            bool vis[UNR];
+            float kp[UNR][8];
+            float vp[UNR][8];
+            QSA_PRAGMA_UNROLL
+            for (int u = 0; u < UNR; ++u) {
+                const int tpos = i + BN * u;
+                const bool v_u = (tpos < past_len)
+                    || ((uint(tpos - past_len) < 32u) && (((q_tmask >> uint(tpos - past_len)) & 1u) != 0u));
+                vis[u] = v_u;
+                if (v_u) {
+                    const size_t off = size_t(tpos) * size_t(D);
+                    qsa_load8_f32<T>(k_head + off, kp[u]);
+                    qsa_load8_f32<T>(v_head + off, vp[u]);
+                }
+            }
+            float sc[UNR][HPT];
+            QSA_PRAGMA_UNROLL
+            for (int u = 0; u < UNR; ++u) {
+                if (vis[u]) {
+                    QSA_PRAGMA_UNROLL
+                    for (int h = 0; h < HPT; ++h) {
+                        float score = 0.0f;
+                        QSA_PRAGMA_UNROLL
+                        for (int j = 0; j < 8; ++j) {
+                            score = metal::fma(qv[h][j], kp[u][j], score);
+                        }
+                        sc[u][h] = metal::simd_sum(score);
+                    }
+                }
+            }
+            QSA_PRAGMA_UNROLL
+            for (int u = 0; u < UNR; ++u) {
+                if (vis[u]) {
+                    QSA_PRAGMA_UNROLL
+                    for (int h = 0; h < HPT; ++h) {
+                        const float score = sc[u][h];
+                        const float new_max = metal::max(max_score[h], score);
+                        const float factor = metal::fast::exp(max_score[h] - new_max);
+                        const float exp_score = metal::fast::exp(score - new_max);
+                        max_score[h] = new_max;
+                        sum_exp_score[h] = sum_exp_score[h] * factor + exp_score;
+                        QSA_PRAGMA_UNROLL
+                        for (int j = 0; j < 8; ++j) {
+                            o[h][j] = metal::fma(o[h][j], factor, exp_score * vp[u][j]);
+                        }
+                    }
+                }
+            }
+        """
+        else:
+            unr_load_and_score = r"""
             float kp[UNR][8];
             float vp[UNR][8];
             QSA_PRAGMA_UNROLL
@@ -3472,6 +3617,13 @@ def _make_direct_vector_sdpa_source(is_16bit: bool) -> str:
             }
         """
 
+    tree_mask_decl = "const uint q_tmask = tree_mask[q_seq_idx];" if has_tree else ""
+    tree_scalar_skip = (
+        "if (i >= past_len && ((uint(i - past_len) >= 32u) || (((q_tmask >> uint(i - past_len)) & 1u) == 0u))) { continue; }"
+        if has_tree
+        else ""
+    )
+
     return f"""
     constexpr int BN = 16;
     constexpr int BD = 32;
@@ -3498,6 +3650,7 @@ def _make_direct_vector_sdpa_source(is_16bit: bool) -> str:
     const int kv_head_idx = q_head_base / GQA;
     const int d0 = int(simd_lid) * 8;
     const int limit = past_len + q_seq_idx + 1;
+    {tree_mask_decl}
     const float q_scale = scale_arr[0];
     const int jl = int(simd_lid & 7u);
 
@@ -3548,6 +3701,7 @@ def _make_direct_vector_sdpa_source(is_16bit: bool) -> str:
         {unr_load_and_score}
     }}
     for (; i < limit; i += BN) {{
+        {tree_scalar_skip}
         const size_t off = size_t(i) * size_t(D);
         qsa_load8_f32<T>(k_head + off, kv);
         qsa_load8_f32<T>(v_head + off, vv);
@@ -3652,13 +3806,16 @@ def _make_direct_vector_sdpa_source(is_16bit: bool) -> str:
 
 
 @functools.lru_cache(maxsize=None)
-def _get_direct_vector_sdpa_kernel(is_16bit: bool):
+def _get_direct_vector_sdpa_kernel(is_16bit: bool, has_tree: bool = False):
     tag = "16b" if is_16bit else "f32"
+    in_names = ["q", "k", "v", "gate", "params", "scale_arr"]
+    if has_tree:
+        in_names.append("tree_mask")
     return mx.fast.metal_kernel(
-        name=f"coastline_qwen4_direct_vector_sdpa_{tag}",
-        input_names=["q", "k", "v", "gate", "params", "scale_arr"],
+        name=f"coastline_qwen4_direct_vector_sdpa_{tag}" + ("_tree" if has_tree else ""),
+        input_names=in_names,
         output_names=["out"],
-        source=_make_direct_vector_sdpa_source(is_16bit),
+        source=_make_direct_vector_sdpa_source(is_16bit, has_tree=has_tree),
         header=_QSA_IO_HEADER,
         ensure_row_contiguous=True,
     )
@@ -3674,8 +3831,9 @@ def qwen4_direct_vector_sdpa(
     *,
     hpt: Optional[int] = None,
     unr: int = 2,
+    tree_mask: Optional[Union[mx.array, Sequence[int]]] = None,
 ) -> mx.array:
-    """Contiguous `D=256` vector SDPA for `B=1, 1 <= L_q <= 8` with optional fused sigmoid gate.
+    """Contiguous `D=256` vector SDPA for `B=1, 1 <= L_q <= 16` with optional fused sigmoid gate & tree mask.
 
     Features:
       - Selectable `HPT` query heads per threadgroup (`HPT=1` default at `L_q == 1` to keep
@@ -3686,7 +3844,8 @@ def qwen4_direct_vector_sdpa(
       - Multi-lane parallel divide & store.
       - Optional fused `out * sigmoid(gate)` epilogue writing contiguous `[1, L_q, H_q * 256]`
         directly when `gate` (`[1, L_q, H_q * 256]` or `[1, L_q, H_q, 256]`) is provided.
-      - Exact causal masking `j <= past_len + q_idx`.
+      - Exact causal masking `j <= past_len + q_idx`, plus optional `[L_q]` 16-bit ancestor
+        bitmask `tree_mask` for `tpos >= past_len` (`((tree_mask[q_idx] >> (tpos - past_len)) & 1u) != 0u`).
     """
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or int(q.shape[0]) != 1:
         raise ValueError(
@@ -3722,6 +3881,9 @@ def qwen4_direct_vector_sdpa(
     if l_q == 0:
         return mx.zeros((1, 0, h_q * d) if has_gate else (1, h_q, 0, d), dtype=q.dtype)
 
+    has_tree = tree_mask is not None
+    tm_arg = _normalize_tree_mask(tree_mask, l_q) if tree_mask is not None else None
+
     gqa = h_q // h_kv
     if hpt is None:
         eff_hpt = 2 if (l_q >= 2 and gqa % 2 == 0) else 1
@@ -3741,8 +3903,12 @@ def qwen4_direct_vector_sdpa(
     ):
         k_use = k[:, :, : past + l_q, :] if past + l_q < k_len else k
         v_use = v[:, :, : past + l_q, :] if past + l_q < k_len else v
+        if tm_arg is not None:
+            eff_mask: Any = _build_tree_visibility_mask(tm_arg, past, l_q, past + l_q)[None, None, :, :]
+        else:
+            eff_mask = "causal" if l_q > 1 else None
         out = mx.fast.scaled_dot_product_attention(
-            q, k_use, v_use, scale=scale, mask="causal" if l_q > 1 else None
+            q, k_use, v_use, scale=scale, mask=eff_mask
         )
         if has_gate:
             flat = out.transpose(0, 2, 1, 3).reshape(1, l_q, h_q * d)
@@ -3750,10 +3916,13 @@ def qwen4_direct_vector_sdpa(
         return out
 
     is_16bit = q.dtype in (mx.bfloat16, mx.float16)
-    kernel = _get_direct_vector_sdpa_kernel(is_16bit)
+    kernel = _get_direct_vector_sdpa_kernel(is_16bit, has_tree=has_tree)
     out_shape = (1, l_q, h_q * d) if has_gate else (1, h_q, l_q, d)
+    k_inputs = [q, k, v, gate_arg, _get_i32_params(past), _get_f32_buf(scale)]
+    if tm_arg is not None:
+        k_inputs.append(tm_arg)
     return kernel(
-        inputs=[q, k, v, gate_arg, _get_i32_params(past), _get_f32_buf(scale)],
+        inputs=k_inputs,
         template=[
             ("T", q.dtype),
             ("HQ", h_q),
@@ -3789,6 +3958,7 @@ _DENSE_GQA8_P1_TEMPLATE = r"""
     const int k_sel = params[2];
     const int past_len = params[3];
     const float scale_log2 = scale_arr[0] * M_LOG2E_F;
+__TREE_DECL__
 
 __TG_DECL__
 
@@ -3810,7 +3980,7 @@ __TG_DECL__
     //   complete blocks: [0 .. complete_blks)
     //   incomplete tail: [complete_blks * COMPRESS .. q_end)
     const int q_end = past_len + int(q_idx) + 1;
-    const int complete_blks = q_end / COMPRESS;
+__COMPLETE_BLKS__
     const int n_iter = (HAS_SPARSE == 1) ? k_sel : complete_blks;
     const int b_start = (int(sp) * n_iter) / SPLITS;
     const int b_end = ((int(sp) + 1) * n_iter) / SPLITS;
@@ -3827,6 +3997,7 @@ __STAGE_BLK__
         // 4-token block online-softmax: 1 `fast::exp2` alpha & 1 accumulator rescale per 4 tokens.
         int t = 0;
         for (; t + 4 <= COMPRESS; t += 4) {
+__BLK4_TREE_VIS__
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
             QSA_PRAGMA_UNROLL
             for (uint c = 0u; c < 8u; ++c) {
@@ -3836,20 +4007,7 @@ __STAGE_BLK__
                 d2 = metal::fma(qv[c], float(ks[size_t(t + 2) * 256u + col]), d2);
                 d3 = metal::fma(qv[c], float(ks[size_t(t + 3) * 256u + col]), d3);
             }
-            d0 = metal::simd_sum(d0) * scale_log2;
-            d1 = metal::simd_sum(d1) * scale_log2;
-            d2 = metal::simd_sum(d2) * scale_log2;
-            d3 = metal::simd_sum(d3) * scale_log2;
-
-            const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));
-            const float new_m = metal::max(m, m4);
-            const float alpha = (l == 0.0f) ? 0.0f : metal::fast::exp2(m - new_m);
-            const float p0 = metal::fast::exp2(d0 - new_m);
-            const float p1 = metal::fast::exp2(d1 - new_m);
-            const float p2 = metal::fast::exp2(d2 - new_m);
-            const float p3 = metal::fast::exp2(d3 - new_m);
-            l = l * alpha + (p0 + p1 + p2 + p3);
-            m = new_m;
+__BLK4_SOFTMAX__
 
             QSA_PRAGMA_UNROLL
             for (uint c = 0u; c < 8u; ++c) {
@@ -3862,6 +4020,7 @@ __STAGE_BLK__
             }
         }
         for (; t < COMPRESS; ++t) {
+__BLK1_TREE_SKIP__
             float dot = 0.0f;
             QSA_PRAGMA_UNROLL
             for (uint c = 0u; c < 8u; ++c) {
@@ -3882,32 +4041,7 @@ __STAGE_BLK__
     }
 
     // Last split handles the exact causal incomplete tail [complete_blks * COMPRESS .. q_end).
-    if (int(sp) == SPLITS - 1) {
-        const int tail_start = complete_blks * COMPRESS;
-        const int tail_len = q_end - tail_start;
-        if (tail_len > 0) {
-__STAGE_TAIL__
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (int t = 0; t < tail_len; ++t) {
-                float dot = 0.0f;
-                QSA_PRAGMA_UNROLL
-                for (uint c = 0u; c < 8u; ++c) {
-                    dot = metal::fma(qv[c], float(ks[size_t(t) * 256u + c * 32u + lane]), dot);
-                }
-                dot = metal::simd_sum(dot) * scale_log2;
-                const float new_m = metal::max(m, dot);
-                const float alpha = (l == 0.0f) ? 0.0f : metal::fast::exp2(m - new_m);
-                const float pv = metal::fast::exp2(dot - new_m);
-                l = l * alpha + pv;
-                m = new_m;
-                QSA_PRAGMA_UNROLL
-                for (uint c = 0u; c < 8u; ++c) {
-                    acc[c] = metal::fma(acc[c], alpha, pv * float(vs[size_t(t) * 256u + c * 32u + lane]));
-                }
-            }
-        }
-    }
+__TAIL_BLOCK__
 
     if (SPLITS == 1) {
         const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
@@ -3997,7 +4131,7 @@ _DENSE_GQA8_P2_SRC = r"""
 """
 
 
-def _make_dense_gqa8_p1_source(is_16bit: bool) -> str:
+def _make_dense_gqa8_p1_source(is_16bit: bool, has_tree: bool = False) -> str:
     if is_16bit:
         # 4.0 KB TG SRAM for COMPRESS=4, D=256 (ks_u4: 2048 B + vs_u4: 2048 B).
         tg_decl = (
@@ -4070,21 +4204,145 @@ def _make_dense_gqa8_p1_source(is_16bit: bool) -> str:
             "                }\n"
             "            }"
         )
+
+    if has_tree:
+        tree_decl = "    const uint q_tmask = tree_mask[q_idx];"
+        complete_blks_stmt = (
+            "    const int complete_blks = (HAS_SPARSE == 1) ? (past_len / COMPRESS) : (q_end / COMPRESS);"
+        )
+        blk4_tree_vis = (
+            "            const int tp0 = base_pos + t + 0;\n"
+            "            const int tp1 = base_pos + t + 1;\n"
+            "            const int tp2 = base_pos + t + 2;\n"
+            "            const int tp3 = base_pos + t + 3;\n"
+            "            const bool v0 = (tp0 < past_len) || ((uint(tp0 - past_len) < 32u) && (((q_tmask >> uint(tp0 - past_len)) & 1u) != 0u));\n"
+            "            const bool v1 = (tp1 < past_len) || ((uint(tp1 - past_len) < 32u) && (((q_tmask >> uint(tp1 - past_len)) & 1u) != 0u));\n"
+            "            const bool v2 = (tp2 < past_len) || ((uint(tp2 - past_len) < 32u) && (((q_tmask >> uint(tp2 - past_len)) & 1u) != 0u));\n"
+            "            const bool v3 = (tp3 < past_len) || ((uint(tp3 - past_len) < 32u) && (((q_tmask >> uint(tp3 - past_len)) & 1u) != 0u));\n"
+            "            if (!(v0 || v1 || v2 || v3)) continue;"
+        )
+        blk4_softmax = (
+            "            d0 = v0 ? (metal::simd_sum(d0) * scale_log2) : -INFINITY;\n"
+            "            d1 = v1 ? (metal::simd_sum(d1) * scale_log2) : -INFINITY;\n"
+            "            d2 = v2 ? (metal::simd_sum(d2) * scale_log2) : -INFINITY;\n"
+            "            d3 = v3 ? (metal::simd_sum(d3) * scale_log2) : -INFINITY;\n"
+            "            const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));\n"
+            "            const float new_m = metal::max(m, m4);\n"
+            "            const float alpha = (l == 0.0f) ? 0.0f : metal::fast::exp2(m - new_m);\n"
+            "            const float p0 = v0 ? metal::fast::exp2(d0 - new_m) : 0.0f;\n"
+            "            const float p1 = v1 ? metal::fast::exp2(d1 - new_m) : 0.0f;\n"
+            "            const float p2 = v2 ? metal::fast::exp2(d2 - new_m) : 0.0f;\n"
+            "            const float p3 = v3 ? metal::fast::exp2(d3 - new_m) : 0.0f;\n"
+            "            l = l * alpha + (p0 + p1 + p2 + p3);\n"
+            "            m = new_m;"
+        )
+        blk1_tree_skip = (
+            "            const int tpos_b1 = base_pos + t;\n"
+            "            if (tpos_b1 >= past_len && ((uint(tpos_b1 - past_len) >= 32u) || (((q_tmask >> uint(tpos_b1 - past_len)) & 1u) == 0u))) continue;"
+        )
+        tail_block = (
+            "    if (int(sp) == SPLITS - 1) {\n"
+            "        const int tail_start_all = complete_blks * COMPRESS;\n"
+            "        const int tail_len_all = q_end - tail_start_all;\n"
+            "        for (int t_off = 0; t_off < tail_len_all; t_off += COMPRESS) {\n"
+            "            const int tail_start = tail_start_all + t_off;\n"
+            "            const int tail_len = metal::min(COMPRESS, tail_len_all - t_off);\n"
+            + stage_tail
+            + "\n            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "            for (int t = 0; t < tail_len; ++t) {\n"
+            "                const int tpos = tail_start + t;\n"
+            "                if (tpos >= past_len && ((uint(tpos - past_len) >= 32u) || (((q_tmask >> uint(tpos - past_len)) & 1u) == 0u))) continue;\n"
+            "                float dot = 0.0f;\n"
+            "                QSA_PRAGMA_UNROLL\n"
+            "                for (uint c = 0u; c < 8u; ++c) {\n"
+            "                    dot = metal::fma(qv[c], float(ks[size_t(t) * 256u + c * 32u + lane]), dot);\n"
+            "                }\n"
+            "                dot = metal::simd_sum(dot) * scale_log2;\n"
+            "                const float new_m = metal::max(m, dot);\n"
+            "                const float alpha = (l == 0.0f) ? 0.0f : metal::fast::exp2(m - new_m);\n"
+            "                const float pv = metal::fast::exp2(dot - new_m);\n"
+            "                l = l * alpha + pv;\n"
+            "                m = new_m;\n"
+            "                QSA_PRAGMA_UNROLL\n"
+            "                for (uint c = 0u; c < 8u; ++c) {\n"
+            "                    acc[c] = metal::fma(acc[c], alpha, pv * float(vs[size_t(t) * 256u + c * 32u + lane]));\n"
+            "                }\n"
+            "            }\n"
+            "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "        }\n"
+            "    }"
+        )
+    else:
+        tree_decl = ""
+        complete_blks_stmt = "    const int complete_blks = q_end / COMPRESS;"
+        blk4_tree_vis = ""
+        blk4_softmax = (
+            "            d0 = metal::simd_sum(d0) * scale_log2;\n"
+            "            d1 = metal::simd_sum(d1) * scale_log2;\n"
+            "            d2 = metal::simd_sum(d2) * scale_log2;\n"
+            "            d3 = metal::simd_sum(d3) * scale_log2;\n"
+            "            const float m4 = metal::max(metal::max(d0, d1), metal::max(d2, d3));\n"
+            "            const float new_m = metal::max(m, m4);\n"
+            "            const float alpha = (l == 0.0f) ? 0.0f : metal::fast::exp2(m - new_m);\n"
+            "            const float p0 = metal::fast::exp2(d0 - new_m);\n"
+            "            const float p1 = metal::fast::exp2(d1 - new_m);\n"
+            "            const float p2 = metal::fast::exp2(d2 - new_m);\n"
+            "            const float p3 = metal::fast::exp2(d3 - new_m);\n"
+            "            l = l * alpha + (p0 + p1 + p2 + p3);\n"
+            "            m = new_m;"
+        )
+        blk1_tree_skip = ""
+        tail_block = (
+            "    if (int(sp) == SPLITS - 1) {\n"
+            "        const int tail_start = complete_blks * COMPRESS;\n"
+            "        const int tail_len = q_end - tail_start;\n"
+            "        if (tail_len > 0) {\n"
+            + stage_tail
+            + "\n            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            "            for (int t = 0; t < tail_len; ++t) {\n"
+            "                float dot = 0.0f;\n"
+            "                QSA_PRAGMA_UNROLL\n"
+            "                for (uint c = 0u; c < 8u; ++c) {\n"
+            "                    dot = metal::fma(qv[c], float(ks[size_t(t) * 256u + c * 32u + lane]), dot);\n"
+            "                }\n"
+            "                dot = metal::simd_sum(dot) * scale_log2;\n"
+            "                const float new_m = metal::max(m, dot);\n"
+            "                const float alpha = (l == 0.0f) ? 0.0f : metal::fast::exp2(m - new_m);\n"
+            "                const float pv = metal::fast::exp2(dot - new_m);\n"
+            "                l = l * alpha + pv;\n"
+            "                m = new_m;\n"
+            "                QSA_PRAGMA_UNROLL\n"
+            "                for (uint c = 0u; c < 8u; ++c) {\n"
+            "                    acc[c] = metal::fma(acc[c], alpha, pv * float(vs[size_t(t) * 256u + c * 32u + lane]));\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "    }"
+        )
+
     return (
         _DENSE_GQA8_P1_TEMPLATE.replace("__TG_DECL__", tg_decl)
         .replace("__STAGE_BLK__", stage_blk)
-        .replace("__STAGE_TAIL__", stage_tail)
+        .replace("__TREE_DECL__", tree_decl)
+        .replace("__COMPLETE_BLKS__", complete_blks_stmt)
+        .replace("__BLK4_TREE_VIS__", blk4_tree_vis)
+        .replace("__BLK4_SOFTMAX__", blk4_softmax)
+        .replace("__BLK1_TREE_SKIP__", blk1_tree_skip)
+        .replace("__TAIL_BLOCK__", tail_block)
     )
 
 
 @functools.lru_cache(maxsize=None)
-def _get_dense_gqa8_p1_kernel(is_16bit: bool):
+def _get_dense_gqa8_p1_kernel(is_16bit: bool, has_tree: bool = False):
     tag = "16b" if is_16bit else "f32"
+    in_names = ["q", "k", "v", "top_blocks", "gate", "params", "scale_arr"]
+    if has_tree:
+        in_names.append("tree_mask")
     return mx.fast.metal_kernel(
-        name=f"coastline_qwen4_qsa_dense_gqa8_p1_{tag}",
-        input_names=["q", "k", "v", "top_blocks", "gate", "params", "scale_arr"],
+        name=f"coastline_qwen4_qsa_dense_gqa8_p1_{tag}" + ("_tree" if has_tree else ""),
+        input_names=in_names,
         output_names=["out_direct", "part_o", "part_m", "part_l"],
-        source=_make_dense_gqa8_p1_source(is_16bit),
+        source=_make_dense_gqa8_p1_source(is_16bit, has_tree=has_tree),
         header=_QSA_IO_HEADER,
         ensure_row_contiguous=True,
     )
@@ -4113,8 +4371,9 @@ def qwen4_qsa_dense_gqa8_attention(
     gate: Optional[mx.array] = None,
     *,
     splits: Optional[int] = None,
+    tree_mask: Optional[Union[mx.array, Sequence[int]]] = None,
 ) -> mx.array:
-    """Shared-KV GQA=8 BF16/FP16/FP32 attention (`4.0 KB` TG SRAM, 4-tok block softmax, fused gate).
+    """Shared-KV GQA=8 BF16/FP16/FP32 attention (`4.0 KB` TG SRAM, 4-tok block softmax, fused gate & optional tree mask).
 
     Ports `oxil_q4_qsa_attn_dense_gqa8_p1` + Pass 2 split-merge kernel:
       - `TG = 256` (8 SGs = 1 SG per Q head in the GQA=8 group), `Grid = (256, h_kv, L_q * splits)`
@@ -4122,6 +4381,8 @@ def qwen4_qsa_dense_gqa8_attention(
       - 8 query heads share 1 cooperative KV block load into `4.0 KB` TG SRAM (`ks[4*256]` + `vs[4*256]`).
       - Unified `HAS_SPARSE=0` (`top_blocks is None`, causal dense) AND `HAS_SPARSE=1`
         (`top_blocks` selected complete blocks + exact causal incomplete tail).
+      - Optional `[L_q]` 16-bit ancestor bitmask `tree_mask` for `tpos >= past_len`
+        (`((tree_mask[q_idx] >> (tpos - past_len)) & 1u) != 0u`, zero overhead when `None`).
       - 4-token block online-softmax (`d0..d3` -> 1 `fast::exp2` alpha & 1 rescale per 4 tokens).
       - Optional fused `output * sigmoid(gate)` epilogue (`HAS_GATE=1`) writing contiguous
         `(1, L_q, h_q * 256)` directly (instead of `(1, h_q, L_q, 256)`).
@@ -4164,6 +4425,9 @@ def qwen4_qsa_dense_gqa8_attention(
     if l_q == 0:
         return mx.zeros(out_shape, dtype=q.dtype)
 
+    has_tree = tree_mask is not None
+    tm_arg = _normalize_tree_mask(tree_mask, l_q) if tree_mask is not None else None
+
     if top_blocks is not None:
         tb_arg, k_sel = _normalize_top_blocks(top_blocks, l_q)
         has_sparse = True
@@ -4182,12 +4446,18 @@ def qwen4_qsa_dense_gqa8_attention(
     ):
         if has_sparse:
             assert top_blocks is not None
-            out = _reference_sparse_qsa_sdpa(q, k, v, top_blocks, past, scale, comp)
+            out = _reference_sparse_qsa_sdpa(
+                q, k, v, top_blocks, past, scale, comp, tree_mask_u32=tm_arg
+            )
         else:
             k_use = k[:, :, : past + l_q, :] if past + l_q < k_cap else k
             v_use = v[:, :, : past + l_q, :] if past + l_q < k_cap else v
+            if tm_arg is not None:
+                eff_mask: Any = _build_tree_visibility_mask(tm_arg, past, l_q, past + l_q)[None, None, :, :]
+            else:
+                eff_mask = "causal" if l_q > 1 else None
             out = mx.fast.scaled_dot_product_attention(
-                q, k_use, v_use, scale=scale, mask="causal" if l_q > 1 else None
+                q, k_use, v_use, scale=scale, mask=eff_mask
             )
         if has_gate:
             flat = out.transpose(0, 2, 1, 3).reshape(1, l_q, h_q * d)
@@ -4222,17 +4492,20 @@ def qwen4_qsa_dense_gqa8_attention(
     pm_shape = (h_q, l_q, eff_splits) if eff_splits > 1 else (1,)
 
     is_16bit = q.dtype in (mx.bfloat16, mx.float16)
-    p1_kernel = _get_dense_gqa8_p1_kernel(is_16bit)
+    p1_kernel = _get_dense_gqa8_p1_kernel(is_16bit, has_tree=has_tree)
+    p1_inputs = [
+        q,
+        k,
+        v,
+        tb_arg,
+        gate_arg,
+        _get_i32_params(l_q, k_cap, k_sel, past),
+        _get_f32_buf(scale),
+    ]
+    if tm_arg is not None:
+        p1_inputs.append(tm_arg)
     p1 = p1_kernel(
-        inputs=[
-            q,
-            k,
-            v,
-            tb_arg,
-            gate_arg,
-            _get_i32_params(l_q, k_cap, k_sel, past),
-            _get_f32_buf(scale),
-        ],
+        inputs=p1_inputs,
         template=[
             ("T", q.dtype),
             ("TG", gate_arg.dtype),
@@ -4263,3 +4536,48 @@ def qwen4_qsa_dense_gqa8_attention(
         grid=(32, h_q, l_q),
         threadgroup=(32, 1, 1),
     )[0]
+
+
+def qwen4_qsa_compact_kv_rows(
+    keys: mx.array,
+    values: mx.array,
+    past_len: int,
+    commit_indices: Sequence[int],
+) -> Tuple[mx.array, mx.array]:
+    """Compact `[B, H_kv, cap, D]` KV rows along strictly-ascending `commit_indices` after tree verify.
+
+    Moves `[..., past_len + idx[i], :]` -> `[..., past_len + i, :]` for each `i`, returning
+    updated `(keys, values)`. Fast zero-op return when `commit_indices == list(range(len(commit_indices)))`.
+    """
+    if keys.ndim != 4 or values.ndim != 4 or tuple(int(s) for s in keys.shape) != tuple(int(s) for s in values.shape):
+        raise ValueError(
+            f"qwen4_qsa_compact_kv_rows expects matching 4D (B, H_kv, cap, D) tensors, "
+            f"got keys={keys.shape}, values={values.shape}"
+        )
+    past = int(past_len)
+    cap = int(keys.shape[2])
+    if past < 0 or past > cap:
+        raise ValueError(f"Invalid past_len={past} for KV capacity cap={cap}")
+
+    indices = [int(idx) for idx in commit_indices]
+    keep = len(indices)
+    if keep == 0:
+        return keys, values
+    for i, idx in enumerate(indices):
+        if idx < 0 or past + idx >= cap:
+            raise ValueError(
+                f"commit_indices[{i}]={idx} out of range for past_len={past}, cap={cap}"
+            )
+        if i > 0 and idx <= indices[i - 1]:
+            raise ValueError(f"commit_indices must be strictly ascending, got {indices}")
+
+    first_diff = next((i for i, idx in enumerate(indices) if idx != i), keep)
+    if first_diff == keep:
+        return keys, values
+
+    src_pos = mx.array([past + idx for idx in indices[first_diff:]], dtype=mx.int32)
+    dst_start = past + first_diff
+    dst_end = past + keep
+    keys[..., dst_start:dst_end, :] = mx.take(keys, src_pos, axis=2)
+    values[..., dst_start:dst_end, :] = mx.take(values, src_pos, axis=2)
+    return keys, values

@@ -360,10 +360,11 @@ def test_qwen4_low_mem_and_dflash_adaptive_prefill_step_size(
         assert _resolve_qwen4_prefill_step_size(256) == (256, False)
 
     with mock.patch.object(qwen4_model_mod, "get_host_memory_gib", return_value=20.0):
-        assert _resolve_qwen4_prefill_step_size(None) == (1024, False)
+        # 20 GiB RAM -> ~13.4 GiB Metal working set (< 20 GiB compact threshold -> 256 micro-step + low_mem)
+        assert _resolve_qwen4_prefill_step_size(None) == (256, True)
 
     with mock.patch.object(qwen4_model_mod, "get_host_memory_gib", return_value=18.0):
-        assert _resolve_qwen4_prefill_step_size(None) == (512, True)
+        assert _resolve_qwen4_prefill_step_size(None) == (256, True)
 
     monkeypatch.setenv("COASTLINE_QWEN4_GPU_MOE_PREFILL", "0")
     with mock.patch.object(qwen4_model_mod, "get_host_memory_gib", return_value=32.0):
@@ -453,7 +454,7 @@ def test_dflash_speculative_stream_chunk_sizes(monkeypatch: pytest.MonkeyPatch) 
             )
         )
         assert len(steps) == 1
-        assert tgt_lo.chunk_lens == [512, 512, 476]
+        assert tgt_lo.chunk_lens == [256, 256, 256, 256, 256, 220]
 
     monkeypatch.setenv("COASTLINE_QWEN4_GPU_MOE_PREFILL", "0")
     with mock.patch.object(qwen4_model_mod, "get_host_memory_gib", return_value=32.0):
@@ -552,13 +553,13 @@ def test_mtp_adaptive_prefill_step_size_and_cache_clear() -> None:
         assert _resolve_prefill_step_size(384) == (384, False)
 
     with mock.patch.object(mtp_mod, "_phys_mem_gib", return_value=20.0):
-        assert _resolve_prefill_step_size(None) == (1024, False)
+        assert _resolve_prefill_step_size(None) == (256, True)
 
     with mock.patch.object(mtp_mod, "_phys_mem_gib", return_value=18.0):
-        assert _resolve_prefill_step_size(None) == (512, True)
+        assert _resolve_prefill_step_size(None) == (256, True)
 
     with mock.patch.object(mtp_mod, "_phys_mem_gib", return_value=16.0):
-        assert _resolve_prefill_step_size(None) == (512, True)
+        assert _resolve_prefill_step_size(None) == (256, True)
 
     # Inter-chunk cache-clearing policy:
     # - low_mem=True -> always clear
@@ -646,7 +647,7 @@ def test_mtp_speculative_stream_generate_adaptive_chunks(model_cls_name: str) ->
             )
         )
         assert len(steps) == 1
-        assert m_lo.chunk_lens == [512, 512, 476]
+        assert m_lo.chunk_lens == [256, 256, 256, 256, 256, 220]
 
 
 @pytest.mark.parametrize("tail_absorb_last_only", [True, False])
@@ -702,8 +703,8 @@ def test_stream_generate_tokens_adaptive_chunks(tail_absorb_last_only: bool) -> 
         steps = list(stream_generate_tokens(m_lo, prompt, max_tokens=1, temp=0.0))
         assert len(steps) == 1
         if tail_absorb_last_only:
-            assert m_lo.prefill_chunks == [512, 512]
-            assert m_lo.call_chunks == [476]
+            assert m_lo.prefill_chunks == [256, 256, 256, 256, 256]
+            assert m_lo.call_chunks == [220]
         else:
-            assert m_lo.prefill_chunks == [512, 512, 475]
+            assert m_lo.prefill_chunks == [256, 256, 256, 256, 256, 219]
             assert m_lo.call_chunks == [1]

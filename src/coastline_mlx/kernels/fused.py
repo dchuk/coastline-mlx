@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, Optional, Sequence, Tuple, Union
 
 import mlx.core as mx
 
@@ -1774,28 +1774,35 @@ def _get_kernel_qknorm_rope_multi(
     num_kv_heads: int,
     head_dim: int,
     rotary_dim: int,
+    has_depths: bool = False,
 ):
     """Build cached multi-token Q/Gate split + QK-norm + transpose + partial NeoX RoPE kernel.
 
     Grid: `((num_q_heads + num_kv_heads) * 32, L, B)`, threadgroup: `(32, 1, 1)`.
     Handles arbitrary prefill sequence lengths (up to `L >= 16384`) with 64-bit `ulong`
     indexing, precomputed `precise::exp2(-dd * log2_theta)` + `fast::cos/sin` overlapped
-    with row loads, and zero threadgroup memory / zero barriers.
+    with row loads, optional per-token tree `depths[t]` position offsets (`has_depths=True`),
+    and zero threadgroup memory / zero barriers.
     """
     elems = head_dim // 32
     inv_head_dim_str = f"{1.0 / float(head_dim):.17g}f"
     q_stride = num_q_heads * head_dim
     q_gate_stride = num_q_heads * 2 * head_dim
     k_stride = num_kv_heads * head_dim
+    off_expr = "float(offset + int(depths[t]))" if has_depths else "float(offset + int(t))"
 
     if rotary_dim == 0:
-        rope_precompute = "(void)log2_theta_buf; (void)offset;"
+        rope_precompute = (
+            "(void)log2_theta_buf; (void)offset; (void)depths;"
+            if has_depths
+            else "(void)log2_theta_buf; (void)offset;"
+        )
         rope_apply = ""
     elif rotary_dim % 64 == 0:
         pairs_per_lane = rotary_dim // 64
         inv_half_rot_str = f"{1.0 / float(rotary_dim // 2):.17g}f"
         rope_precompute = f"""
-        const float off_f = float(offset + int(t));
+        const float off_f = {off_expr};
         const float log2_theta = log2_theta_buf[0];
         float rope_c[{pairs_per_lane}];
         float rope_s[{pairs_per_lane}];
@@ -1823,7 +1830,7 @@ def _get_kernel_qknorm_rope_multi(
         half_rot = rotary_dim // 2
         inv_half_rot_str = f"{1.0 / float(half_rot):.17g}f"
         rope_precompute = f"""
-        const float off_f = float(offset + int(t));
+        const float off_f = {off_expr};
         const float log2_theta = log2_theta_buf[0];
         float rope_c = 1.0f;
         float rope_s = 0.0f;
@@ -1932,17 +1939,24 @@ def _get_kernel_qknorm_rope_multi(
         }}
     """
 
+    in_names = [
+        "q_and_gate",
+        "k_in",
+        "q_norm_w1",
+        "k_norm_w1",
+        "eps_buf",
+        "log2_theta_buf",
+        "offset",
+    ]
+    if has_depths:
+        in_names.append("depths")
+
     return mx.fast.metal_kernel(
-        name=f"coastline_qknorm_rope_multi_q{num_q_heads}_kv{num_kv_heads}_d{head_dim}_r{rotary_dim}",
-        input_names=[
-            "q_and_gate",
-            "k_in",
-            "q_norm_w1",
-            "k_norm_w1",
-            "eps_buf",
-            "log2_theta_buf",
-            "offset",
-        ],
+        name=(
+            f"coastline_qknorm_rope_multi_q{num_q_heads}_kv{num_kv_heads}_d{head_dim}_r{rotary_dim}"
+            + ("_depths" if has_depths else "")
+        ),
+        input_names=in_names,
         output_names=["q_out", "k_out", "gate_out"],
         source=source,
         header="",
@@ -1962,12 +1976,14 @@ def fused_qknorm_rope_multi(
     num_kv_heads: int = 4,
     head_dim: int = 256,
     rotary_dim: int = 64,
+    depths: Optional[Union[mx.array, Sequence[int]]] = None,
 ) -> Tuple[mx.array, mx.array, mx.array]:
     """Fused multi-step (`L >= 1`, including prefill up to `L >= 16384`) Q/Gate split + QK-norm + transpose + partial NeoX RoPE.
 
-    Applies position `offset + t` for each token `t = 0 .. L - 1` across `B * L` tokens
-    in a single zero-barrier Metal kernel launch with 64-bit `ulong` offsets and
-    precomputed `precise::exp2` + `fast::cos/sin` RoPE trig.
+    Applies position `offset + t` (or `offset + depths[t]` when `depths` is provided)
+    for each token `t = 0 .. L - 1` across `B * L` tokens in a single zero-barrier Metal
+    kernel launch with 64-bit `ulong` offsets and precomputed `precise::exp2` + `fast::cos/sin`
+    RoPE trig.
 
     Args:
         q_and_gate: `[B, L, num_q_heads * 2 * head_dim]` (or `[B, L, num_q_heads, 2 * head_dim]`
@@ -1983,6 +1999,9 @@ def fused_qknorm_rope_multi(
         num_kv_heads: Number of KV heads (default `4`).
         head_dim: Per-head dimension, multiple of 32 (default `256`).
         rotary_dim: Partial RoPE dimension (default `64`).
+        depths: Optional `[L]` (or `[1, L]`) `int32` per-token tree depth offsets; when
+            provided, RoPE uses `offset + depths[tok]` instead of `offset + tok` (zero
+            overhead when `None`).
 
     Returns:
         `(q_out, k_out, gate_out)` with shapes:
@@ -2045,6 +2064,19 @@ def fused_qknorm_rope_multi(
     if k_norm_w1.shape != (head_dim,):
         raise ValueError(f"Expected k_norm_w1 shape ({head_dim},), got {k_norm_w1.shape}")
 
+    depths_i32: Optional[mx.array] = None
+    if depths is not None:
+        if isinstance(depths, mx.array):
+            d_arr = depths[0] if (depths.ndim == 2 and int(depths.shape[0]) == 1) else depths
+            if d_arr.ndim != 1 or int(d_arr.shape[0]) != L:
+                raise ValueError(f"Expected depths shape ({L},) or (1, {L}), got {depths.shape}")
+            depths_i32 = mx.contiguous(d_arr if d_arr.dtype == mx.int32 else d_arr.astype(mx.int32))
+        else:
+            d_seq = [int(x) for x in depths]
+            if len(d_seq) != L:
+                raise ValueError(f"Expected depths length {L}, got {len(d_seq)}")
+            depths_i32 = mx.array(d_seq, dtype=mx.int32)
+
     if B == 0 or L == 0:
         return (
             mx.zeros((B, num_q_heads, L, head_dim), dtype=q_and_gate.dtype),
@@ -2063,20 +2095,26 @@ def fused_qknorm_rope_multi(
     k_3d = k.reshape(B, L, k_dim)
     total_heads = num_q_heads + num_kv_heads
     log2_theta = math.log2(float(rope_theta)) if rotary_dim > 0 else 0.0
+    use_depths = depths_i32 is not None and rotary_dim > 0
 
     kernel = _get_kernel_qknorm_rope_multi(
-        num_q_heads, num_kv_heads, head_dim, rotary_dim
+        num_q_heads, num_kv_heads, head_dim, rotary_dim, has_depths=use_depths
     )
+    k_inputs = [
+        q_3d,
+        k_3d,
+        q_norm_w1,
+        k_norm_w1,
+        _get_f32_buf(eps),
+        _get_f32_buf(log2_theta),
+        offset_arg,
+    ]
+    if use_depths:
+        assert depths_i32 is not None
+        k_inputs.append(depths_i32)
+
     q_out, k_out, gate_out = kernel(
-        inputs=[
-            q_3d,
-            k_3d,
-            q_norm_w1,
-            k_norm_w1,
-            _get_f32_buf(eps),
-            _get_f32_buf(log2_theta),
-            offset_arg,
-        ],
+        inputs=k_inputs,
         output_shapes=[
             (B, num_q_heads, L, head_dim),
             (B, num_kv_heads, L, head_dim),

@@ -287,7 +287,7 @@ def test_memory_budget_jetsam_ceiling_formula_and_env_override(monkeypatch: pyte
     """`default_memory_ceiling_bytes` matches `oxil` `RAM - clamp(0.15*RAM, 6G, 16G)` with 8G floor."""
     monkeypatch.delenv("COASTLINE_MEMORY_CEILING_GB", raising=False)
     assert default_memory_ceiling_bytes(12 * GIB) == 8 * GIB  # floor 8 GiB
-    assert default_memory_ceiling_bytes(24 * GIB) // GIB == 18
+    assert default_memory_ceiling_bytes(24 * GIB) // GIB == 17  # v0.1.9 <=28 GiB: RAM - 7 GiB
     assert default_memory_ceiling_bytes(32 * GIB) // GIB == 26
     assert default_memory_ceiling_bytes(36 * GIB) // GIB == 30
     assert default_memory_ceiling_bytes(48 * GIB) // GIB == 40
@@ -325,8 +325,8 @@ def test_configure_mlx_memory_limits_and_cb_env(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.delenv("COASTLINE_MAX_CACHE_GB", raising=False)
 
     with mock.patch("mlx.core.set_cache_limit") as spy:
-        assert configure_mlx_memory_limits(model_family="qwen4", working_set_bytes=16 * GIB) == 256 * MIB
-        spy.assert_called_with(256 * MIB)
+        assert configure_mlx_memory_limits(model_family="qwen4", working_set_bytes=16 * GIB) == 128 * MIB
+        spy.assert_called_with(128 * MIB)
 
         assert configure_mlx_memory_limits(model_family="qwen4", working_set_bytes=24 * GIB) == 256 * MIB
         spy.assert_called_with(256 * MIB)

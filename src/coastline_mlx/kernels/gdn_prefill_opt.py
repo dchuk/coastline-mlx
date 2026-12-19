@@ -37,7 +37,7 @@ from __future__ import annotations
 import functools
 import math
 import threading
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -2286,15 +2286,942 @@ def fused_gdn_commit_4row(
     )[0]
 
 
+def _normalize_i32_1d(
+    vals: Union[mx.array, Sequence[int]],
+    expected_len: int,
+    name: str,
+) -> mx.array:
+    """Normalize a 1D `[L]` (or `[1, L]`) int32 array or Python sequence to contiguous `mx.int32`."""
+    if isinstance(vals, mx.array):
+        arr = vals[0] if (vals.ndim == 2 and int(vals.shape[0]) == 1) else vals
+        if arr.ndim != 1 or int(arr.shape[0]) != expected_len:
+            raise ValueError(f"Expected {name} shape ({expected_len},), got {vals.shape}")
+        return mx.contiguous(arr if arr.dtype == mx.int32 else arr.astype(mx.int32))
+    seq = [int(x) for x in vals]
+    if len(seq) != expected_len:
+        raise ValueError(f"Expected {name} length {expected_len}, got {len(seq)}")
+    return mx.array(seq, dtype=mx.int32)
+
+
+# ==============================================================================
+# 8. Wave 5 (P2.2): G13-Safe Metal 3 Tree GDN Prework & Fork-Slot Verify Kernels
+# ==============================================================================
+
+
+@functools.lru_cache(maxsize=4)
+def _get_gdn_prefill_prework_slide4_tree_kernel(fp32_silu: bool = True):
+    """Zero-SRAM 1-launch sliding-4-row tree GDN prework (`D=128, K=4`) + FP32 `g`/`beta`.
+
+    Walks `parents[t]` up to 3 hops (`p1, p2, p3`) whenever `u == 0` or `parents[t] != t - 1`,
+    falling back seamlessly to `conv_state[:, 3 + p, :]` when ancestors cross before the root.
+    Slides `(s0, s1, s2)` in registers on contiguous tree edges (`parents[t] == t - 1`).
+    Grid: `(32, ceil(L / 4), B * (2 * HK + HV))`, Threadgroup: `(32, 1, 1)`, 0 B TG SRAM.
+    """
+    if fp32_silu:
+        silu_stmt = "xv[i] = coastline_silu_f32(acc);"
+    else:
+        silu_stmt = (
+            "const float conv_f = float(static_cast<InT>(acc));\n"
+            "                xv[i] = float(static_cast<InT>(coastline_silu_f32(conv_f)));"
+        )
+
+    source = f"""
+        constexpr uint D = 128u;
+        constexpr uint NUM_HEADS = uint(2 * HK + HV);
+        constexpr uint C = NUM_HEADS * D;
+        constexpr float INV_SQRT_D = {_INV_SQRT_128:.9g}f;
+
+        const uint lane = thread_index_in_simdgroup;
+        const uint tile = threadgroup_position_in_grid.y;
+        const uint z_idx = threadgroup_position_in_grid.z;
+        const uint b_idx = z_idx / NUM_HEADS;
+        const uint head = z_idx % NUM_HEADS;
+
+        const uint L = uint(qkv_shape[1]);
+        const uint t0 = tile * 4u;
+        if (t0 >= L) {{
+            return;
+        }}
+        const uint u_cnt = (t0 + 4u <= L) ? 4u : (L - t0);
+
+        const uint c0 = head * D + lane * 4u;
+        const ulong qkv_b_off = ulong(b_idx) * ulong(L) * ulong(C);
+        const ulong cs_b_off = ulong(b_idx) * 3ul * ulong(C);
+
+        float4 taps[4];
+        MLX_MTL_PRAGMA_UNROLL
+        for (uint i = 0u; i < 4u; ++i) {{
+            taps[i] = gdn_load4_f32<WT>(conv_w + ulong(c0 + i) * 4ul);
+        }}
+
+        using V = metal::vec<InT, 4>;
+        V s0, s1, s2;
+        const bool is_v = (head >= uint(2 * HK));
+        const bool is_q = (head < uint(HK));
+
+        for (uint u = 0u; u < u_cnt; ++u) {{
+            const uint t = t0 + u;
+            const int p1 = int(parents[t]);
+            if (u == 0u || p1 != int(t) - 1) {{
+                const int p2 = (p1 >= 0) ? int(parents[p1]) : -1;
+                const int p3 = (p2 >= 0) ? int(parents[p2]) : -1;
+                const device InT* src2 = (p1 >= 0)
+                    ? (qkv + qkv_b_off + ulong(p1) * ulong(C) + ulong(c0))
+                    : (conv_state + cs_b_off + 2ul * ulong(C) + ulong(c0));
+                const device InT* src1 = (p2 >= 0)
+                    ? (qkv + qkv_b_off + ulong(p2) * ulong(C) + ulong(c0))
+                    : (conv_state + cs_b_off + ulong(p1 >= 0 ? 2u : 1u) * ulong(C) + ulong(c0));
+                const device InT* src0 = (p3 >= 0)
+                    ? (qkv + qkv_b_off + ulong(p3) * ulong(C) + ulong(c0))
+                    : (conv_state + cs_b_off + ulong(p2 >= 0 ? 2u : (p1 >= 0 ? 1u : 0u)) * ulong(C) + ulong(c0));
+                s0 = gdn_load4_vec<InT>(src0);
+                s1 = gdn_load4_vec<InT>(src1);
+                s2 = gdn_load4_vec<InT>(src2);
+            }}
+            const V x3 = gdn_load4_vec<InT>(qkv + qkv_b_off + ulong(t) * ulong(C) + ulong(c0));
+
+            float4 xv;
+            MLX_MTL_PRAGMA_UNROLL
+            for (uint i = 0u; i < 4u; ++i) {{
+                float acc = float(s0[i]) * taps[i].x;
+                acc = metal::fma(float(s1[i]), taps[i].y, acc);
+                acc = metal::fma(float(s2[i]), taps[i].z, acc);
+                acc = metal::fma(float(x3[i]), taps[i].w, acc);
+                {silu_stmt}
+            }}
+            s0 = s1;
+            s1 = s2;
+            s2 = x3;
+
+            const ulong bt = ulong(b_idx) * ulong(L) + ulong(t);
+            if (is_v) {{
+                const uint hv = head - uint(2 * HK);
+                const V out_v = V(
+                    static_cast<InT>(xv.x),
+                    static_cast<InT>(xv.y),
+                    static_cast<InT>(xv.z),
+                    static_cast<InT>(xv.w)
+                );
+                gdn_store4_vec<InT>(
+                    v_out + (bt * ulong(HV) + ulong(hv)) * ulong(D) + ulong(lane) * 4ul,
+                    out_v
+                );
+            }} else {{
+                float sq = metal::fma(
+                    xv.x, xv.x,
+                    metal::fma(xv.y, xv.y, metal::fma(xv.z, xv.z, xv.w * xv.w))
+                );
+                float inv = metal::rsqrt(metal::simd_sum(sq) + 1e-6f);
+                if (is_q) {{
+                    inv *= INV_SQRT_D;
+                }}
+                xv *= inv;
+                const V out_v = V(
+                    static_cast<InT>(xv.x),
+                    static_cast<InT>(xv.y),
+                    static_cast<InT>(xv.z),
+                    static_cast<InT>(xv.w)
+                );
+                device InT* dst_base = is_q ? q_out : k_out;
+                const uint hk = is_q ? head : (head - uint(HK));
+                gdn_store4_vec<InT>(
+                    dst_base + (bt * ulong(HK) + ulong(hk)) * ulong(D) + ulong(lane) * 4ul,
+                    out_v
+                );
+            }}
+        }}
+
+        if (is_v && lane < u_cnt) {{
+            const uint hv = head - uint(2 * HK);
+            const ulong ab_off = (ulong(b_idx) * ulong(L) + ulong(t0 + lane)) * ulong(HV) + ulong(hv);
+            const float x_sp = float(a_in[ab_off]) + dt_bias[hv];
+            const float sp = coastline_softplus_f32(x_sp);
+            const float neg_a_sp = -metal::exp(A_log[hv]) * sp;
+            g_out[ab_off] = (neg_a_sp < -104.0f) ? 0.0f : metal::exp(neg_a_sp);
+            beta_out[ab_off] = coastline_sigmoid_f32(float(b_in[ab_off]));
+        }}
+    """
+    kname = "coastline_gdn_prefill_prework_slide4_tree" + ("_fp32silu" if fp32_silu else "")
+    return mx.fast.metal_kernel(
+        name=kname,
+        input_names=["qkv", "conv_state", "conv_w", "a_in", "b_in", "A_log", "dt_bias", "parents"],
+        output_names=["q_out", "k_out", "v_out", "g_out", "beta_out"],
+        source=source,
+        header=_GDN_OPT_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def _reference_gdn_prefill_prework_tree(
+    mixed_qkv: mx.array,
+    conv_state: mx.array,
+    conv_w_2d: mx.array,
+    a: mx.array,
+    b: mx.array,
+    A_log: mx.array,
+    dt_bias: mx.array,
+    parents_i32: mx.array,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    *,
+    fp32_silu: bool = True,
+) -> Tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Exact pure-MLX tree conv1d + SiLU + Q/K L2-norm + FP32 gates fallback."""
+    B, L, _ = (int(x) for x in mixed_qkv.shape)
+    io_dtype = mixed_qkv.dtype
+    cs_in = conv_state if conv_state.dtype == io_dtype else conv_state.astype(io_dtype)
+    p_list = [int(x) for x in parents_i32.tolist()]
+    w_f = conv_w_2d.astype(mx.float32)  # [C, 4]
+    w0, w1, w2, w3 = w_f[:, 0], w_f[:, 1], w_f[:, 2], w_f[:, 3]
+
+    rows = []
+    for t in range(L):
+        p1 = p_list[t]
+        p2 = p_list[p1] if p1 >= 0 else -1
+        p3 = p_list[p2] if p2 >= 0 else -1
+        x3 = mixed_qkv[:, t, :].astype(mx.float32)
+        x2 = mixed_qkv[:, p1, :].astype(mx.float32) if p1 >= 0 else cs_in[:, 2, :].astype(mx.float32)
+        x1 = (
+            mixed_qkv[:, p2, :].astype(mx.float32)
+            if p2 >= 0
+            else cs_in[:, 2 if p1 >= 0 else 1, :].astype(mx.float32)
+        )
+        x0 = (
+            mixed_qkv[:, p3, :].astype(mx.float32)
+            if p3 >= 0
+            else cs_in[:, 2 if p2 >= 0 else (1 if p1 >= 0 else 0), :].astype(mx.float32)
+        )
+        acc = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3
+        if fp32_silu:
+            y_t = nn.silu(acc)
+        else:
+            y_t = nn.silu(acc.astype(io_dtype).astype(mx.float32)).astype(io_dtype).astype(mx.float32)
+        rows.append(y_t)
+
+    conv_out = mx.stack(rows, axis=1)  # [B, L, C] float32
+    key_dim = num_k_heads * head_k_dim
+    q_flat, k_flat, v_flat = mx.split(conv_out, [key_dim, 2 * key_dim], axis=-1)
+    q_f = q_flat.reshape(B, L, num_k_heads, head_k_dim)
+    k_f = k_flat.reshape(B, L, num_k_heads, head_k_dim)
+    q = ((q_f * mx.rsqrt(mx.sum(q_f * q_f, axis=-1, keepdims=True) + 1e-6)) * (head_k_dim ** -0.5)).astype(io_dtype)
+    k = (k_f * mx.rsqrt(mx.sum(k_f * k_f, axis=-1, keepdims=True) + 1e-6)).astype(io_dtype)
+    v = v_flat.reshape(B, L, num_v_heads, head_v_dim).astype(io_dtype)
+
+    g = mx.exp(-mx.exp(_ensure_fp32(A_log)) * nn.softplus(a.astype(mx.float32) + _ensure_fp32(dt_bias)))
+    beta = mx.sigmoid(b.astype(mx.float32))
+    return q, k, v, g, beta
+
+
+def fused_gdn_prefill_prework_slide4_tree(
+    mixed_qkv: mx.array,
+    conv_state: mx.array,
+    conv_w: mx.array,
+    a: mx.array,
+    b: mx.array,
+    A_log: mx.array,
+    dt_bias: mx.array,
+    parents: Union[mx.array, Sequence[int]],
+    *,
+    num_k_heads: int = 16,
+    num_v_heads: int = 32,
+    head_k_dim: int = 128,
+    head_v_dim: int = 128,
+    fp32_silu: bool = True,
+) -> Tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Zero-SRAM 1-launch tree GDN prework (`1 <= L <= 16`) walking `parents[t]` up to 3 hops.
+
+    Fetches true ancestor pre-conv taps from `mixed_qkv` or `conv_state` (falling back
+    seamlessly to `conv_state[:, 3 + p, :]` before root), runs causal 4-tap depthwise
+    conv1d + SiLU + FP32 Q/K L2-norm (`q *= 1/sqrt(head_k_dim)`) + FP32 `g`/`beta`.
+
+    Returns:
+        `(q_in, k_in, v, g, beta)` (5-tuple; `conv_state` is NOT mutated during tree verify).
+    """
+    hk = int(num_k_heads)
+    hv = int(num_v_heads)
+    dk = int(head_k_dim)
+    dv = int(head_v_dim)
+    conv_dim = 2 * hk * dk + hv * dv
+
+    if mixed_qkv.ndim != 3 or int(mixed_qkv.shape[2]) != conv_dim:
+        raise ValueError(f"Expected mixed_qkv shape (B, L, {conv_dim}), got {mixed_qkv.shape}")
+    B, L, _ = (int(x) for x in mixed_qkv.shape)
+    if conv_state.shape != (B, 3, conv_dim):
+        raise ValueError(f"Expected conv_state shape ({B}, 3, {conv_dim}), got {conv_state.shape}")
+    if a.shape != (B, L, hv) or b.shape != (B, L, hv):
+        raise ValueError(f"Expected a, b shapes ({B}, {L}, {hv}), got {a.shape} and {b.shape}")
+    if A_log.shape != (hv,) or dt_bias.shape != (hv,):
+        raise ValueError(f"Expected A_log, dt_bias shapes ({hv},), got {A_log.shape} and {dt_bias.shape}")
+    conv_w_2d = _normalize_conv_w_2d(conv_w, conv_dim)
+    parents_i32 = _normalize_i32_1d(parents, L, "parents")
+
+    io_dtype = mixed_qkv.dtype
+    if B == 0 or L == 0:
+        return (
+            mx.zeros((B, L, hk, dk), dtype=io_dtype),
+            mx.zeros((B, L, hk, dk), dtype=io_dtype),
+            mx.zeros((B, L, hv, dv), dtype=io_dtype),
+            mx.zeros((B, L, hv), dtype=mx.float32),
+            mx.zeros((B, L, hv), dtype=mx.float32),
+        )
+
+    if dk != 128 or dv != 128 or not _is_metal_gpu():
+        return _reference_gdn_prefill_prework_tree(
+            mixed_qkv,
+            conv_state,
+            conv_w_2d,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            parents_i32,
+            hk,
+            hv,
+            dk,
+            dv,
+            fp32_silu=fp32_silu,
+        )
+
+    cs_in = conv_state if conv_state.dtype == io_dtype else conv_state.astype(io_dtype)
+    b_in = b if b.dtype == a.dtype else b.astype(a.dtype)
+    a_log_f = _ensure_fp32(A_log)
+    dt_bias_f = _ensure_fp32(dt_bias)
+
+    n_tiles = (L + 3) // 4
+    num_heads = 2 * hk + hv
+    kern = _get_gdn_prefill_prework_slide4_tree_kernel(fp32_silu=bool(fp32_silu))
+    q_out, k_out, v_out, g_out, beta_out = kern(
+        inputs=[mixed_qkv, cs_in, conv_w_2d, a, b_in, a_log_f, dt_bias_f, parents_i32],
+        template=[
+            ("InT", io_dtype),
+            ("WT", conv_w_2d.dtype),
+            ("HK", hk),
+            ("HV", hv),
+        ],
+        grid=(32, n_tiles, B * num_heads),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (B, L, hk, 128),
+            (B, L, hk, 128),
+            (B, L, hv, 128),
+            (B, L, hv),
+            (B, L, hv),
+        ],
+        output_dtypes=[io_dtype, io_dtype, io_dtype, mx.float32, mx.float32],
+    )
+    return q_out, k_out, v_out, g_out, beta_out
+
+
+def _reference_gdn_verify_tree(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state_in: Optional[mx.array],
+    load_slots: Union[mx.array, Sequence[int]],
+    save_slots: Union[mx.array, Sequence[int]],
+    *,
+    write_state: bool = False,
+) -> Tuple[mx.array, Optional[mx.array]]:
+    """Exact pure-MLX slot-based tree GDN verify fallback (arbitrary `B`, `D`, `max_fork_slots`)."""
+    B, L, Hk, Dk = (int(x) for x in q.shape)
+    Hv, Dv = int(v.shape[2]), int(v.shape[3])
+    io_dtype = q.dtype
+    init_st = (
+        mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
+        if state_in is None
+        else _ensure_fp32(state_in)
+    )
+    if L == 0:
+        return mx.zeros((B, 0, Hv, Dv), dtype=io_dtype), (init_st if write_state else None)
+
+    ls_list = [int(x) for x in (load_slots.tolist() if isinstance(load_slots, mx.array) else load_slots)]
+    ss_list = [int(x) for x in (save_slots.tolist() if isinstance(save_slots, mx.array) else save_slots)]
+    rep = Hv // Hk
+    q_exp = mx.repeat(q, rep, axis=-2) if rep > 1 else q
+    k_exp = mx.repeat(k, rep, axis=-2) if rep > 1 else k
+
+    st = init_st
+    saved: Dict[int, mx.array] = {}
+    ys = []
+    for t in range(L):
+        ls = ls_list[t]
+        if ls >= 0 and ls != 254 and ls != 255:
+            st = saved[ls]
+        elif ls == -2 or ls == 254:
+            st = init_st
+        qt = q_exp[:, t].astype(mx.float32)
+        kt = k_exp[:, t].astype(mx.float32)
+        vt = v[:, t].astype(mx.float32)
+        gt = g[:, t].astype(mx.float32)
+        bt = beta[:, t].astype(mx.float32)
+
+        st = st * gt[..., None, None]
+        kv_mem = mx.sum(st * kt[..., None, :], axis=-1)
+        delta = (vt - kv_mem) * bt[..., None]
+        st = st + kt[..., None, :] * delta[..., None]
+        yt = mx.sum(st * qt[..., None, :], axis=-1).astype(io_dtype)
+        ys.append(yt)
+
+        ss = ss_list[t]
+        if ss >= 0 and ss != 255:
+            saved[ss] = st
+
+    y_out = mx.stack(ys, axis=1)
+    return y_out, (st if write_state else None)
+
+
+@functools.lru_cache(maxsize=4)
+def _get_gdn_verify_tree_s1_kernel(write_state: bool = False, has_state: bool = True):
+    """256-TG (`8 x HV`) 4-row 1-fork-slot register-resident GDN tree verify (`4,416 B` SRAM).
+
+    Keeps the single fork slot in registers (`float4 sv0..sv3`, zero extra TG SRAM vs linear
+    `fused_gdn_verify_4row`), staging `q/k/v/g/beta` in 8-token chunks so BOTH `L <= 8` and
+    `9 <= L <= 16` fit strictly in 4,416 B TG SRAM.
+    Grid: `(8 * 128, HV, 1)`, Threadgroup: `(128, 1, 1)`.
+    """
+    if has_state:
+        state_ptr_decl = "const device float4* st_in4 = reinterpret_cast<const device float4*>(state_in) + s_head;"
+        state_load = """
+        float4 s0 = st_in4[r0];
+        float4 s1 = st_in4[r1];
+        float4 s2 = st_in4[r2];
+        float4 s3 = st_in4[r3];
+        """
+        state_reload = "s0 = st_in4[r0]; s1 = st_in4[r1]; s2 = st_in4[r2]; s3 = st_in4[r3];"
+        input_names = ["q", "k", "v", "g", "beta", "state_in", "load_slots", "save_slots"]
+        st_tag = "s1"
+    else:
+        state_ptr_decl = ""
+        state_load = """
+        float4 s0 = float4(0.0f);
+        float4 s1 = float4(0.0f);
+        float4 s2 = float4(0.0f);
+        float4 s3 = float4(0.0f);
+        """
+        state_reload = "s0 = float4(0.0f); s1 = float4(0.0f); s2 = float4(0.0f); s3 = float4(0.0f);"
+        input_names = ["q", "k", "v", "g", "beta", "load_slots", "save_slots"]
+        st_tag = "s0"
+
+    if write_state:
+        state_store = """
+        device float4* st_out4 = reinterpret_cast<device float4*>(state_out) + s_head;
+        st_out4[r0] = s0;
+        st_out4[r1] = s1;
+        st_out4[r2] = s2;
+        st_out4[r3] = s3;
+        """
+        output_names = ["y", "state_out"]
+        kname = f"coastline_gdn_verify_tree_s1_ws_{st_tag}"
+    else:
+        state_store = ""
+        output_names = ["y"]
+        kname = f"coastline_gdn_verify_tree_s1_nows_{st_tag}"
+
+    source = f"""
+        constexpr uint D = 128u;
+        constexpr uint DK4 = 32u;
+        using V = metal::vec<InT, 4>;
+
+        const uint tile = threadgroup_position_in_grid.x;   // 0..7
+        const uint hv = threadgroup_position_in_grid.y;     // 0..HV-1
+        const uint tid = thread_position_in_threadgroup.x;  // 0..127
+        const uint sg = tid >> 5;                           // 0..3
+        const uint lane = tid & 31u;                        // 0..31
+        const uint steps = uint(q_shape[1]);
+        const uint dv_base = tile * 16u + sg * 4u;
+        const uint dv_loc0 = sg * 4u;
+        const uint hk = hv / uint(HV / HK);
+
+        // Exact 4,416 B TG SRAM for 16-bit InT (8-token chunked staging, identical to linear verify_4row).
+        alignas(16) threadgroup V tg_q[8 * 32];
+        alignas(16) threadgroup V tg_k[8 * 32];
+        threadgroup InT tg_v[8 * 16];
+        threadgroup float tg_g[8];
+        threadgroup float tg_b[8];
+
+        const ulong s_head = ulong(hv) * ulong(D) * ulong(DK4);
+        const ulong r0 = ulong(dv_base + 0u) * ulong(DK4) + ulong(lane);
+        const ulong r1 = ulong(dv_base + 1u) * ulong(DK4) + ulong(lane);
+        const ulong r2 = ulong(dv_base + 2u) * ulong(DK4) + ulong(lane);
+        const ulong r3 = ulong(dv_base + 3u) * ulong(DK4) + ulong(lane);
+        {state_ptr_decl}
+        {state_load}
+        float4 sv0 = float4(0.0f);
+        float4 sv1 = float4(0.0f);
+        float4 sv2 = float4(0.0f);
+        float4 sv3 = float4(0.0f);
+
+        for (uint t_base = 0u; t_base < steps; t_base += 8u) {{
+            if (t_base > 0u) {{
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }}
+            const uint chunk = (t_base + 8u <= steps) ? 8u : (steps - t_base);
+
+            if (sg == 0u) {{
+                for (uint t = 0u; t < chunk; ++t) {{
+                    const ulong qk = (ulong(t_base + t) * ulong(HK) + ulong(hk)) * ulong(D) + ulong(lane) * 4ul;
+                    tg_q[t * 32u + lane] = gdn_load4_vec<InT>(q + qk);
+                }}
+            }} else if (sg == 1u) {{
+                for (uint t = 0u; t < chunk; ++t) {{
+                    const ulong qk = (ulong(t_base + t) * ulong(HK) + ulong(hk)) * ulong(D) + ulong(lane) * 4ul;
+                    tg_k[t * 32u + lane] = gdn_load4_vec<InT>(k + qk);
+                }}
+            }} else if (sg == 2u && lane < chunk) {{
+                const ulong gb = ulong(t_base + lane) * ulong(HV) + ulong(hv);
+                tg_g[lane] = g[gb];
+                tg_b[lane] = beta[gb];
+            }}
+            for (uint idx = tid; idx < chunk * 16u; idx += 128u) {{
+                const uint vt_idx = idx >> 4u;
+                const uint dv_loc = idx & 15u;
+                tg_v[idx] = v[(ulong(t_base + vt_idx) * ulong(HV) + ulong(hv)) * ulong(D) + ulong(tile * 16u + dv_loc)];
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint t = 0u; t < chunk; ++t) {{
+                const uint gt_idx = t_base + t;
+                const int ls = int(load_slots[gt_idx]);
+                if (ls == 0) {{
+                    s0 = sv0; s1 = sv1; s2 = sv2; s3 = sv3;
+                }} else if (ls == -2 || ls == 254) {{
+                    {state_reload}
+                }}
+
+                const V kv_raw = tg_k[t * 32u + lane];
+                const V qv_raw = tg_q[t * 32u + lane];
+                const float4 kt = float4(float(kv_raw[0]), float(kv_raw[1]), float(kv_raw[2]), float(kv_raw[3]));
+                const float4 qt = float4(float(qv_raw[0]), float(qv_raw[1]), float(qv_raw[2]), float(qv_raw[3]));
+                const float gt = tg_g[t];
+                const float bt = tg_b[t];
+
+                s0 *= gt; s1 *= gt; s2 *= gt; s3 *= gt;
+                const float kv0 = metal::simd_sum(metal::dot(s0, kt));
+                const float kv1 = metal::simd_sum(metal::dot(s1, kt));
+                const float kv2 = metal::simd_sum(metal::dot(s2, kt));
+                const float kv3 = metal::simd_sum(metal::dot(s3, kt));
+
+                s0 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 0u]) - kv0) * bt), s0);
+                s1 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 1u]) - kv1) * bt), s1);
+                s2 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 2u]) - kv2) * bt), s2);
+                s3 = metal::fma(kt, float4((float(tg_v[t * 16u + dv_loc0 + 3u]) - kv3) * bt), s3);
+
+                const float o0 = metal::simd_sum(metal::dot(s0, qt));
+                const float o1 = metal::simd_sum(metal::dot(s1, qt));
+                const float o2 = metal::simd_sum(metal::dot(s2, qt));
+                const float o3 = metal::simd_sum(metal::dot(s3, qt));
+
+                if (lane == 0u) {{
+                    device InT* op = y + (ulong(gt_idx) * ulong(HV) + ulong(hv)) * ulong(D) + ulong(dv_base);
+                    op[0] = static_cast<InT>(o0);
+                    op[1] = static_cast<InT>(o1);
+                    op[2] = static_cast<InT>(o2);
+                    op[3] = static_cast<InT>(o3);
+                }}
+
+                const int ss = int(save_slots[gt_idx]);
+                if (ss == 0) {{
+                    sv0 = s0; sv1 = s1; sv2 = s2; sv3 = s3;
+                }}
+            }}
+        }}
+        {state_store}
+    """
+    return mx.fast.metal_kernel(
+        name=kname,
+        input_names=input_names,
+        output_names=output_names,
+        source=source,
+        header=_GDN_VEC_IO_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_gdn_verify_tree_s1(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state_in: Optional[mx.array],
+    load_slots: Union[mx.array, Sequence[int]],
+    save_slots: Union[mx.array, Sequence[int]],
+    *,
+    write_state: bool = False,
+) -> Tuple[mx.array, Optional[mx.array]]:
+    """256-TG (`8 x HV`) 4-row 1-fork-slot register-resident GDN tree verify (`4,416 B` SRAM).
+
+    Keeps the single saved fork state in registers (`float4 sv0..sv3`, zero extra TG SRAM vs
+    linear `fused_gdn_verify_4row`). Supports `B=1, 1 <= L <= 16, D=128, max_fork_slots <= 1`.
+    """
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(
+            f"Expected 4D q, k, v tensors, got shapes {q.shape}, {k.shape}, {v.shape}"
+        )
+    B, L, Hk, Dk = (int(x) for x in q.shape)
+    if B != 1:
+        raise ValueError(f"fused_gdn_verify_tree_s1 requires B=1, got B={B}")
+    if k.shape != (B, L, Hk, Dk):
+        raise ValueError(f"k shape {k.shape} does not match q shape {q.shape}")
+    Bv, Lv, Hv, Dv = (int(x) for x in v.shape)
+    if Bv != B or Lv != L:
+        raise ValueError(f"v leading dims {(Bv, Lv)} do not match q {(B, L)}")
+    if Dk != 128 or Dv != 128:
+        raise ValueError(f"fused_gdn_verify_tree_s1 requires Dk=Dv=128, got ({Dk}, {Dv})")
+    if Hv % Hk != 0:
+        raise ValueError(f"Hv ({Hv}) must be divisible by Hk ({Hk})")
+    if g.shape != (B, L, Hv) or beta.shape != (B, L, Hv):
+        raise ValueError(
+            f"Expected g, beta shapes ({B}, {L}, {Hv}), got {g.shape} and {beta.shape}"
+        )
+
+    ls_i32 = _normalize_i32_1d(load_slots, L, "load_slots")
+    ss_i32 = _normalize_i32_1d(save_slots, L, "save_slots")
+
+    io_dtype = q.dtype
+    has_state = state_in is not None
+    if has_state:
+        assert state_in is not None
+        if state_in.shape != (B, Hv, 128, 128):
+            raise ValueError(
+                f"Expected state_in shape ({B}, {Hv}, 128, 128), got {state_in.shape}"
+            )
+        st_in = _ensure_fp32(state_in)
+    else:
+        st_in = None
+
+    if L == 0:
+        st_empty = (
+            (st_in if st_in is not None else mx.zeros((B, Hv, 128, 128), dtype=mx.float32))
+            if write_state
+            else None
+        )
+        return mx.zeros((B, 0, Hv, 128), dtype=io_dtype), st_empty
+
+    k_in = k if k.dtype == io_dtype else k.astype(io_dtype)
+    v_in = v if v.dtype == io_dtype else v.astype(io_dtype)
+    g_in = _ensure_fp32(g)
+    b_in = _ensure_fp32(beta)
+
+    if not _is_metal_gpu():
+        return _reference_gdn_verify_tree(
+            q, k_in, v_in, g_in, b_in, st_in, ls_i32, ss_i32, write_state=bool(write_state)
+        )
+
+    kern = _get_gdn_verify_tree_s1_kernel(write_state=bool(write_state), has_state=has_state)
+    out_shapes = [(1, L, Hv, 128), (1, Hv, 128, 128)] if write_state else [(1, L, Hv, 128)]
+    out_dtypes = [io_dtype, mx.float32] if write_state else [io_dtype]
+    k_inputs = (
+        [q, k_in, v_in, g_in, b_in, st_in, ls_i32, ss_i32]
+        if has_state
+        else [q, k_in, v_in, g_in, b_in, ls_i32, ss_i32]
+    )
+    res = kern(
+        inputs=k_inputs,
+        template=[
+            ("InT", io_dtype),
+            ("HK", Hk),
+            ("HV", Hv),
+        ],
+        grid=(8 * 128, Hv, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    if write_state:
+        return res[0], res[1]
+    return res[0], None
+
+
+@functools.lru_cache(maxsize=16)
+def _get_gdn_verify_tree_s3_kernel(
+    write_state: bool = False,
+    has_state: bool = True,
+    max_l: int = 8,
+    stage_kv: bool = True,
+):
+    """256-TG (`8 x HV`) 3-fork-slot GDN tree verify (`<= 16 KB` TG SRAM, exact `oxil_q4_gdn_verify_s3`).
+
+    Processes 4 rows per SG in an OUTER `for (r = 0..3)` loop (1 active `float4 s` per SG at
+    a time) so 3 fork slots fit in `threadgroup float4 tg_saved[3 * 4 * 32]` = `6,144 B` SRAM!
+    Total TG SRAM:
+      - `BF16/FP16, max_l=8,  stage_kv=True`:  `10,560 B` (`<= 16 KB`)
+      - `BF16/FP16, max_l=16, stage_kv=True`:  `14,976 B` (`<= 16 KB`)
+      - `FP32,      max_l=8,  stage_kv=True`:  `14,912 B` (`<= 16 KB`)
+      - `FP32,      max_l=16, stage_kv=False`: ` 6,272 B` (`<= 16 KB`)
+    Grid: `(8 * 128, HV, 1)`, Threadgroup: `(128, 1, 1)`.
+    """
+    if has_state:
+        state_ptr_decl = "const device float4* st_in4 = reinterpret_cast<const device float4*>(state_in) + s_head;"
+        state_init_expr = "st_in4[row_off]"
+        input_names = ["q", "k", "v", "g", "beta", "state_in", "load_slots", "save_slots"]
+        st_tag = "s1"
+    else:
+        state_ptr_decl = ""
+        state_init_expr = "float4(0.0f)"
+        input_names = ["q", "k", "v", "g", "beta", "load_slots", "save_slots"]
+        st_tag = "s0"
+
+    if write_state:
+        state_out_decl = "device float4* st_out4 = reinterpret_cast<device float4*>(state_out) + s_head;"
+        state_store = "st_out4[row_off] = s;"
+        output_names = ["y", "state_out"]
+        ws_tag = "ws"
+    else:
+        state_out_decl = ""
+        state_store = ""
+        output_names = ["y"]
+        ws_tag = "nows"
+
+    if stage_kv:
+        dv_loc_decl = "const uint dv_loc = sg * ROWS_SG + r;"
+        kv_tg_decl = f"""
+        alignas(16) threadgroup V tg_q[{max_l} * 32];
+        alignas(16) threadgroup V tg_k[{max_l} * 32];
+        threadgroup InT tg_v[{max_l} * 16];
+        """
+        kv_stage_body = """
+        if (sg == 0u) {
+            for (uint t = 0u; t < steps; ++t) {
+                const ulong qk = (ulong(t) * ulong(HK) + ulong(hk)) * ulong(D) + ulong(lane) * 4ul;
+                tg_q[t * 32u + lane] = gdn_load4_vec<InT>(q + qk);
+            }
+        } else if (sg == 1u) {
+            for (uint t = 0u; t < steps; ++t) {
+                const ulong qk = (ulong(t) * ulong(HK) + ulong(hk)) * ulong(D) + ulong(lane) * 4ul;
+                tg_k[t * 32u + lane] = gdn_load4_vec<InT>(k + qk);
+            }
+        } else if (sg == 2u && lane < steps) {
+            const ulong gb = ulong(lane) * ulong(HV) + ulong(hv);
+            tg_g[lane] = g[gb];
+            tg_b[lane] = beta[gb];
+        }
+        for (uint idx = tid; idx < steps * 16u; idx += 128u) {
+            const uint vt_idx = idx >> 4u;
+            const uint dv_loc_s = idx & 15u;
+            tg_v[idx] = v[(ulong(vt_idx) * ulong(HV) + ulong(hv)) * ulong(D) + ulong(tile * 16u + dv_loc_s)];
+        }
+        """
+        load_kt_qt_vt = """
+                const V kv_raw = tg_k[t * 32u + lane];
+                const V qv_raw = tg_q[t * 32u + lane];
+                const float4 kt = float4(float(kv_raw[0]), float(kv_raw[1]), float(kv_raw[2]), float(kv_raw[3]));
+                const float4 qt = float4(float(qv_raw[0]), float(qv_raw[1]), float(qv_raw[2]), float(qv_raw[3]));
+                const float vt = float(tg_v[t * 16u + dv_loc]);
+        """
+        stage_tag = f"st{max_l}"
+    else:
+        dv_loc_decl = ""
+        kv_tg_decl = ""
+        kv_stage_body = """
+        if (sg == 0u && lane < steps) {
+            const ulong gb = ulong(lane) * ulong(HV) + ulong(hv);
+            tg_g[lane] = g[gb];
+            tg_b[lane] = beta[gb];
+        }
+        """
+        load_kt_qt_vt = """
+                const ulong qk = (ulong(t) * ulong(HK) + ulong(hk)) * ulong(D) + ulong(lane) * 4ul;
+                const float4 kt = gdn_load4_f32<InT>(k + qk);
+                const float4 qt = gdn_load4_f32<InT>(q + qk);
+                const float vt = float(v[(ulong(t) * ulong(HV) + ulong(hv)) * ulong(D) + ulong(dv)]);
+        """
+        stage_tag = f"dir{max_l}"
+
+    kname = f"coastline_gdn_verify_tree_s3_{ws_tag}_{st_tag}_{stage_tag}"
+
+    source = f"""
+        constexpr uint D = 128u;
+        constexpr uint DK4 = 32u;
+        constexpr uint ROWS_SG = 4u;
+        using V = metal::vec<InT, 4>;
+
+        const uint tile = threadgroup_position_in_grid.x;   // 0..7
+        const uint hv = threadgroup_position_in_grid.y;     // 0..HV-1
+        const uint tid = thread_position_in_threadgroup.x;  // 0..127
+        const uint sg = tid >> 5;                           // 0..3
+        const uint lane = tid & 31u;                        // 0..31
+        const uint steps = uint(q_shape[1]);
+        const uint dv_base = tile * 16u + sg * ROWS_SG;
+        const uint hk = hv / uint(HV / HK);
+
+        {kv_tg_decl}
+        threadgroup float tg_g[{max_l}];
+        threadgroup float tg_b[{max_l}];
+        alignas(16) threadgroup float4 tg_saved[3 * 4 * 32]; // Exact 6,144 B (3 slots x 4 SGs x 32 lanes)
+
+        {kv_stage_body}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const ulong s_head = ulong(hv) * ulong(D) * ulong(DK4);
+        {state_ptr_decl}
+        {state_out_decl}
+
+        for (uint r = 0u; r < ROWS_SG; ++r) {{
+            const uint dv = dv_base + r;
+            {dv_loc_decl}
+            const ulong row_off = ulong(dv) * ulong(DK4) + ulong(lane);
+            float4 s = {state_init_expr};
+
+            for (uint t = 0u; t < steps; ++t) {{
+                const int ls = int(load_slots[t]);
+                if (ls >= 0 && ls < 3) {{
+                    s = tg_saved[(uint(ls) * 4u + sg) * 32u + lane];
+                }} else if (ls == -2 || ls == 254) {{
+                    s = {state_init_expr};
+                }}
+                {load_kt_qt_vt}
+                const float gt = tg_g[t];
+                const float bt = tg_b[t];
+
+                s *= gt;
+                const float kv = metal::simd_sum(metal::dot(s, kt));
+                s = metal::fma(kt, float4((vt - kv) * bt), s);
+                const float o = metal::simd_sum(metal::dot(s, qt));
+                if (lane == 0u) {{
+                    y[(ulong(t) * ulong(HV) + ulong(hv)) * ulong(D) + ulong(dv)] = static_cast<InT>(o);
+                }}
+
+                const int ss = int(save_slots[t]);
+                if (ss >= 0 && ss < 3) {{
+                    tg_saved[(uint(ss) * 4u + sg) * 32u + lane] = s;
+                }}
+            }}
+            {state_store}
+        }}
+    """
+    return mx.fast.metal_kernel(
+        name=kname,
+        input_names=input_names,
+        output_names=output_names,
+        source=source,
+        header=_GDN_VEC_IO_HEADER,
+        ensure_row_contiguous=True,
+    )
+
+
+def fused_gdn_verify_tree_s3(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state_in: Optional[mx.array],
+    load_slots: Union[mx.array, Sequence[int]],
+    save_slots: Union[mx.array, Sequence[int]],
+    *,
+    write_state: bool = False,
+) -> Tuple[mx.array, Optional[mx.array]]:
+    """256-TG (`8 x HV`) 3-fork-slot GDN tree verify (`<= 16 KB` SRAM) for arbitrary light-first DFS trees.
+
+    Stores up to 3 saved fork states in `threadgroup float4 tg_saved[3 * 4 * 32]` (`6,144 B` SRAM;
+    `10,560 B` total for `L <= 8` BF16/FP16, `14,976 B` total for `9 <= L <= 16` BF16/FP16 — strictly
+    `<= 16 KB` on Apple M1 Pro G13). Supports `B=1, 1 <= L <= 16, D=128, max_fork_slots <= 3`.
+    """
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(
+            f"Expected 4D q, k, v tensors, got shapes {q.shape}, {k.shape}, {v.shape}"
+        )
+    B, L, Hk, Dk = (int(x) for x in q.shape)
+    if B != 1:
+        raise ValueError(f"fused_gdn_verify_tree_s3 requires B=1, got B={B}")
+    if L > 16:
+        raise ValueError(f"fused_gdn_verify_tree_s3 requires L <= 16, got L={L}")
+    if k.shape != (B, L, Hk, Dk):
+        raise ValueError(f"k shape {k.shape} does not match q shape {q.shape}")
+    Bv, Lv, Hv, Dv = (int(x) for x in v.shape)
+    if Bv != B or Lv != L:
+        raise ValueError(f"v leading dims {(Bv, Lv)} do not match q {(B, L)}")
+    if Dk != 128 or Dv != 128:
+        raise ValueError(f"fused_gdn_verify_tree_s3 requires Dk=Dv=128, got ({Dk}, {Dv})")
+    if Hv % Hk != 0:
+        raise ValueError(f"Hv ({Hv}) must be divisible by Hk ({Hk})")
+    if g.shape != (B, L, Hv) or beta.shape != (B, L, Hv):
+        raise ValueError(
+            f"Expected g, beta shapes ({B}, {L}, {Hv}), got {g.shape} and {beta.shape}"
+        )
+
+    ls_i32 = _normalize_i32_1d(load_slots, L, "load_slots")
+    ss_i32 = _normalize_i32_1d(save_slots, L, "save_slots")
+
+    io_dtype = q.dtype
+    has_state = state_in is not None
+    if has_state:
+        assert state_in is not None
+        if state_in.shape != (B, Hv, 128, 128):
+            raise ValueError(
+                f"Expected state_in shape ({B}, {Hv}, 128, 128), got {state_in.shape}"
+            )
+        st_in = _ensure_fp32(state_in)
+    else:
+        st_in = None
+
+    if L == 0:
+        st_empty = (
+            (st_in if st_in is not None else mx.zeros((B, Hv, 128, 128), dtype=mx.float32))
+            if write_state
+            else None
+        )
+        return mx.zeros((B, 0, Hv, 128), dtype=io_dtype), st_empty
+
+    k_in = k if k.dtype == io_dtype else k.astype(io_dtype)
+    v_in = v if v.dtype == io_dtype else v.astype(io_dtype)
+    g_in = _ensure_fp32(g)
+    b_in = _ensure_fp32(beta)
+
+    if not _is_metal_gpu():
+        return _reference_gdn_verify_tree(
+            q, k_in, v_in, g_in, b_in, st_in, ls_i32, ss_i32, write_state=bool(write_state)
+        )
+
+    max_l = 8 if L <= 8 else 16
+    stage_kv = (io_dtype != mx.float32) or (max_l <= 8)
+    kern = _get_gdn_verify_tree_s3_kernel(
+        write_state=bool(write_state),
+        has_state=has_state,
+        max_l=max_l,
+        stage_kv=stage_kv,
+    )
+    out_shapes = [(1, L, Hv, 128), (1, Hv, 128, 128)] if write_state else [(1, L, Hv, 128)]
+    out_dtypes = [io_dtype, mx.float32] if write_state else [io_dtype]
+    k_inputs = (
+        [q, k_in, v_in, g_in, b_in, st_in, ls_i32, ss_i32]
+        if has_state
+        else [q, k_in, v_in, g_in, b_in, ls_i32, ss_i32]
+    )
+    res = kern(
+        inputs=k_inputs,
+        template=[
+            ("InT", io_dtype),
+            ("HK", Hk),
+            ("HV", Hv),
+        ],
+        grid=(8 * 128, Hv, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    if write_state:
+        return res[0], res[1]
+    return res[0], None
+
+
 __all__ = [
     "clear_shared_cold_zero_gdn_states_cache",
     "fused_gdn_commit_4row",
     "fused_gdn_norm_sigmoid_rht4096_multi",
     "fused_gdn_packed_window_verify",
     "fused_gdn_prefill_prework_slide4",
+    "fused_gdn_prefill_prework_slide4_tree",
     "fused_gdn_prompt_delta_xor",
     "fused_gdn_replay_fold_packed",
     "fused_gdn_verify_4row",
+    "fused_gdn_verify_tree_s1",
+    "fused_gdn_verify_tree_s3",
     "gdn_norm_rht_multi_enabled",
     "gdn_packed_window_verify_enabled",
     "gdn_prefill_prework_enabled",

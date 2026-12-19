@@ -703,6 +703,74 @@ class StatefulPromptLookup:
             if acc < 2:
                 self._gate_cooldown = 2
 
+    def peek_continuation(
+        self,
+        context: Sequence[int],
+        max_len: int,
+        *,
+        min_match: int = 3,
+    ) -> Optional[Tuple[int, List[int]]]:
+        """Read-only peek of the best suffix continuation (`match_len >= min_match`).
+
+        Designed for merging SAM/prompt-lookup continuations into the unified adaptive
+        speculative tree alongside `DFlash2` (and linear tail-chaining) WITHOUT mutating
+        cooldown, attempts, EWMA, copy cursor, or match-gate state.
+
+        Returns `(match_len, continuation_tokens)` or `None` if no match reaches `min_match`.
+        """
+        lim = int(max_len)
+        eff_min = max(1, int(min_match))
+        ctx_len = len(context)
+        if lim <= 0 or ctx_len <= eff_min:
+            return None
+
+        self._sync_index(context)
+
+        best_end: Optional[int] = None
+        best_len = 0
+        if eff_min >= 3 and 3 in self._tables:
+            best_end, best_len = self._best_backward_match(context, min_match=eff_min)
+        else:
+            max_b = self.max_backward_match
+            max_c = self.max_hits_per_ngram
+            lo_g = max(self.min_ngram, eff_min)
+            for g in range(self.max_ngram, lo_g - 1, -1):
+                if ctx_len <= g or g not in self._tables:
+                    continue
+                key = tuple(context[ctx_len - g : ctx_len])
+                entry = self._tables[g].get(key)
+                if entry is None:
+                    continue
+                examined = 0
+                for end in self._iter_hits_newest(entry):
+                    if end >= ctx_len or end < g:
+                        continue
+                    examined += 1
+                    if examined > max_c:
+                        break
+                    length = g
+                    cap = min(max_b, end, ctx_len)
+                    while (
+                        length < cap
+                        and context[end - 1 - length] == context[ctx_len - 1 - length]
+                    ):
+                        length += 1
+                    if length > best_len:
+                        best_end = end
+                        best_len = length
+                        if best_len >= max_b:
+                            break
+                if best_end is not None and best_len >= eff_min:
+                    break
+
+        if best_end is None or best_len < eff_min or best_end >= ctx_len:
+            return None
+        end = min(best_end + lim, ctx_len)
+        cont = [int(t) for t in context[best_end:end]]
+        if not cont:
+            return None
+        return int(best_len), cont
+
 
 # ==============================================================================
 # 2. Cross-Request Session N-Gram Index (Server-Wide Agent Memory)

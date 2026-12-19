@@ -899,6 +899,19 @@ def _get_embed_lookup_200_kernel():
         uint blocks_per_row = d >> 8;
 
         uint tid = uint(token_ids[tok_idx]);
+        ulong obase = ulong(tok_idx) * ulong(d) + ulong(blk_in_row) * 256ul + ulong(lane) * 8ul;
+        uint vocab = uint(row_alpha_shape[0]);
+        if (tid >= vocab) {
+            out[obase + 0ul] = 0.0f;
+            out[obase + 1ul] = 0.0f;
+            out[obase + 2ul] = 0.0f;
+            out[obase + 3ul] = 0.0f;
+            out[obase + 4ul] = 0.0f;
+            out[obase + 5ul] = 0.0f;
+            out[obase + 6ul] = 0.0f;
+            out[obase + 7ul] = 0.0f;
+            return;
+        }
         uint seq_idx = tid * blocks_per_row + blk_in_row;
         float alpha = float(row_alpha[tid]);
 
@@ -907,7 +920,6 @@ def _get_embed_lookup_200_kernel():
         uint u16_prev = metal::simd_shuffle(u16, ushort((lane + 31u) & 31u));
         uint w26 = ((u16_prev & 0x3FFu) << 16) | u16;
 
-        ulong obase = ulong(tok_idx) * ulong(d) + ulong(blk_in_row) * 256ul + ulong(lane) * 8ul;
         out[obase + 0ul] = float(lut[(w26 >> 14) & 0xFFFu]) * alpha;
         out[obase + 1ul] = float(lut[(w26 >> 12) & 0xFFFu]) * alpha;
         out[obase + 2ul] = float(lut[(w26 >> 10) & 0xFFFu]) * alpha;
